@@ -599,3 +599,32 @@ func TestExternalWireGuardLink(t *testing.T) {
 	_, err := Compile(d, f, "n1")
 	wantErr(t, err, "n3.wireguard_public_key: missing")
 }
+
+func TestAddressesWithoutFacts(t *testing.T) {
+	d, f := lab(t)
+	nodes, workloads, err := Addresses(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, node := range []string{"n1", "n2", "n3"} {
+		p := mustCompile(t, d, f, node)
+		if nodes[node] != p.NodeAddress {
+			t.Errorf("%s: %s, compile says %s", node, nodes[node], p.NodeAddress)
+		}
+		for _, w := range p.Workloads {
+			if got := workloads[w.Name]; got.Address != w.Address || got.Node != node {
+				t.Errorf("%s: %+v, compile says %s on %s", w.Name, got, w.Address, node)
+			}
+		}
+	}
+	if workloads["web"].PublicAddress.IsValid() {
+		t.Error("no public address without facts")
+	}
+	_, workloads, err = Addresses(d, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := workloads["web"].PublicAddress; got != addr("2001:db8:1:1:16af:c4f0:db67:1349") {
+		t.Errorf("web's public address with facts: %s", got)
+	}
+}

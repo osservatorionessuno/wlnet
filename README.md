@@ -58,6 +58,7 @@ To compile the lab's declarations without a lab:
 ```
 go build -o bin/wlnet ./cmd/wlnet
 bin/wlnet compile -d testdata/lab/decl.yml -f testdata/lab/facts.yml -n n1 -plan
+bin/wlnet hosts -d testdata/lab/decl.yml -json
 ```
 
 On a machine, the compiled units go in `/etc/systemd/system/` and the

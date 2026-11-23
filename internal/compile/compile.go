@@ -485,7 +485,7 @@ func allocate(d *decl.Declarations, f *decl.Facts, subnets map[string]netip.Pref
 			for k, v := range w.Ports {
 				pw.Ports[k] = v
 			}
-			if w.PublicEgress {
+			if w.PublicEgress && f != nil {
 				pub := f.Nodes[node].PublicPrefix
 				if !pub.IsValid() {
 					errs = append(errs, fmt.Errorf("workloads.%s: public_egress needs "+
@@ -501,22 +501,48 @@ func allocate(d *decl.Declarations, f *decl.Facts, subnets map[string]netip.Pref
 	return out, errors.Join(errs...)
 }
 
-// Hosts returns name → overlay address for every node and workload. Public
+// Hosts maps every node and workload name to its overlay address. Public
 // egress addresses are left out: nothing should connect to them.
 func Hosts(d *decl.Declarations, f *decl.Facts) (map[string]netip.Addr, error) {
-	subnets := nodeSubnets(d)
-	workloads, err := allocate(d, f, subnets)
+	nodes, workloads, err := Addresses(d, f)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]netip.Addr{}
-	for node, subnet := range subnets {
-		out[node] = withIID(subnet, 1)
-		for _, w := range workloads[node] {
-			out[w.Name] = w.Address
-		}
+	for n, a := range nodes {
+		out[n] = a
+	}
+	for n, w := range workloads {
+		out[n] = w.Address
 	}
 	return out, nil
+}
+
+// WorkloadAddresses: a workload's addresses, as Addresses reports them.
+type WorkloadAddresses struct {
+	Node          string     `json:"node"`
+	Address       netip.Addr `json:"address"`
+	PublicAddress netip.Addr `json:"public_address,omitzero"`
+}
+
+// Addresses computes every node's and workload's overlay address from the
+// declarations alone: f is needed only for public egress addresses, which
+// are left out when f is nil.
+func Addresses(d *decl.Declarations, f *decl.Facts) (map[string]netip.Addr, map[string]WorkloadAddresses, error) {
+	subnets := nodeSubnets(d)
+	all, err := allocate(d, f, subnets)
+	if err != nil {
+		return nil, nil, err
+	}
+	nodes := map[string]netip.Addr{}
+	workloads := map[string]WorkloadAddresses{}
+	for node, subnet := range subnets {
+		nodes[node] = withIID(subnet, 1)
+		for _, w := range all[node] {
+			workloads[w.Name] = WorkloadAddresses{Node: node, Address: w.Address, PublicAddress: w.PublicAddress}
+		}
+	}
+	return nodes, workloads, nil
 }
 
 func orDefault(v, def int) int {

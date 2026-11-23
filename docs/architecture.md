@@ -81,7 +81,8 @@ also gets the same hash in the machine's public `/64` from the provider.
 ### Addresses come from names and placement
 
 There is no IPAM and no state file. The same declarations always give the
-same addresses, and adding or removing a workload renumbers nobody.
+same addresses, adding or removing a workload renumbers nobody, and
+addresses can be printed before any machine exists (`wlnet hosts`).
 
 A ULA prefix does not depend on any provider and is never routed from
 the internet. The machine's `/64` is part of the address on purpose:
@@ -213,7 +214,8 @@ again after it acts.
 Names such as `db.wln` are compiled with everything else into a hosts
 fragment, and `apply` does not install it. The operator merges it into
 the host's `/etc/hosts`, and into containers' where they resolve overlay
-names.
+names. Applications can also be configured with addresses from
+`wlnet hosts -json`.
 
 ## Performance
 
@@ -274,10 +276,11 @@ Per node, under `nodes:`, collected from each machine:
 
 ```
 wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
+wlnet hosts -d decl.yml [-f facts.yml] [-json]
 /etc/wlnet/apply up|down
 ```
 
-`compile` runs anywhere; `apply` runs on its node as root.
+`compile` and `hosts` run anywhere; `apply` runs on its node as root.
 
 ### Files and names on a machine
 

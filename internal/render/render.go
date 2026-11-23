@@ -57,7 +57,7 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 	}
 
 	if len(hosts) > 0 {
-		put("etc/wlnet/hosts", hostsFile(hosts, domain), 0o644)
+		put("etc/wlnet/hosts", HostsFile(hosts, domain), 0o644)
 	}
 	return out, nil
 }
@@ -514,7 +514,8 @@ WantedBy=multi-user.target
 	return &b
 }
 
-func hostsFile(hosts map[string]netip.Addr, domain string) *strings.Builder {
+// HostsFile renders hosts as an /etc/hosts fragment, names under domain.
+func HostsFile(hosts map[string]netip.Addr, domain string) *strings.Builder {
 	var b strings.Builder
 	b.WriteString(header)
 	names := make([]string, 0, len(hosts))
