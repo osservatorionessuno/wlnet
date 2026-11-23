@@ -230,3 +230,16 @@ func TestNodeSelector(t *testing.T) {
 		t.Errorf("pin with a list: got %v", err)
 	}
 }
+
+func TestTransportUnderlay(t *testing.T) {
+	for tr, want := range map[string]string{
+		"{ mode: routed, underlay: private }":    "",
+		"{ mode: routed, underlay: public }":     `"public", want private or unset`,
+		"{ mode: wireguard, underlay: private }": "only with mode routed",
+	} {
+		_, err := load(t, strings.Replace(valid, "transport: { mode: wireguard }", "transport: "+tr, 1))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: want %q, got %v", tr, want, err)
+		}
+	}
+}

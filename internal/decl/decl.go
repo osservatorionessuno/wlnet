@@ -68,6 +68,11 @@ const (
 type Transport struct {
 	Mode Mode `yaml:"mode"`
 	MTU  int  `yaml:"mtu"` // 0 = auto: underlay MTU minus transport overhead
+	// Underlay (routed only): "private" declares the underlay a private
+	// network even though its IPv6 addresses are global (a VPC with
+	// provider-assigned IPv6). Unset, routed mode refuses global underlay
+	// addresses, which it cannot tell from the public internet.
+	Underlay string `yaml:"underlay"`
 	// Link (wireguard only) names an existing WireGuard device managed
 	// elsewhere. The overlay routes over it but never configures it, so the
 	// operator adds each node's /64 to that node's peer AllowedIPs.
@@ -346,6 +351,12 @@ func (d *Declarations) Validate() error {
 		case len(l) > 15 || strings.ContainsAny(l, " /"):
 			add("transport.link: %q is not a valid interface name", l)
 		}
+	}
+	switch u := d.Transport.Underlay; {
+	case u != "" && u != "private":
+		add("transport.underlay: %q, want private or unset", u)
+	case u != "" && d.Transport.Mode != ModeRouted:
+		add("transport.underlay: only with mode routed")
 	}
 	if d.Transport.MTU != 0 && (d.Transport.MTU < 1280 || d.Transport.MTU > 9000) {
 		add("transport.mtu: %d out of range (1280, the IPv6 minimum, to 9000; or 0 for auto)", d.Transport.MTU)

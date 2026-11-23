@@ -9,6 +9,7 @@ package compile
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -59,11 +60,33 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		if !nf.Underlay.IsValid() && (routed || d.Transport.Link == "") {
 			add("facts.nodes.%s.underlay: missing or invalid", n)
 		}
-		if nf.Interface == "" {
-			add("facts.nodes.%s.interface: missing", n)
+		// Only routed mode uses the underlay interface, and only this node's.
+		if routed && n == node && nf.Interface == "" {
+			add("facts.nodes.%s.interface: missing (routed mode routes over it)", n)
 		}
-		if !routed && n != node && nf.WireGuardPublicKey == "" {
+		if nf.Interface != "" && !validIfname(nf.Interface) {
+			add("facts.nodes.%s.interface: %q is not a valid interface name", n, nf.Interface)
+		}
+		switch {
+		case !routed && n != node && nf.WireGuardPublicKey == "":
 			add("facts.nodes.%s.wireguard_public_key: missing (needed by %s's peer list)", n, node)
+		case nf.WireGuardPublicKey != "" && !validWireGuardKey(nf.WireGuardPublicKey):
+			add("facts.nodes.%s.wireguard_public_key: not a WireGuard key (base64 of 32 bytes, as wg pubkey prints)", n)
+		}
+		if p := nf.WireGuardPort; p < 0 || p > 65535 {
+			add("facts.nodes.%s.wireguard_port: %d out of range", n, p)
+		}
+		if m := nf.MTU; m != 0 && (m < minIPv6MTU || m > 65535) {
+			add("facts.nodes.%s.mtu: %d out of range", n, m)
+		}
+		if m := nf.LinkMTU; m != 0 && (m < minIPv6MTU || m > 65535) {
+			add("facts.nodes.%s.link_mtu: %d out of range", n, m)
+		}
+		for _, u := range decl.SortedKeys(nf.Users) {
+			// uid 0 is refused later, where a workload uses it.
+			if uid := nf.Users[u]; uid < 0 || uid > maxUID {
+				add("facts.nodes.%s.users.%s: uid %d out of range", n, u, uid)
+			}
 		}
 		if routed && (!nf.Underlay6.IsValid() || !nf.Underlay6.Addr().Is6()) {
 			add("facts.nodes.%s.underlay6: routed mode needs an IPv6 address on the underlay "+
@@ -102,12 +125,22 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		if d.Transport.MTU != 0 {
 			p.MTU = d.Transport.MTU
 		}
-		// Routed mode puts overlay addresses on the underlay unauthenticated:
-		// refuse it the moment any node is reached over a public address.
+		// Routed mode puts overlay addresses on the underlay unauthenticated,
+		// so it is refused if any node is reached over a global address.
+		// Routed traffic uses underlay6 and gateway6, so a private IPv4
+		// underlay proves nothing. A VPC with global IPv6 is declared
+		// private explicitly.
 		for _, n := range decl.SortedKeys(d.Nodes) {
-			if a := f.Nodes[n].Underlay.Addr(); !a.IsPrivate() && !a.IsLinkLocalUnicast() {
-				add("transport routed: node %s has public underlay %s; routed mode only "+
-					"works (and is only safe) on a private network; use wireguard", n, a)
+			if d.Transport.Underlay == "private" {
+				break
+			}
+			nf := f.Nodes[n]
+			for _, a := range []netip.Addr{nf.Underlay6.Addr(), nf.Gateway6} {
+				if a.IsValid() && !a.IsPrivate() && !a.IsLinkLocalUnicast() {
+					add("transport routed: node %s reaches the overlay over global %s; routed mode is only "+
+						"safe on a private network; use wireguard, or declare transport.underlay: private "+
+						"if this is one (a VPC with global IPv6)", n, a)
+				}
 			}
 		}
 		p.Warnings = append(p.Warnings, "transport routed: trust is \"underlay\": any host on "+
@@ -509,4 +542,16 @@ func orDefault(v, def int) int {
 		return def
 	}
 	return v
+}
+
+// maxUID is the largest valid uid, since (uid_t)-1 means no uid.
+const maxUID = 1<<32 - 2
+
+func validIfname(s string) bool {
+	return len(s) <= 15 && s != "." && s != ".." && !strings.ContainsAny(s, "/: \t\n")
+}
+
+func validWireGuardKey(s string) bool {
+	b, err := base64.StdEncoding.DecodeString(s)
+	return err == nil && len(b) == 32
 }

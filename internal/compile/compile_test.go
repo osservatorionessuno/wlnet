@@ -249,11 +249,30 @@ func TestRoutedOffLinkNeedsGateway(t *testing.T) {
 }
 
 func TestRoutedRefusesPublicUnderlay(t *testing.T) {
+	// Routed traffic takes the IPv6 underlay, so a private IPv4 endpoint
+	// with a public IPv6 address (common at hosting providers) is refused.
 	d, f := lab(t)
 	d.Transport.Mode = decl.ModeRouted
-	setFacts(f, "n3", func(nf *decl.NodeFacts) { nf.Underlay = pfx("203.0.113.10/32") })
+	setFacts(f, "n3", func(nf *decl.NodeFacts) { nf.Underlay6 = pfx("2001:db8:3::13/64") })
 	_, err := Compile(d, f, "n1")
-	wantErr(t, err, "public underlay")
+	wantErr(t, err, "node n3 reaches the overlay over global 2001:db8:3::13")
+	// A declared private network with global IPv6 is allowed, with a warning.
+	d.Transport.Underlay = "private"
+	if p := mustCompile(t, d, f, "n1"); len(p.Warnings) == 0 {
+		t.Error("routed mode always warns about its trust")
+	}
+
+	d, f = lab(t)
+	d.Transport.Mode = decl.ModeRouted
+	setFacts(f, "n3", func(nf *decl.NodeFacts) { nf.Gateway6 = addr("2001:db8:3::1") })
+	_, err = Compile(d, f, "n1")
+	wantErr(t, err, "over global 2001:db8:3::1")
+
+	// The IPv4 WireGuard endpoint is irrelevant in routed mode.
+	d, f = lab(t)
+	d.Transport.Mode = decl.ModeRouted
+	setFacts(f, "n3", func(nf *decl.NodeFacts) { nf.Underlay = pfx("203.0.113.10/32") })
+	mustCompile(t, d, f, "n1")
 }
 
 func TestFactsMustMatchNodes(t *testing.T) {
@@ -630,4 +649,33 @@ func TestMultiNodeWorkload(t *testing.T) {
 	if _, ok := mustHosts(t, d)["exporter.n4"]; !ok {
 		t.Error(`"*" does not follow the node list`)
 	}
+}
+
+func TestFactsValidation(t *testing.T) {
+	for _, c := range []struct {
+		mut  func(*decl.NodeFacts)
+		want string
+	}{
+		{func(nf *decl.NodeFacts) { nf.WireGuardPublicKey = "not-a-key" }, "n2.wireguard_public_key: not a WireGuard key"},
+		{func(nf *decl.NodeFacts) { nf.WireGuardPublicKey = "AAAA" }, "n2.wireguard_public_key: not a WireGuard key"},
+		{func(nf *decl.NodeFacts) { nf.Interface = "eth0/x" }, `n2.interface: "eth0/x" is not a valid interface name`},
+		{func(nf *decl.NodeFacts) { nf.Interface = "averyveryverylongname" }, "is not a valid interface name"},
+		{func(nf *decl.NodeFacts) { nf.WireGuardPort = 70000 }, "n2.wireguard_port: 70000 out of range"},
+		{func(nf *decl.NodeFacts) { nf.MTU = 600 }, "n2.mtu: 600 out of range"},
+		{func(nf *decl.NodeFacts) { nf.Users = map[string]int{"x": -1} }, "n2.users.x: uid -1 out of range"},
+	} {
+		d, f := lab(t)
+		setFacts(f, "n2", c.mut)
+		_, err := Compile(d, f, "n1")
+		wantErr(t, err, c.want)
+	}
+
+	// In routed mode only the local interface is used, never a peer's.
+	d, f := lab(t)
+	setFacts(f, "n2", func(nf *decl.NodeFacts) { nf.Interface = "" })
+	mustCompile(t, d, f, "n1")
+	d.Transport.Mode = decl.ModeRouted
+	mustCompile(t, d, f, "n1")
+	_, err := Compile(d, f, "n2")
+	wantErr(t, err, "n2.interface: missing (routed mode routes over it)")
 }
