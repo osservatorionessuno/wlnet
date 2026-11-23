@@ -26,7 +26,10 @@ const (
 )
 
 const (
-	DummyLink     = LinkPrefix + "0"  // holds node and process workload addresses (ULA and public)
+	DummyLink = LinkPrefix + "0" // holds node and process workload addresses
+	// NamespaceLink is a netns workload's side of its veth, next to
+	// whatever else is in the namespace, such as a runtime's eth0.
+	NamespaceLink = LinkPrefix + "0"
 	WireGuardLink = LinkPrefix + "wg" // wireguard transport
 	// NamespacePrefix starts "<node>.<workload>" namespace names. The node
 	// in the name lets apply remove only this node's stale namespaces.
@@ -86,8 +89,6 @@ type Identity struct {
 	// PeerSubnets are the other nodes' /64s, the only sources accepted from
 	// the transport.
 	PeerSubnets []netip.Prefix
-	// PublicAddrs: this node's public egress addresses: replies only.
-	PublicAddrs []netip.Addr
 	// UserSpoof lists process workloads, whose addresses may leave the
 	// node only from sockets of their uid.
 	UserSpoof []Spoof
@@ -127,7 +128,7 @@ type Namespace struct {
 	Workload string
 	Link     string
 	MTU      int
-	Addrs    []netip.Addr
+	Addr     netip.Addr
 	// Runtime and Container name the running container the namespace is
 	// adopted from (netns_from). Unset, apply creates it.
 	Runtime   string `json:",omitempty"`
@@ -138,7 +139,7 @@ type Spoof struct {
 	Workload string
 	UID      int    // UserSpoof
 	Link     string // LinkSpoof
-	Addrs    []netip.Addr
+	Addr     netip.Addr
 }
 
 // UserRule is `ip -6 rule add uidrange UID-UID lookup Table pref Table
@@ -195,21 +196,10 @@ type Workload struct {
 	Kind    decl.Kind
 	Address netip.Addr // ULA: identity, overlay traffic
 	Pinned  bool
-	// PublicAddress: provider-routed, internet egress only (zero if the
-	// workload has no public_egress).
-	PublicAddress netip.Addr
-	User          string      // process
-	UID           int         // process (fact)
-	Source        decl.Source // process: bound means no per-user rule
-	Link          string      // docker, namespace: host side of its veth
-	Netns         string      // namespace: /run/netns/<Netns>
-	Ports         map[string]decl.Port
-}
-
-// Addrs: the workload's addresses (ULA, and public if any).
-func (w Workload) Addrs() []netip.Addr {
-	if w.PublicAddress.IsValid() {
-		return []netip.Addr{w.Address, w.PublicAddress}
-	}
-	return []netip.Addr{w.Address}
+	User    string      // process
+	UID     int         // process (fact)
+	Source  decl.Source // process: bound means no per-user rule
+	Link    string      // netns: host side of its veth
+	Netns   string      // netns: /run/netns/<Netns>
+	Ports   map[string]decl.Port
 }

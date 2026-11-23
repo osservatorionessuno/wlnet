@@ -5,7 +5,6 @@
 //	node subnet      fdca:cf60:e073:<index>::/64    (index declared per node)
 //	node address     <node subnet>::1
 //	workload         <node subnet> + IID(name)      (IID = 64-bit hash of the name)
-//	public egress    <node public /64> + IID(name)  (same IID; fact public_prefix)
 package compile
 
 import (
@@ -70,15 +69,6 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			add("facts.nodes.%s.underlay6: routed mode needs an IPv6 address on the underlay "+
 				"(an IPv6 route cannot use an IPv4 next hop); use wireguard on IPv4-only underlays", n)
 		}
-		if nf.PublicPrefix.IsValid() {
-			a := nf.PublicPrefix.Addr()
-			switch {
-			case nf.PublicPrefix.Bits() != decl.NodeBits:
-				add("facts.nodes.%s.public_prefix: must be a /%d", n, decl.NodeBits)
-			case !a.Is6() || !a.IsGlobalUnicast() || a.IsPrivate():
-				add("facts.nodes.%s.public_prefix: %s is not a global IPv6 prefix", n, nf.PublicPrefix)
-			}
-		}
 	}
 	for _, n := range decl.SortedKeys(f.Nodes) {
 		if _, ok := d.Nodes[n]; !ok {
@@ -98,7 +88,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		NodeAddress: withIID(subnets[node], 1),
 	}
 
-	workloads, err := allocate(d, f, subnets)
+	workloads, err := allocate(d, subnets)
 	if err != nil {
 		return nil, err
 	}
@@ -246,28 +236,20 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		p.Workloads = append(p.Workloads, w)
 		switch w.Kind {
 		case decl.KindNetns:
-			ns := plan.Namespace{Name: w.Netns, Workload: w.Name, Link: w.Link, MTU: p.MTU, Addrs: w.Addrs()}
+			ns := plan.Namespace{Name: w.Netns, Workload: w.Name, Link: w.Link, MTU: p.MTU, Addr: w.Address}
 			ns.Runtime, ns.Container, _ = strings.Cut(d.Workloads[w.Name].NetnsFrom, ":")
 			p.Namespaces = append(p.Namespaces, ns)
 			// Without src the host could pick another workload's address on
 			// wln0, which anti-spoofing would drop.
-			for _, a := range w.Addrs() {
-				p.Routes = append(p.Routes, plan.Route{
-					Dst: netip.PrefixFrom(a, 128), Dev: w.Link, Src: p.NodeAddress,
-					Protocol: plan.RouteProtocol, Comment: w.Name + " (namespace)",
-				})
-			}
+			p.Routes = append(p.Routes, plan.Route{
+				Dst: netip.PrefixFrom(w.Address, 128), Dev: w.Link, Src: p.NodeAddress,
+				Protocol: plan.RouteProtocol, Comment: w.Name + " (namespace)",
+			})
 			continue
 		}
 		p.Addresses = append(p.Addresses, plan.Address{
 			Link: plan.DummyLink, Prefix: netip.PrefixFrom(w.Address, 128), Workload: w.Name,
 		})
-		if w.PublicAddress.IsValid() {
-			p.Addresses = append(p.Addresses, plan.Address{
-				Link: plan.DummyLink, Prefix: netip.PrefixFrom(w.PublicAddress, 128),
-				Workload: w.Name + " (public egress)",
-			})
-		}
 	}
 
 	id := plan.Identity{OverlayPrefix: d.Overlay.Prefix}
@@ -281,19 +263,14 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			id.PeerSubnets = append(id.PeerSubnets, subnets[peer])
 		}
 	}
-	needGateway := false
 	for i, w := range p.Workloads {
-		if w.PublicAddress.IsValid() {
-			id.PublicAddrs = append(id.PublicAddrs, w.PublicAddress)
-			needGateway = true
-		}
 		if w.Kind == decl.KindNetns {
-			id.LinkSpoof = append(id.LinkSpoof, plan.Spoof{Workload: w.Name, Link: w.Link, Addrs: w.Addrs()})
+			id.LinkSpoof = append(id.LinkSpoof, plan.Spoof{Workload: w.Name, Link: w.Link, Addr: w.Address})
 			continue
 		}
-		id.UserSpoof = append(id.UserSpoof, plan.Spoof{Workload: w.Name, UID: w.UID, Addrs: w.Addrs()})
+		id.UserSpoof = append(id.UserSpoof, plan.Spoof{Workload: w.Name, UID: w.UID, Addr: w.Address})
 
-		if w.Source == decl.SourceBound && !w.PublicAddress.IsValid() {
+		if w.Source == decl.SourceBound {
 			continue
 		}
 		// The table holds the node's overlay routes with this workload's
@@ -304,17 +281,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			r.Src, r.Table = w.Address, rule.Table
 			rule.Routes = append(rule.Routes, r)
 		}
-		if w.PublicAddress.IsValid() && self.PublicGateway.IsValid() {
-			rule.Routes = append(rule.Routes, plan.Route{
-				Dst: netip.MustParsePrefix("::/0"), Via: self.PublicGateway, Dev: self.Interface,
-				Src: w.PublicAddress, Table: rule.Table, Protocol: plan.RouteProtocol,
-				Comment: w.Name + " internet egress",
-			})
-		}
 		p.UserRules = append(p.UserRules, rule)
-	}
-	if needGateway && !self.PublicGateway.IsValid() {
-		add("facts.nodes.%s.public_gateway: missing (needed by public_egress workloads)", node)
 	}
 	p.Identity = id
 
@@ -440,9 +407,8 @@ func reservedIID(iid uint64) bool {
 	return iid >= 0xfdffffffffffff80 && iid <= 0xfdffffffffffffff
 }
 
-// allocate assigns every workload its ULA address and, with public_egress,
-// its public address with the same interface ID.
-func allocate(d *decl.Declarations, f *decl.Facts, subnets map[string]netip.Prefix) (map[string][]plan.Workload, error) {
+// allocate assigns every workload its address.
+func allocate(d *decl.Declarations, subnets map[string]netip.Prefix) (map[string][]plan.Workload, error) {
 	var errs []error
 	out := map[string][]plan.Workload{}
 	for _, node := range decl.SortedKeys(d.Nodes) {
@@ -480,15 +446,6 @@ func allocate(d *decl.Declarations, f *decl.Facts, subnets map[string]netip.Pref
 			for k, v := range w.Ports {
 				pw.Ports[k] = v
 			}
-			if w.PublicEgress && f != nil {
-				pub := f.Nodes[node].PublicPrefix
-				if !pub.IsValid() {
-					errs = append(errs, fmt.Errorf("workloads.%s: public_egress needs "+
-						"facts.nodes.%s.public_prefix", name, node))
-					continue
-				}
-				pw.PublicAddress = withIID(pub, iidOf(a))
-			}
 			out[node] = append(out[node], pw)
 		}
 		slices.SortFunc(out[node], func(x, y plan.Workload) int { return x.Address.Compare(y.Address) })
@@ -496,10 +453,9 @@ func allocate(d *decl.Declarations, f *decl.Facts, subnets map[string]netip.Pref
 	return out, errors.Join(errs...)
 }
 
-// Hosts maps every node and workload name to its overlay address. Public
-// egress addresses are left out: nothing should connect to them.
-func Hosts(d *decl.Declarations, f *decl.Facts) (map[string]netip.Addr, error) {
-	nodes, workloads, err := Addresses(d, f)
+// Hosts maps every node and workload name to its overlay address.
+func Hosts(d *decl.Declarations) (map[string]netip.Addr, error) {
+	nodes, workloads, err := Addresses(d)
 	if err != nil {
 		return nil, err
 	}
@@ -513,28 +469,26 @@ func Hosts(d *decl.Declarations, f *decl.Facts) (map[string]netip.Addr, error) {
 	return out, nil
 }
 
-// WorkloadAddresses: a workload's addresses, as Addresses reports them.
-type WorkloadAddresses struct {
-	Node          string     `json:"node"`
-	Address       netip.Addr `json:"address"`
-	PublicAddress netip.Addr `json:"public_address,omitzero"`
+// WorkloadAddress: a workload's node and address, as Addresses reports them.
+type WorkloadAddress struct {
+	Node    string     `json:"node"`
+	Address netip.Addr `json:"address"`
 }
 
 // Addresses computes every node's and workload's overlay address from the
-// declarations alone: f is needed only for public egress addresses, which
-// are left out when f is nil.
-func Addresses(d *decl.Declarations, f *decl.Facts) (map[string]netip.Addr, map[string]WorkloadAddresses, error) {
+// declarations alone.
+func Addresses(d *decl.Declarations) (map[string]netip.Addr, map[string]WorkloadAddress, error) {
 	subnets := nodeSubnets(d)
-	all, err := allocate(d, f, subnets)
+	all, err := allocate(d, subnets)
 	if err != nil {
 		return nil, nil, err
 	}
 	nodes := map[string]netip.Addr{}
-	workloads := map[string]WorkloadAddresses{}
+	workloads := map[string]WorkloadAddress{}
 	for node, subnet := range subnets {
 		nodes[node] = withIID(subnet, 1)
 		for _, w := range all[node] {
-			workloads[w.Name] = WorkloadAddresses{Node: node, Address: w.Address, PublicAddress: w.PublicAddress}
+			workloads[w.Name] = WorkloadAddress{Node: node, Address: w.Address}
 		}
 	}
 	return nodes, workloads, nil

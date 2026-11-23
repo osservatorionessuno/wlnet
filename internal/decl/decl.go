@@ -141,17 +141,13 @@ type Workload struct {
 	// Source (process only): "bound" when something else makes the workload's
 	// connections leave from its ULA (pasta --outbound, the application's own
 	// bind setting), so it needs no per-user routing rule. Unset: the overlay
-	// adds one. Ignored with public egress: one bound source cannot cover two.
+	// adds one.
 	Source Source          `yaml:"source"`
 	Ports  map[string]Port `yaml:"ports"`
 	// Address pins the workload's overlay address inside its node's /64.
 	// Unset, the interface ID is hashed from the workload's name, so it
 	// never depends on which other workloads exist.
 	Address netip.Addr `yaml:"address"`
-	// PublicEgress also gives the workload an address in its node's
-	// provider-routed public /64 (fact public_prefix), with the same interface
-	// ID, used only as the source for internet egress; never for inbound.
-	PublicEgress bool `yaml:"public_egress"`
 	// NetnsFrom (netns only) is "<runtime>:<container>": apply adopts that
 	// running container's network namespace instead of creating one, for
 	// runtimes that cannot join one by path. With Docker, the app container
@@ -207,14 +203,6 @@ type NodeFacts struct {
 	// segment's router, which must carry routes for off-link nodes' /64s.
 	Underlay6 netip.Prefix `yaml:"underlay6"`
 	Gateway6  netip.Addr   `yaml:"gateway6"`
-
-	// PublicPrefix: the provider's globally routed IPv6 /64 for this node
-	// (e.g. a cloud provider's per-server /64). Needed only for workloads with
-	// public_egress.
-	PublicPrefix netip.Prefix `yaml:"public_prefix"`
-	// PublicGateway: the next hop for internet egress from public
-	// addresses, on Interface (e.g. fe80::1). Needed with public_egress.
-	PublicGateway netip.Addr `yaml:"public_gateway"`
 
 	// Users: numeric uid of each process workload user on this
 	// node. Anti-spoofing and per-user routing rules work on uids.

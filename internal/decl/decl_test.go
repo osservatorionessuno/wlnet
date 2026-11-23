@@ -179,3 +179,18 @@ func TestNetnsFrom(t *testing.T) {
 		}
 	}
 }
+
+// Internet egress belongs to the host or the runtime, not to wlnet.
+func TestNoPublicEgress(t *testing.T) {
+	_, err := load(t, strings.Replace(valid, "ports: { http: 80 } }", "ports: { http: 80 }, public_egress: true }", 1))
+	if err == nil || !strings.Contains(err.Error(), "public_egress") {
+		t.Errorf("public_egress: got %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "facts.yml")
+	if err := os.WriteFile(path, []byte("nodes: { a: { public_prefix: \"2001:db8::/64\" } }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadFacts(path); err == nil || !strings.Contains(err.Error(), "public_prefix") {
+		t.Errorf("public_prefix: got %v", err)
+	}
+}

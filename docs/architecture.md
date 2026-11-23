@@ -54,8 +54,7 @@ applies again when one starts.
 and `apply down` when stopped. With Docker holders,
 `wlnet-watch.service` runs `watch`. Both log to the journal, and `apply`
 takes a lock so they never apply at once. The firewall's counters
-(`spoof_drops`, `rpf_drops`, `entry_drops`, `public_drops` and
-`policy_denied`) stay at
+(`spoof_drops`, `rpf_drops`, `entry_drops` and `policy_denied`) stay at
 0 in normal running, apart from underlay noise in `entry_drops` and
 denied flows in `policy_denied`, which are also logged with the prefix
 `wlnet policy denied:`.
@@ -74,8 +73,7 @@ or lives in its own nftables table. It never touches anything else, and
 
 The prefix is a random ULA `/48`. Each machine owns a `/64`, numbered by
 its declared index, and is `::1` in it. A workload's address is its
-machine's `/64` plus a hash of its name. A workload with `public_egress`
-also gets the same hash in the machine's public `/64` from the provider.
+machine's `/64` plus a hash of its name.
 
 ## Key decisions
 
@@ -92,13 +90,6 @@ may come from, which the entry and reverse-path checks rely on. The cost
 is that moving or renaming a workload changes its address. Floating
 addresses would need per-workload routes and a way for machines to agree
 where each workload is, which is runtime coordination.
-
-### Public addresses for egress only
-
-A public egress address lets a workload reach the internet over IPv6
-under its own address, without NAT. It is no identity in the overlay,
-accepts only replies and is not in the hosts file. IPv4-only
-destinations go through a dual-stack proxy declared as a workload.
 
 ### Two transports, and what each trusts
 
@@ -124,16 +115,15 @@ for them and could forge their addresses.
 | | `netns` | `process` |
 |---|---|---|
 | identity rests on | the host end of the veth | the uid that created the socket |
-| outgoing source | source selection inside the namespace | a per-user routing rule, or the app binds it |
+| outgoing source | the namespace's only overlay route | a per-user routing rule, or the app binds it |
 | traffic | forwarded | local; rootless containers through pasta |
 
 A `netns` workload's identity is the interface its packets arrive on,
 which the compiler names. Anti-spoofing is a static rule needing no
-runtime facts, and nothing inside the namespace can get past it. The
-namespace holds only the overlay: its `eth0`, the workload's addresses
-and a default route via the host. The runtime's own networking is not
-used, so there are no published ports. There is no bridge, so even
-traffic between two workloads on one machine crosses the host's policy.
+runtime facts, and nothing inside the namespace can get past it. Only the
+overlay is routed through `wln0`: a runtime's own interface and published
+ports stay the runtime's. There is no bridge, so even traffic between two
+workloads on one machine crosses the host's policy.
 
 A `process` workload is for what must share the host's network, such as
 a reverse proxy on a public address, or a rootless container, whose
@@ -141,8 +131,7 @@ pasta re-originates its connections as the user's own sockets. Its
 identity is weaker, because on the same machine it rests on the uid
 rather than the address. An application that binds its address itself
 (pasta does, with `--outbound`) can declare `source: bound` and skip the
-routing rule, unless the workload also has a public egress address, which
-one bound source cannot cover.
+routing rule.
 
 ### Docker needs a holder
 
@@ -152,10 +141,8 @@ it. It is a bind mount with no process in it, so it cannot crash, exists
 before any runtime starts and outlives container restarts.
 
 Docker can only join another container's namespace. So the operator runs
-a small holder container with `--network none`, the pattern of a
-Kubernetes pause container or a Nomad group, and declares
-`netns_from: docker:<holder>`. A holder with a network of its own is
-refused. `apply`
+a small holder container, the pattern of a Kubernetes pause container or
+a Nomad group, and declares `netns_from: docker:<holder>`. `apply`
 attaches the holder's namespace under the same name and wires it like
 any other. A restarted holder has a new namespace, which the
 watcher sees on Docker's event stream and wires again.
@@ -231,8 +218,7 @@ identity layer and policy cost about 20 to 30 percent of throughput
 against no filter, and about 35 percent of new connections per second in
 routed mode. Adding 100 workloads and flows per machine changes little,
 because bindings and flows live in hashed sets. Connection tracking is
-the largest single cost, so only policy and public egress addresses turn
-it on. Per-user routing
+the largest single cost, so only policy turns it on. Per-user routing
 rules are the one cost that grows linearly. `lab/bench.sh` reproduces the
 measurements.
 
@@ -265,7 +251,6 @@ with its line.
 | `workloads.<name>.ports` | named ports: `{ http: 8080 }` (TCP) or `{ dns: { port: 53, proto: udp } }` |
 | `workloads.<name>.netns_from` | `docker:<container>`: adopt that container's namespace |
 | `workloads.<name>.source` | `process`: `bound` if the application binds its address itself |
-| `workloads.<name>.public_egress` | `true`: a second address in the node's public `/64`, for egress |
 | `workloads.<name>.address` | pins the workload's address in its node's `/64` |
 | `flows` | a list of `{ from, to }`: `from` names workloads, `to` names `workload` (all its ports) or `workload:port` |
 
@@ -276,15 +261,14 @@ Node and workload names share one namespace of `a-z0-9-`.
 Per node, under `nodes:`, collected from each machine:
 `underlay` (where peers reach it),
 `interface`, `mtu`, `link_mtu`, in routed mode `underlay6` and
-`gateway6`, `users` (uid of each workload user), with public egress
-`public_prefix` and `public_gateway`,
+`gateway6`, `users` (uid of each workload user),
 `wireguard_public_key` and `wireguard_port` (default 51820).
 
 ### Commands
 
 ```
 wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
-wlnet hosts -d decl.yml [-f facts.yml] [-json]
+wlnet hosts -d decl.yml [-json]
 /etc/wlnet/apply up|down
 /etc/wlnet/watch
 ```

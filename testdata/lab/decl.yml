@@ -17,8 +17,7 @@ nodes:
   n3: { index: 3 }
 
 workloads:
-  web:   { node: n1, kind: process,  user: www-data, ports: { http: 8080 },
-           public_egress: true }
+  web:   { node: n1, kind: process,  user: www-data, ports: { http: 8080 } }
   app:   { node: n1, kind: process,  user: app,      ports: { http: 3000 },
            source: bound }   # e.g. a rootless container: pasta --outbound
   db:    { node: n2, kind: netns, ports: { sql: 5432 },

@@ -187,15 +187,14 @@ run_transport() {
       fail "forged source of n2's /64 via eth0: unexpectedly dropped (did the limit change?)"
   fi
 
-  local pub
-  pub="$(awk '/set public_addrs/ { f = 1 } f && /elements/ { print $4; exit }' "$TMP/$mode/n1/etc/wlnet/wlnet.nft")"
-  lab exec router -- ip -6 route replace "${pub%:*:*:*:*}::/64" via "$n1u6"
-  before="$(counter n1 public_drops)"; local e0; e0="$(inechos n1)"
-  lab exec router -- ping -6 -c1 -W1 "$pub" >/dev/null 2>&1 || true
-  if [[ $(counter n1 public_drops) -gt $before && $(inechos n1) -eq $e0 ]]; then
-    pass "new connection to web's public address: dropped (public_drops)"
+  # Internet egress is the host's: a workload's per-user table has no route
+  # outside the overlay prefix, so the main table decides.
+  local outside="fd00:b::1" src
+  src="$(lab exec n1 -- ip -6 route get "$outside" uid 1001 | grep -o 'src [^ ]*' | cut -d' ' -f2)"
+  if [[ $src == "${n1u6}" ]] && as n1 1001 ping -6 -c1 -W2 "$outside" >/dev/null 2>&1; then
+    pass "web's user reaches a non-overlay address through the host's routing, from the node's address"
   else
-    fail "new connection to web's public address: not dropped"
+    fail "web's user to a non-overlay address: source $src (want $n1u6), or no reply"
   fi
 
   local api ns="wln-n2.api" n1a got
@@ -208,9 +207,14 @@ run_transport() {
   else
     fail "api's namespace: source $got (want $api), or no reply"
   fi
+  if [[ -z $(inns ip -6 route show default) ]] && ! inns ping -6 -c1 -W1 "$outside" >/dev/null 2>&1; then
+    pass "api's namespace: only the overlay is routed via wln0, no default route"
+  else
+    fail "api's namespace: unexpected default route: $(inns ip -6 route show default)"
+  fi
 
   before="$(counter n2 spoof_drops)"
-  inns ip -6 addr add "${api%:*:*:*:*}::bad/128" dev eth0 nodad
+  inns ip -6 addr add "${api%:*:*:*:*}::bad/128" dev wln0 nodad
   if ! inns ping -6 -c1 -W2 -I "${api%:*:*:*:*}::bad" "$n1a" >/dev/null 2>&1 &&
      [[ $(counter n2 spoof_drops) -gt $before ]]; then
     pass "api's veth: a foreign source address is dropped (spoof_drops)"
@@ -232,10 +236,10 @@ run_transport() {
   wait "$pinger" || true
   wait "$pinger2" || true
   if grep -q ' 0% packet loss' "$log" && grep -q ' 0% packet loss' "$log2" &&
-     [[ $(inns ip -6 -o addr show dev eth0 scope global | awk '{ print $4 }' | tr '\n' ' ') == "$api/128 " ]]; then
+     [[ $(inns ip -6 -o addr show dev wln0 scope global | awk '{ print $4 }' | tr '\n' ' ') == "$api/128 " ]]; then
     pass "re-applying during traffic: no packet lost either way; foreign address removed, api's kept"
   else
-    fail "re-applying during traffic: out $(grep -o '[0-9.]*% packet loss' "$log"), in $(grep -o '[0-9.]*% packet loss' "$log2"); addresses: $(inns ip -6 -o addr show dev eth0 scope global | awk '{ print $4 }' | tr '\n' ' ')"
+    fail "re-applying during traffic: out $(grep -o '[0-9.]*% packet loss' "$log"), in $(grep -o '[0-9.]*% packet loss' "$log2"); addresses: $(inns ip -6 -o addr show dev wln0 scope global | awk '{ print $4 }' | tr '\n' ' ')"
   fi
 
   # The lab's nodes share /run/netns, so this also checks that another node's
@@ -409,13 +413,20 @@ docker_checks() {
     fail "holder stopped: $(cat "$TMP/stopped.err")"
   fi
 
+  # A holder on Docker's own network, publishing a port: the overlay attaches
+  # alongside, and Docker's interface, default route and published port stay.
+  local port=$(( 18000 + RANDOM % 1000 ))
   docker rm -f "$HOLDER" "$HOLDER-app" >/dev/null
-  docker run -d --name "$HOLDER" "$LAB_IMAGE" sleep 1d >/dev/null   # with Docker's default network
-  if apply_n2 2>"$TMP/withnet.err" && grep -q 'already has an eth0' "$TMP/withnet.err" &&
-     ! lab exec n2 -- test -e /run/netns/wln-n2.db; then
-    pass "holder with a network of its own: refused with the reason, nothing else disturbed"
+  docker run -d --name "$HOLDER" -p "127.0.0.1:$port:5432" "$LAB_IMAGE" sleep 1d >/dev/null
+  db_app
+  apply_n2
+  if adopted && reach_db && app_reaches_db && ! probe n1 1001 tcp "$db" 5432 "$web" &&
+     lab exec n2 -- ip -n wln-n2.db link show eth0 >/dev/null 2>&1 &&
+     [[ -n $(lab exec n2 -- ip -n wln-n2.db -4 route show default) ]] &&
+     timeout 3 bash -c "</dev/tcp/127.0.0.1/$port" 2>/dev/null; then
+    pass "holder on Docker's network: overlay alongside as declared; Docker's eth0, default route and published port kept"
   else
-    fail "holder with a network: $(cat "$TMP/withnet.err")"
+    fail "holder on Docker's network: $(lab exec n2 -- ip -n wln-n2.db -br addr 2>&1 | tr '\n' ' ')"
   fi
   docker_down
 }

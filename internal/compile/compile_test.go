@@ -31,9 +31,9 @@ func mustCompile(t *testing.T, d *decl.Declarations, f *decl.Facts, node string)
 	return p
 }
 
-func mustHosts(t *testing.T, d *decl.Declarations, f *decl.Facts) map[string]netip.Addr {
+func mustHosts(t *testing.T, d *decl.Declarations) map[string]netip.Addr {
 	t.Helper()
-	h, err := Hosts(d, f)
+	h, err := Hosts(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,15 +64,15 @@ func TestNodeSubnets(t *testing.T) {
 	if p.NodeSubnet != pfx("fdca:cf60:e073:3::/64") || p.NodeAddress != addr("fdca:cf60:e073:3::1") {
 		t.Fatalf("n3: %s / %s", p.NodeSubnet, p.NodeAddress)
 	}
-	h := mustHosts(t, d, f)
+	h := mustHosts(t, d)
 	if h["n1"] != addr("fdca:cf60:e073:1::1") {
 		t.Fatalf("n1: %s", h["n1"])
 	}
 }
 
 func TestWorkloadAddressesAreHashedAndStable(t *testing.T) {
-	d, f := lab(t)
-	before := mustHosts(t, d, f)
+	d, _ := lab(t)
+	before := mustHosts(t, d)
 
 	for _, name := range []string{"web", "app", "db"} {
 		a := before[name]
@@ -87,7 +87,7 @@ func TestWorkloadAddressesAreHashedAndStable(t *testing.T) {
 
 	// Adding a workload, even one sorting first, moves nobody else.
 	d.Workloads["aaa"] = decl.Workload{Node: "n1", Kind: decl.KindProcess, User: "x"}
-	after := mustHosts(t, d, f)
+	after := mustHosts(t, d)
 	for name, a := range before {
 		if after[name] != a {
 			t.Fatalf("%s moved from %s to %s after adding a workload", name, a, after[name])
@@ -98,7 +98,7 @@ func TestWorkloadAddressesAreHashedAndStable(t *testing.T) {
 	w := d.Workloads["app"]
 	w.Node = "n2"
 	d.Workloads["app"] = w
-	moved := mustHosts(t, d, f)
+	moved := mustHosts(t, d)
 	if iidOf(moved["app"]) != iidOf(before["app"]) || !nodeSubnets(d)["n2"].Contains(moved["app"]) {
 		t.Fatalf("app moved to n2: %s (was %s)", moved["app"], before["app"])
 	}
@@ -118,7 +118,7 @@ func TestHashIIDSkipsReserved(t *testing.T) {
 
 func TestPinned(t *testing.T) {
 	d, f := lab(t)
-	if h := mustHosts(t, d, f); h["cache"] != addr("fdca:cf60:e073:3::cac:e") {
+	if h := mustHosts(t, d); h["cache"] != addr("fdca:cf60:e073:3::cac:e") {
 		t.Fatalf("pinned cache: %s", h["cache"])
 	}
 
@@ -138,54 +138,10 @@ func TestPinned(t *testing.T) {
 
 	// Pinning onto another workload's hashed address is a collision.
 	d, f = lab(t)
-	web := mustHosts(t, d, f)["web"]
+	web := mustHosts(t, d)["web"]
 	d.Workloads["dup"] = decl.Workload{Node: "n1", Kind: decl.KindProcess, User: "x", Address: web}
 	_, err = Compile(d, f, "n1")
 	wantErr(t, err, "pin one of them")
-}
-
-func TestPublicEgress(t *testing.T) {
-	d, f := lab(t)
-	p := mustCompile(t, d, f, "n1")
-	var web plan.Workload
-	for _, w := range p.Workloads {
-		if w.Name == "web" {
-			web = w
-		}
-		if w.Name == "app" && w.PublicAddress.IsValid() {
-			t.Fatal("app has no public_egress")
-		}
-	}
-	if !pfx("2001:db8:1:1::/64").Contains(web.PublicAddress) || iidOf(web.PublicAddress) != iidOf(web.Address) {
-		t.Fatalf("web public %s vs overlay %s", web.PublicAddress, web.Address)
-	}
-	found := false
-	for _, a := range p.Addresses {
-		if a.Prefix.Addr() == web.PublicAddress && a.Link == plan.DummyLink && a.Prefix.Bits() == 128 {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("public address not on %s: %+v", plan.DummyLink, p.Addresses)
-	}
-	// Public addresses are not names: nothing should connect to them.
-	for _, a := range mustHosts(t, d, f) {
-		if a == web.PublicAddress {
-			t.Fatal("public address in hosts")
-		}
-	}
-
-	// public_egress without the node's public prefix fact.
-	d, f = lab(t)
-	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.PublicPrefix = netip.Prefix{} })
-	_, err := Compile(d, f, "n1")
-	wantErr(t, err, "public_egress needs facts.nodes.n1.public_prefix")
-
-	// A ULA is not a public prefix.
-	d, f = lab(t)
-	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.PublicPrefix = pfx("fd00:1::/64") })
-	_, err = Compile(d, f, "n1")
-	wantErr(t, err, "not a global IPv6 prefix")
 }
 
 func TestAddressesOnDummy(t *testing.T) {
@@ -197,7 +153,7 @@ func TestAddressesOnDummy(t *testing.T) {
 		}
 	}
 	p = mustCompile(t, d, f, "n1")
-	if len(p.Addresses) != 4 { // node + app + web + web's public
+	if len(p.Addresses) != 3 { // node, app, web
 		t.Fatalf("n1 addresses: %+v", p.Addresses)
 	}
 	for _, a := range p.Addresses {
@@ -322,12 +278,12 @@ func TestIdentity(t *testing.T) {
 	if len(id.PeerSubnets) != 2 || id.PeerSubnets[0] != pfx("fdca:cf60:e073:2::/64") {
 		t.Fatalf("peer subnets: %v", id.PeerSubnets)
 	}
-	if len(id.UserSpoof) != 2 || len(id.LinkSpoof) != 0 || len(id.PublicAddrs) != 1 {
+	if len(id.UserSpoof) != 2 || len(id.LinkSpoof) != 0 {
 		t.Fatalf("spoof: %+v", id)
 	}
 	for _, s := range id.UserSpoof {
-		if s.Workload == "web" && (s.UID != 1001 || len(s.Addrs) != 2) {
-			t.Fatalf("web: %+v", s) // ULA and public address
+		if s.Workload == "web" && (s.UID != 1001 || s.Addr != mustHosts(t, d)["web"]) {
+			t.Fatalf("web: %+v", s)
 		}
 	}
 	// web has a rule, and app's source is bound.
@@ -379,13 +335,6 @@ func TestUsersFacts(t *testing.T) {
 	mustCompile(t, d, f, "n2")
 }
 
-func TestPublicGatewayFact(t *testing.T) {
-	d, f := lab(t)
-	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.PublicGateway = netip.Addr{} })
-	_, err := Compile(d, f, "n1")
-	wantErr(t, err, "n1.public_gateway: missing")
-}
-
 // A wildcard on the workload veth prefix must never match another owned link.
 func TestWorkloadLinkPrefixIsUnique(t *testing.T) {
 	for _, l := range []string{plan.DummyLink, plan.WireGuardLink} {
@@ -407,7 +356,7 @@ func TestNamespaceKind(t *testing.T) {
 	}
 	ns := byName["api"]
 	if ns.Name != "wln-n2.api" || !strings.HasPrefix(ns.Link, plan.WorkloadLinkPrefix) ||
-		ns.MTU != p.MTU || len(ns.Addrs) != 1 || ns.Runtime != "" {
+		ns.MTU != p.MTU || ns.Addr != mustHosts(t, d)["api"] || ns.Runtime != "" {
 		t.Fatalf("namespace: %+v", ns)
 	}
 	// db's namespace is adopted from its holder, with the same wiring.
@@ -417,12 +366,12 @@ func TestNamespaceKind(t *testing.T) {
 	// Host route to the namespace, sourced from the node's own address.
 	found := false
 	for _, r := range p.Routes {
-		if r.Dst == netip.PrefixFrom(ns.Addrs[0], 128) && r.Dev == ns.Link && r.Src == p.NodeAddress {
+		if r.Dst == netip.PrefixFrom(ns.Addr, 128) && r.Dev == ns.Link && r.Src == p.NodeAddress {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatalf("no host route to %s: %+v", ns.Addrs[0], p.Routes)
+		t.Fatalf("no host route to %s: %+v", ns.Addr, p.Routes)
 	}
 	// It is identified by its veth, and its address is not on wln0.
 	if len(p.Identity.LinkSpoof) != 2 { // db and api
@@ -438,7 +387,7 @@ func TestNamespaceKind(t *testing.T) {
 	// the user's workload as source.
 	d.Workloads["api"] = decl.Workload{Node: "n1", Kind: decl.KindNetns, Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
 	p = mustCompile(t, d, f, "n1")
-	api := mustHosts(t, d, f)["api"]
+	api := mustHosts(t, d)["api"]
 	for _, u := range p.UserRules {
 		ok := false
 		for _, r := range u.Routes {
@@ -460,7 +409,7 @@ func TestNamespaceKind(t *testing.T) {
 
 func TestPolicyElements(t *testing.T) {
 	d, f := lab(t)
-	h := mustHosts(t, d, f)
+	h := mustHosts(t, d)
 	has := func(list []plan.Flow, want plan.Flow) bool {
 		for _, e := range list {
 			e.Comment = ""
@@ -559,12 +508,11 @@ func TestBoundSource(t *testing.T) {
 	if got := rules(); len(got) != 1 || got[0] != "web" {
 		t.Fatalf("bound app: rules %v", got)
 	}
-	// With two addresses, one bound source cannot cover both: app needs its rule.
 	w := d.Workloads["app"]
-	w.PublicEgress = true
+	w.Source = ""
 	d.Workloads["app"] = w
 	if got := rules(); len(got) != 2 {
-		t.Fatalf("bound app with public egress: rules %v", got)
+		t.Fatalf("unbound app: rules %v", got)
 	}
 }
 
@@ -608,9 +556,9 @@ func TestExternalWireGuardLink(t *testing.T) {
 	wantErr(t, err, "n3.wireguard_public_key: missing")
 }
 
-func TestAddressesWithoutFacts(t *testing.T) {
+func TestAddressesFromDeclarations(t *testing.T) {
 	d, f := lab(t)
-	nodes, workloads, err := Addresses(d, nil)
+	nodes, workloads, err := Addresses(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,15 +572,5 @@ func TestAddressesWithoutFacts(t *testing.T) {
 				t.Errorf("%s: %+v, compile says %s on %s", w.Name, got, w.Address, node)
 			}
 		}
-	}
-	if workloads["web"].PublicAddress.IsValid() {
-		t.Error("no public address without facts")
-	}
-	_, workloads, err = Addresses(d, f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := workloads["web"].PublicAddress; got != addr("2001:db8:1:1:16af:c4f0:db67:1349") {
-		t.Errorf("web's public address with facts: %s", got)
 	}
 }

@@ -7,12 +7,12 @@ namespace by path, and plain processes, with no daemon, control server,
 database or protocol between machines. The network is compiled from
 files kept in git, and each machine applies its own part.
 
-The overlay is IPv6 only, with a private prefix and, if asked, a public
-address per workload for reaching the internet. It runs over WireGuard
-or over plain routing on a network you trust, and checks each flow on
-both ends. A pure compiler turns declarations and facts into a plan per
-machine, rendered to files and a shell script that loads them with `ip`,
-`nft` and `wg`.
+The overlay is IPv6 only, with a private prefix; workloads reach the
+internet as they already do. It runs over WireGuard or over plain
+routing on a network you trust, and checks each flow on both ends. A
+pure compiler turns declarations and facts into a plan per machine,
+rendered to files and a shell script that loads them with `ip`, `nft`
+and `wg`.
 [Architecture](docs/architecture.md) explains how it is built and why.
 
 ## Status
@@ -29,8 +29,6 @@ Known limits:
 - Workloads on the host's network (`kind: process`) have weaker
   guarantees than those with a namespace of their own.
 - Renaming a workload changes its address.
-- Public egress addresses need the provider to route the node's `/64` to
-  it. wlnet sets up no proxy NDP for a `/64` that is only on-link.
 
 Planned next: a choice of init integration (systemd, OpenRC or none) at
 compile time.
@@ -38,15 +36,18 @@ compile time.
 ## Development
 
 ```
-go test ./...
-lab/e2e.sh      # every transport; KEEP=1 leaves the lab up
-lab/bench.sh    # what identity and policy cost
+make check      # gofmt, go vet, golangci-lint, shellcheck
+make test       # unit tests with the race detector and coverage
+make e2e        # lab/e2e.sh
+make bench      # lab/bench.sh: what identity and policy cost
 ```
+
+Reports go to `reports/`.
 
 The lab (`lab/lab.sh`) is a throwaway three-machine network of
 namespaces, run without root. `lab/e2e.sh` applies `testdata/lab` there
 for each transport and checks reachability, forged sources, flows and
-repairs. Run as root with Docker (`sudo lab/e2e.sh`), it also adopts real
+repairs. Run as root with Docker (`sudo make e2e`), it also adopts real
 containers.
 
 The lab needs iproute2, util-linux, wireguard-tools, nftables, tcpdump,

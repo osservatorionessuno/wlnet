@@ -80,8 +80,8 @@ func nftables(p *plan.Plan) *strings.Builder {
 #
 #   entry: anything addressed to the overlay arrives only through the
 #          transport (from other nodes' /64s), from this node, or from its
-#          workloads' veths; public egress addresses accept replies only;
-#          overlay sources must pass a strict reverse-path check.
+#          workloads' veths; overlay sources must pass a strict
+#          reverse-path check.
 #   spoof: a workload's addresses leave the node only from that workload
 #          (its uid, or its veth). Same-node traffic (oif lo) is exempt: there
 #          the socket owner is the identity, not the address.
@@ -92,22 +92,17 @@ delete table inet wlnet
 table inet wlnet {
 `)
 	fmt.Fprintf(&b, "\tset peer_subnets {\n\t\ttype ipv6_addr; flags interval;\n%s\t}\n", elements(prefixes(id.PeerSubnets)))
-	fmt.Fprintf(&b, "\tset public_addrs {\n\t\ttype ipv6_addr;\n%s\t}\n", elements(addrs(id.PublicAddrs)))
 
 	// Anti-spoofing uses set lookups, so one rule per direction covers any
 	// number of workloads.
 	var links, linkAddrs, userAddrs, owners []element
 	for _, s := range id.LinkSpoof {
 		links = append(links, element{fmt.Sprintf("%q", s.Link), s.Workload})
-		for _, a := range s.Addrs {
-			linkAddrs = append(linkAddrs, element{fmt.Sprintf("%q . %s", s.Link, a), s.Workload})
-		}
+		linkAddrs = append(linkAddrs, element{fmt.Sprintf("%q . %s", s.Link, s.Addr), s.Workload})
 	}
 	for _, s := range id.UserSpoof {
-		for _, a := range s.Addrs {
-			userAddrs = append(userAddrs, element{a.String(), s.Workload})
-			owners = append(owners, element{fmt.Sprintf("%s . %d", a, s.UID), s.Workload})
-		}
+		userAddrs = append(userAddrs, element{s.Addr.String(), s.Workload})
+		owners = append(owners, element{fmt.Sprintf("%s . %d", s.Addr, s.UID), s.Workload})
 	}
 	setBlock(&b, "local_workload_links", "type ifname", links)
 	setBlock(&b, "link_addrs", "typeof iifname . ip6 saddr", linkAddrs)
@@ -129,7 +124,7 @@ table inet wlnet {
 	}
 	b.WriteString("\n")
 
-	counters := []string{"rpf_drops", "spoof_drops", "entry_drops", "public_drops"}
+	counters := []string{"rpf_drops", "spoof_drops", "entry_drops"}
 	if policy {
 		counters = append(counters, "policy_denied")
 	}
@@ -162,7 +157,7 @@ table inet wlnet {
 		ip6 daddr %[1]s iifname @local_workload_links accept
 		ip6 daddr %[1]s iifname %[2]q ip6 saddr @peer_subnets accept
 		ip6 daddr %[1]s counter name "entry_drops" drop
-%[3]s	}
+	}
 
 	chain spoof {
 		type filter hook output priority -150; policy accept;
@@ -170,7 +165,7 @@ table inet wlnet {
 		# process workloads: their addresses leave the node only from their uid
 		oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop
 	}
-`, id.OverlayPrefix, id.TransportLink, publicRules(id))
+`, id.OverlayPrefix, id.TransportLink)
 
 	if policy {
 		verdict := "drop"
@@ -236,20 +231,6 @@ table inet wlnet {
 	return &b
 }
 
-// publicRules makes public egress addresses replies-only. Emitted only when
-// the node has some: any ct match turns on connection tracking for the whole
-// network namespace, which costs ~11% of new connections per second.
-func publicRules(id plan.Identity) string {
-	if len(id.PublicAddrs) == 0 {
-		return ""
-	}
-	return `
-		# public egress addresses: replies only
-		ip6 daddr @public_addrs ct state established,related accept
-		ip6 daddr @public_addrs counter name "public_drops" drop
-`
-}
-
 // element is a set element and the workload it belongs to, rendered as
 // its nft comment.
 type element struct{ value, workload string }
@@ -281,14 +262,6 @@ func prefixes(ps []netip.Prefix) []string {
 	var s []string
 	for _, p := range ps {
 		s = append(s, p.String())
-	}
-	return s
-}
-
-func addrs(as []netip.Addr) []string {
-	var s []string
-	for _, a := range as {
-		s = append(s, a.String())
 	}
 	return s
 }
@@ -399,7 +372,7 @@ nsid() { stat -L -c %%i "$1" 2>/dev/null || echo none; }
 # unwire NETNS: remove the veth and the name. A namespace apply created goes
 # with its name; an adopted one stays with its container.
 unwire() {
-	ip -n "$1" link del eth0 2>/dev/null || true
+	ip -n "$1" link del %[6]s 2>/dev/null || true
 	ip netns del "$1" 2>/dev/null || true
 }
 
@@ -427,7 +400,7 @@ up() {
 	ip link set %[5]s addrgenmode none
 	ip link set %[5]s up
 	ip -6 addr flush dev %[5]s scope link
-`, p.Node, plan.RouteProtocol, strings.Join(nsNames, " "), plan.NamespacePrefix, plan.DummyLink)
+`, p.Node, plan.RouteProtocol, strings.Join(nsNames, " "), plan.NamespacePrefix, plan.DummyLink, plan.NamespaceLink)
 	switch {
 	case p.WireGuard != nil && p.WireGuard.External:
 		fmt.Fprintf(&b, "\tip link del %s 2>/dev/null || true\n", plan.WireGuardLink)
@@ -475,18 +448,16 @@ up() {
 `)
 	}
 	for _, n := range p.Namespaces {
-		var as []string
-		for _, a := range n.Addrs {
-			as = append(as, a.String()+"/128")
-		}
-		wire := fmt.Sprintf(`ip link show %[2]s >/dev/null 2>&1 || ip link add %[2]s type veth peer name eth0 netns %[1]s
+		// Only the overlay is routed via the veth: anything else in the
+		// namespace (a runtime's network, its default route) is left alone.
+		wire := fmt.Sprintf(`ip link show %[2]s >/dev/null 2>&1 || ip link add %[2]s type veth peer name %[5]s netns %[1]s
 ip link set %[2]s mtu %[3]d up
 ip -6 addr replace fe80::1/64 dev %[2]s nodad
 ip -n %[1]s link set lo up
-ip -n %[1]s link set eth0 mtu %[3]d up
-sync_addrs %[1]s eth0 %[4]s
-ip -n %[1]s -6 route replace default via fe80::1 dev eth0
-`, n.Name, n.Link, n.MTU, strings.Join(as, " "))
+ip -n %[1]s link set %[5]s mtu %[3]d up
+sync_addrs %[1]s %[5]s %[4]s/128
+ip -n %[1]s -6 route replace %[6]s via fe80::1 dev %[5]s src %[4]s
+`, n.Name, n.Link, n.MTU, n.Addr, plan.NamespaceLink, p.Identity.OverlayPrefix)
 		if n.Runtime == "" {
 			fmt.Fprintf(&b, "\t# %s\n\t[ -e /run/netns/%[2]s ] || ip netns add %[2]s\n", n.Workload, n.Name)
 			b.WriteString(indent(wire, "\t"))
@@ -501,14 +472,14 @@ ip -n %[1]s -6 route replace default via fe80::1 dev eth0
 		unwire %[2]s
 	else
 		[ "$(nsid /run/netns/%[2]s)" = "$(nsid /proc/$pid/ns/net)" ] || { unwire %[2]s; ip netns attach %[2]s "$pid"; }
-		if ! ip link show %[6]s >/dev/null 2>&1 && ip -n %[2]s link show eth0 >/dev/null 2>&1; then
-			echo "apply: %[1]s: %[3]s container %[4]s already has an eth0; start it with no network (--network none)" >&2
+		if ! ip link show %[6]s >/dev/null 2>&1 && ip -n %[2]s link show %[8]s >/dev/null 2>&1; then
+			echo "apply: %[1]s: %[3]s container %[4]s already has an interface %[8]s, not the overlay's" >&2
 			ip netns del %[2]s
 		else
 %[7]s			WIRED="$WIRED %[1]s"
 		fi
 	fi
-`, n.Workload, n.Name, n.Runtime, n.Container, runtimeCmd(n.Runtime), n.Link, indent(wire, "\t\t\t"))
+`, n.Workload, n.Name, n.Runtime, n.Container, runtimeCmd(n.Runtime), n.Link, indent(wire, "\t\t\t"), plan.NamespaceLink)
 	}
 	fmt.Fprintf(&b, `	# this node's namespaces that are no longer planned
 	for ns in $(ip netns list | awk '{ print $1 }'); do

@@ -23,7 +23,7 @@ func renderLab(t *testing.T, mode decl.Mode, node string) map[string]File {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hosts, err := compile.Hosts(d, f)
+	hosts, err := compile.Hosts(d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,9 +61,8 @@ func lacks(t *testing.T, files map[string]File, path string, unwanted ...string)
 }
 
 const (
-	web  = "fdca:cf60:e073:1:16af:c4f0:db67:1349"
-	app  = "fdca:cf60:e073:1:1ca8:cc84:b384:9450"
-	webP = "2001:db8:1:1:16af:c4f0:db67:1349"
+	web = "fdca:cf60:e073:1:16af:c4f0:db67:1349"
+	app = "fdca:cf60:e073:1:1ca8:cc84:b384:9450"
 )
 
 func TestModes(t *testing.T) {
@@ -116,11 +115,10 @@ func TestWireGuardFiles(t *testing.T) {
 	lacks(t, files, "etc/wlnet/wireguard.conf", "PrivateKey")
 	contains(t, files, "etc/wlnet/apply", "ip link set wlnwg mtu 1440", `wg set wlnwg private-key "$D/wireguard.key"`)
 	contains(t, files, "etc/wlnet/apply",
-		"sync_addrs - wln0 fdca:cf60:e073:1::1/128 ", webP+"/128")
+		"sync_addrs - wln0 fdca:cf60:e073:1::1/128 ", web+"/128")
 	contains(t, files, "etc/wlnet/routes.batch",
 		"route replace fdca:cf60:e073:3::/64 dev wlnwg src fdca:cf60:e073:1::1 proto 47")
 	contains(t, files, "etc/wlnet/hosts", "fdca:cf60:e073:3::cac:e\tcache.wln", "fdca:cf60:e073:3::1\tn3.wln")
-	lacks(t, files, "etc/wlnet/hosts", "2001:db8")
 	if _, ok := files["etc/wlnet/provider-routes.txt"]; ok {
 		t.Error("no provider routes expected in wireguard mode")
 	}
@@ -147,12 +145,10 @@ func TestIdentityFilter(t *testing.T) {
 	contains(t, files, nft,
 		"table inet wlnet {}\ndelete table inet wlnet",
 		"elements = { fdca:cf60:e073:2::/64, fdca:cf60:e073:3::/64 }",
-		"elements = { "+webP+" }",
 		`ip6 saddr fdca:cf60:e073::/48 iifname != "lo" fib saddr . iif oif missing counter name "rpf_drops" drop`,
 		`ip6 daddr fdca:cf60:e073::/48 iifname "lo" accept`,
 		`ip6 daddr fdca:cf60:e073::/48 iifname "wlnwg" ip6 saddr @peer_subnets accept`,
 		`ip6 daddr fdca:cf60:e073::/48 counter name "entry_drops" drop`,
-		"ip6 daddr @public_addrs ct state established,related accept",
 		// Anti-spoofing: one set lookup per direction, whatever the count.
 		`oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop`,
 		`iifname @local_workload_links iifname . ip6 saddr != @link_addrs counter name "spoof_drops" drop`,
@@ -161,7 +157,6 @@ func TestIdentityFilter(t *testing.T) {
 		`iifname @local_workload_links ip6 saddr fe80::/10 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept`,
 		`iifname @local_workload_links ip6 saddr { ::, fe80::/10 } drop`,
 		web+" . 1001 comment \"web\"",
-		webP+" . 1001 comment \"web\"",
 		app+" . 1002 comment \"app\"",
 	)
 	if n := strings.Count(string(files[nft].Data), "meta skuid !="); n != 1 {
@@ -183,9 +178,9 @@ func TestAdoptedNamespace(t *testing.T) {
 		`pid=$("${WLNET_DOCKER:-docker}" inspect -f '{{.State.Pid}}' wln-db-ns 2>/dev/null) || pid=0`,
 		"docker container wln-db-ns is not running; wired by apply up once it runs",
 		`[ "$(nsid /run/netns/wln-n2.db)" = "$(nsid /proc/$pid/ns/net)" ] || { unwire wln-n2.db; ip netns attach wln-n2.db "$pid"; }`,
-		"already has an eth0; start it with no network (--network none)",
-		"type veth peer name eth0 netns wln-n2.db",
-		"sync_addrs wln-n2.db eth0 fdca:cf60:e073:2:",
+		"already has an interface wln0, not the overlay's",
+		"type veth peer name wln0 netns wln-n2.db",
+		"sync_addrs wln-n2.db wln0 fdca:cf60:e073:2:",
 		`WIRED="$WIRED db"`,
 		`for w in $WIRED; do ip -6 -batch "$D/routes-$w.batch"; done`,
 		`exec 9<"$0"; flock 9`,
@@ -223,11 +218,11 @@ func TestNamespaceWorkload(t *testing.T) {
 	for _, want := range []string{
 		`NAMESPACES="wln-n2.db wln-n2.api"`,
 		"[ -e /run/netns/wln-n2.api ] || ip netns add wln-n2.api",
-		"type veth peer name eth0 netns wln-n2.api",
+		"type veth peer name wln0 netns wln-n2.api",
 		"ip link set wlnv",
 		"ip -6 addr replace fe80::1/64 dev wlnv",
-		"sync_addrs wln-n2.api eth0 fdca:cf60:e073:2:",
-		"ip -n wln-n2.api -6 route replace default via fe80::1 dev eth0",
+		"sync_addrs wln-n2.api wln0 fdca:cf60:e073:2:",
+		"ip -n wln-n2.api -6 route replace fdca:cf60:e073::/48 via fe80::1 dev wln0 src fdca:cf60:e073:2:",
 		"net.ipv6.conf.all.forwarding",
 		"wln-n2.*) ;;",
 	} {
@@ -244,6 +239,10 @@ func TestNamespaceWorkload(t *testing.T) {
 		"/128 dev wlnv", "src fdca:cf60:e073:2::1 proto 47")
 	contains(t, files, "etc/wlnet/wlnet.nft", `comment "api"`)
 
+	// Only the overlay is routed via the veth: no default route, and the
+	// runtime's own interfaces are left alone.
+	lacks(t, files, "etc/wlnet/apply", "route replace default", "link del eth0")
+
 	// A node without namespaced workloads has no forwarding requirement.
 	files = renderLab(t, decl.ModeWireGuard, "n1")
 	lacks(t, files, "etc/wlnet/apply", "net.ipv6.conf.all.forwarding", "ip netns add")
@@ -254,15 +253,13 @@ func TestUserRules(t *testing.T) {
 	contains(t, files, "etc/wlnet/rules.batch",
 		"rule add uidrange 1001-1001 lookup 4700 pref 4700 protocol 47")
 	contains(t, files, "etc/wlnet/routes.batch",
-		"route replace fdca:cf60:e073:3::/64 dev wlnwg src "+web+" table 4700 proto 47",
-		"route replace ::/0 via fe80::1 dev eth0 src "+webP+" table 4700 proto 47")
+		"route replace fdca:cf60:e073:3::/64 dev wlnwg src "+web+" table 4700 proto 47")
 	// app's source is bound: no rule.
 	lacks(t, files, "etc/wlnet/rules.batch", "uidrange 1002-1002")
 	lacks(t, files, "etc/wlnet/routes.batch", "src "+app)
-	// app has no public egress: exactly one default route, web's.
-	if n := strings.Count(string(files["etc/wlnet/routes.batch"].Data), "route replace ::/0"); n != 1 {
-		t.Errorf("%d default routes, want 1 (web's)", n)
-	}
+	// Per-user tables hold overlay routes only: anything else falls
+	// through to the main table, the host's own routing.
+	lacks(t, files, "etc/wlnet/routes.batch", "::/0")
 }
 
 func TestPolicyChains(t *testing.T) {
@@ -348,12 +345,12 @@ func TestConntrackOnlyWhenNeeded(t *testing.T) {
 		}
 		return string(files["etc/wlnet/wlnet.nft"].Data)
 	}
-	// Any ct match enables connection tracking for the whole namespace.
-	if s := nft("n2"); strings.Contains(s, "ct state") {
-		t.Error("n2 has no public egress and no policy: no ct match expected")
-	}
-	if s := nft("n1"); !strings.Contains(s, "ip6 daddr @public_addrs ct state established,related accept") {
-		t.Error("n1 has public egress: replies-only rule expected")
+	// Any ct match enables connection tracking for the whole namespace,
+	// so the identity filter must stay stateless.
+	for _, n := range []string{"n1", "n2", "n3"} {
+		if s := nft(n); strings.Contains(s, "ct ") {
+			t.Errorf("%s with policy off: no ct match expected", n)
+		}
 	}
 }
 

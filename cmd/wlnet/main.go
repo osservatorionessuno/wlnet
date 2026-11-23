@@ -6,11 +6,10 @@
 // written under DIR (paths relative to /). -plan prints the plan as JSON
 // instead of rendering it.
 //
-//	wlnet hosts -d decl.yml [-f facts.yml] [-json]
+//	wlnet hosts -d decl.yml [-json]
 //
 // prints every node's and workload's overlay address, computed from the
-// declarations alone: an /etc/hosts fragment, or JSON for deploy tooling
-// (with public egress addresses when facts are given).
+// declarations alone: an /etc/hosts fragment, or JSON for deploy tooling.
 package main
 
 import (
@@ -53,7 +52,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]\n"+
-		"       wlnet hosts -d decl.yml [-f facts.yml] [-json]\n"+
+		"       wlnet hosts -d decl.yml [-json]\n"+
 		"       wlnet version")
 	os.Exit(2)
 }
@@ -93,7 +92,7 @@ func cmdCompile(args []string) error {
 		return enc.Encode(p)
 	}
 
-	hosts, err := compile.Hosts(d, f)
+	hosts, err := compile.Hosts(d)
 	if err != nil {
 		return err
 	}
@@ -134,7 +133,6 @@ func cmdCompile(args []string) error {
 func cmdHosts(args []string) error {
 	fs := flag.NewFlagSet("hosts", flag.ExitOnError)
 	declPath := fs.String("d", "", "declarations file")
-	factsPath := fs.String("f", "", "facts file (optional: only for public egress addresses)")
 	asJSON := fs.Bool("json", false, "print JSON instead of an /etc/hosts fragment")
 	_ = fs.Parse(args)
 	if *declPath == "" {
@@ -145,29 +143,23 @@ func cmdHosts(args []string) error {
 	if err != nil {
 		return err
 	}
-	var f *decl.Facts
-	if *factsPath != "" {
-		if f, err = decl.LoadFacts(*factsPath); err != nil {
-			return err
-		}
-	}
 	if !*asJSON {
-		hosts, err := compile.Hosts(d, f)
+		hosts, err := compile.Hosts(d)
 		if err != nil {
 			return err
 		}
 		_, err = fmt.Print(render.HostsFile(hosts, d.Overlay.Domain))
 		return err
 	}
-	nodes, workloads, err := compile.Addresses(d, f)
+	nodes, workloads, err := compile.Addresses(d)
 	if err != nil {
 		return err
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(struct {
-		Domain    string                               `json:"domain"`
-		Nodes     map[string]netip.Addr                `json:"nodes"`
-		Workloads map[string]compile.WorkloadAddresses `json:"workloads"`
+		Domain    string                             `json:"domain"`
+		Nodes     map[string]netip.Addr              `json:"nodes"`
+		Workloads map[string]compile.WorkloadAddress `json:"workloads"`
 	}{d.Overlay.Domain, nodes, workloads})
 }
