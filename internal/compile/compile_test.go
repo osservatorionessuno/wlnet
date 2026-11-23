@@ -427,7 +427,7 @@ func TestNamespaceKind(t *testing.T) {
 
 	// A user's table on a node with a namespaced workload routes to it with
 	// the user's workload as source.
-	d.Workloads["api"] = decl.Workload{Node: "n1", Kind: decl.KindNamespace, Ports: map[string]int{"http": 8000}}
+	d.Workloads["api"] = decl.Workload{Node: "n1", Kind: decl.KindNamespace, Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
 	p = mustCompile(t, d, f, "n1")
 	api := mustHosts(t, d, f)["api"]
 	for _, u := range p.UserRules {
@@ -444,7 +444,96 @@ func TestNamespaceKind(t *testing.T) {
 
 	// No user for namespaced workloads.
 	d, f = lab(t)
-	d.Workloads["api"] = decl.Workload{Node: "n2", Kind: decl.KindNamespace, User: "x", Ports: map[string]int{"http": 8000}}
+	d.Workloads["api"] = decl.Workload{Node: "n2", Kind: decl.KindNamespace, User: "x", Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
 	_, err := Compile(d, f, "n2")
 	wantErr(t, err, "user does not apply to kind namespace")
+}
+
+func TestPolicyElements(t *testing.T) {
+	d, f := lab(t)
+	h := mustHosts(t, d, f)
+	has := func(list []plan.Flow, want plan.Flow) bool {
+		for _, e := range list {
+			e.Comment = ""
+			if e == want {
+				return true
+			}
+		}
+		return false
+	}
+	flow := func(src string, uid int, dst, proto string, port int) plan.Flow {
+		fl := plan.Flow{UID: uid, Dst: h[dst], Proto: proto, Port: port}
+		if src != "" {
+			fl.Src = h[src]
+		}
+		return fl
+	}
+
+	// n1 sends web -> app, web -> api, app -> db and app -> cache (both
+	// ports) by uid, and receives web -> app by address.
+	p := mustCompile(t, d, f, "n1")
+	if p.Policy.Mode != decl.PolicyEnforce {
+		t.Fatalf("mode %q", p.Policy.Mode)
+	}
+	for _, want := range []plan.Flow{
+		flow("", 1001, "app", "tcp", 3000),
+		flow("", 1001, "api", "tcp", 8000),
+		flow("", 1002, "db", "tcp", 5432),
+		flow("", 1002, "cache", "tcp", 6379),
+		flow("", 1002, "cache", "udp", 9121),
+	} {
+		if !has(p.Policy.UIDFlows, want) {
+			t.Errorf("n1 uid flows: missing %+v in %+v", want, p.Policy.UIDFlows)
+		}
+	}
+	if len(p.Policy.UIDFlows) != 5 || len(p.Policy.Flows) != 1 || !has(p.Policy.Flows, flow("web", 0, "app", "tcp", 3000)) {
+		t.Errorf("n1: %d uid flows, flows %+v", len(p.Policy.UIDFlows), p.Policy.Flows)
+	}
+
+	// n2 receives web -> api and app -> db, and its namespaced api sends
+	// to cache by address, with no uid.
+	p = mustCompile(t, d, f, "n2")
+	for _, want := range []plan.Flow{
+		flow("web", 0, "api", "tcp", 8000),
+		flow("app", 0, "db", "tcp", 5432),
+		flow("api", 0, "cache", "tcp", 6379),
+	} {
+		if !has(p.Policy.Flows, want) {
+			t.Errorf("n2 flows: missing %+v", want)
+		}
+	}
+	if len(p.Policy.UIDFlows) != 0 {
+		t.Errorf("n2 has no process workloads, got uid flows %+v", p.Policy.UIDFlows)
+	}
+	// api -> cache:metrics is not declared (only :redis).
+	if has(p.Policy.Flows, flow("api", 0, "cache", "udp", 9121)) {
+		t.Error("n2: undeclared api -> cache:metrics allowed")
+	}
+
+	// n3 only receives: app -> cache (tcp and udp), api -> cache:redis.
+	p = mustCompile(t, d, f, "n3")
+	if len(p.Policy.Flows) != 3 || len(p.Policy.UIDFlows) != 0 {
+		t.Errorf("n3: flows %+v uid %+v", p.Policy.Flows, p.Policy.UIDFlows)
+	}
+}
+
+func TestPolicyModes(t *testing.T) {
+	d, f := lab(t)
+	n := d.Nodes["n3"]
+	n.Policy = decl.PolicyLog
+	d.Nodes["n3"] = n
+	if p := mustCompile(t, d, f, "n3"); p.Policy.Mode != decl.PolicyLog {
+		t.Fatalf("n3 override: %q", p.Policy.Mode)
+	}
+	if p := mustCompile(t, d, f, "n1"); p.Policy.Mode != decl.PolicyEnforce {
+		t.Fatalf("n1 keeps the global mode: %q", p.Policy.Mode)
+	}
+	d.Policy.Mode = decl.PolicyOff
+	if p := mustCompile(t, d, f, "n1"); p.Policy.Mode != decl.PolicyOff || len(p.Policy.Flows)+len(p.Policy.UIDFlows) != 0 {
+		t.Fatalf("off: %+v", p.Policy)
+	}
+	d.Policy.Mode = ""
+	if p := mustCompile(t, d, f, "n1"); p.Policy.Mode != decl.PolicyEnforce {
+		t.Fatalf("default: %q", p.Policy.Mode)
+	}
 }

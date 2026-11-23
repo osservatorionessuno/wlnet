@@ -45,7 +45,7 @@ overlay_lab_up() {
   local decl="$tmp/decl-$mode.yml"
   FACTS="$tmp/facts-$mode.yml"
 
-  sed -E "s/^(  mode: )[a-z]+/\\1$mode/" "$ROOT/testdata/lab/decl.yml" >"$decl"
+  sed -E "/^transport:/,/^$/ s/^(  mode: )[a-z]+/\\1$mode/" "$ROOT/testdata/lab/decl.yml" >"$decl"
   cp "$ROOT/testdata/lab/facts.yml" "$FACTS"
   if [[ $mode == wireguard ]]; then
     for n in "${NODES[@]}"; do
@@ -99,3 +99,74 @@ overlay_apply() {
 
 # overlay_addr <tmp> <mode> <name>: overlay address of a node or workload.
 overlay_addr() { awk -v n="$3.wln" '$2 == n { print $1 }' "$1/$2/n1/etc/wlnet/hosts"; }
+
+# A tiny TCP/UDP listener and prober, passed inline (python3 -c) because
+# workload users cannot read files under the developer's home directory.
+#   listen tcp|udp ADDR PORT   tcp: accept and close; udp: echo
+#   probe  tcp|udp ADDR PORT   exit 0 if reached (tcp: connected; udp: echo back)
+PROBE_PY='
+import socket, sys
+cmd, proto, addr, port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM)
+if cmd == "listen":
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind((addr, port))
+    if proto == "tcp":
+        s.listen(16)
+        while True:
+            c, _ = s.accept(); c.close()
+    while True:
+        data, peer = s.recvfrom(64); s.sendto(data, peer)
+s.settimeout(1.5)
+try:
+    if proto == "tcp":
+        s.connect((addr, port))
+    else:
+        s.sendto(b"x", (addr, port)); s.recvfrom(64)
+except OSError:
+    sys.exit(1)
+'
+
+# as_wl <node> <who> <cmd...>: run as a workload: <who> is a uid (process,
+# rootless), "ns:<netns>" (namespaced) or "root".
+as_wl() {
+  local node="$1" who="$2"; shift 2
+  case "$who" in
+    root) lab exec "$node" -- "$@" ;;
+    ns:*) lab exec "$node" -- ip netns exec "${who#ns:}" "$@" ;;
+    *)    lab exec "$node" -- setpriv --reuid "$who" --regid "$who" --clear-groups "$@" ;;
+  esac
+}
+
+# probe_listen <pidfile> <node> <who> tcp|udp <addr> <port>: background
+# listener. The pidfile is written by the lab's root, not the workload user
+# (who cannot write into the test's private directory).
+probe_listen() {
+  local pidfile="$1" node="$2" who="$3" proto="$4" addr="$5" port="$6" pre=()
+  case "$who" in
+    root) ;;
+    ns:*) pre=(ip netns exec "${who#ns:}") ;;
+    *)    pre=(setpriv --reuid "$who" --regid "$who" --clear-groups) ;;
+  esac
+  lab exec "$node" -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$pidfile" \
+    "${pre[@]}" python3 -c "$PROBE_PY" listen "$proto" "$addr" "$port" >/dev/null 2>&1 &
+}
+
+# wait_listen <node> <who> tcp|udp <port>: wait up to 5 s for a listener.
+wait_listen() {
+  local node="$1" who="$2" flag=-Htln i
+  [[ $3 == udp ]] && flag=-Hlun
+  for i in $(seq 50); do
+    if [[ $who == ns:* ]]; then
+      lab exec "$node" -- ip netns exec "${who#ns:}" ss "$flag" "sport = :$4" | grep -q . && return 0
+    else
+      lab exec "$node" -- ss "$flag" "sport = :$4" | grep -q . && return 0
+    fi
+    sleep 0.1
+  done
+  echo "nothing listening on $node port $4 after 5 s" >&2
+  return 1
+}
+
+# probe <node> <who> tcp|udp <addr> <port>: reached?
+probe() { as_wl "$1" "$2" python3 -c "$PROBE_PY" probe "$3" "$4" "$5" >/dev/null 2>&1; }

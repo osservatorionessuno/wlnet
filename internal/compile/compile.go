@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/osservatorionessuno/wlnet/internal/decl"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
@@ -304,10 +305,83 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	}
 	p.Identity = id
 
+	p.Policy = compilePolicy(d, node, workloads, p.Workloads)
+
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
 	return p, nil
+}
+
+// compilePolicy returns this node's set elements: receiver side for flows into
+// its workloads, sender side for flows out of them (by uid for
+// process/rootless workloads, by address for namespaced ones).
+func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Workload, local []plan.Workload) plan.Policy {
+	pol := plan.Policy{Mode: d.Policy.Mode}
+	if m := d.Nodes[node].Policy; m != "" {
+		pol.Mode = m
+	}
+	if pol.Mode == "" {
+		pol.Mode = decl.PolicyEnforce
+	}
+	if pol.Mode == decl.PolicyOff {
+		return pol
+	}
+
+	byName := map[string]plan.Workload{}
+	for _, ws := range all {
+		for _, w := range ws {
+			byName[w.Name] = w
+		}
+	}
+	for _, w := range local { // carries this node's uids and links
+		byName[w.Name] = w
+	}
+	nodeOf := func(name string) string { return d.Workloads[name].Node }
+
+	seen := map[plan.Flow]bool{}
+	addFlow := func(list *[]plan.Flow, f plan.Flow) {
+		key := f
+		key.Comment = ""
+		if !seen[key] {
+			seen[key] = true
+			*list = append(*list, f)
+		}
+	}
+	for _, f := range d.Flows {
+		for _, srcName := range f.From {
+			src := byName[srcName]
+			for _, to := range f.To {
+				dstName, portName, _ := strings.Cut(to, ":")
+				dst := byName[dstName]
+				var names []string
+				if portName != "" {
+					names = []string{portName}
+				} else {
+					names = decl.SortedKeys(d.Workloads[dstName].Ports)
+				}
+				for _, pn := range names {
+					port := d.Workloads[dstName].Ports[pn]
+					comment := fmt.Sprintf("%s -> %s:%s", srcName, dstName, pn)
+					el := plan.Flow{Src: src.Address, Dst: dst.Address, Proto: port.Proto, Port: port.Port, Comment: comment}
+					if nodeOf(dstName) == node {
+						addFlow(&pol.Flows, el) // receiver side
+					}
+					if nodeOf(srcName) == node {
+						switch src.Kind {
+						case decl.KindProcess, decl.KindRootless:
+							u := el
+							u.Src, u.UID = netip.Addr{}, src.UID
+							addFlow(&pol.UIDFlows, u) // sender side, by socket owner
+						default:
+							addFlow(&pol.Flows, el) // sender side, by (veth-bound) address
+						}
+					}
+				}
+			}
+		}
+	}
+	return pol
 }
 
 // nodeSubnets maps each node to <prefix>:<index>::/64.
@@ -389,7 +463,7 @@ func allocate(d *decl.Declarations, f *decl.Facts, subnets map[string]netip.Pref
 			used[a] = "workload " + name
 
 			pw := plan.Workload{Name: name, Kind: w.Kind, Address: a, Pinned: pinned, User: w.User,
-				Ports: map[string]int{}}
+				Ports: map[string]decl.Port{}}
 			for k, v := range w.Ports {
 				pw.Ports[k] = v
 			}

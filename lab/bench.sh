@@ -4,22 +4,17 @@
 # Usage: lab/bench.sh [routed|wireguard ...]       (default: both)
 #   DUR=5 REPS=3 lab/bench.sh                       seconds per run, runs per cell (median)
 #
-# A client on n1 running as web's user (uid 1001) talks to n2's overlay
-# address, so every packet takes the whole identity path: per-user routing and
-# user anti-spoofing on n1, reverse-path check and entry rule on n2. Every
-# variant is what `wlnet compile` renders; the benchmark writes no rules of
-# its own:
+# web (uid 1001, n1) talks to a declared `bench` workload (uid 3000, n2), so
+# every packet takes the whole path. Variants, all rendered by wlnet:
 #
-#   none        the identity filter removed (table inet wlnet deleted):
-#               the baseline
-#   filter      testdata/lab as rendered and applied
-#   +100        testdata/lab plus 100 declared process workloads on n1 and 100
-#               namespaced workloads on n2, rendered and applied: shows how
-#               the filter and the per-user rules scale with workloads
+#   none        table inet wlnet deleted (baseline)
+#   identity    policy: off
+#   policy      policy: enforce
+#   +100        policy: enforce, plus 100 workloads per node and 100 flows
 #
-# Metrics: TCP throughput and sender CPU (iperf3), request/response rate and
-# mean latency (netperf TCP_RR). Lab numbers are relative only: veth pairs on
-# one CPU-bound machine, no NIC. Compare variants within a transport.
+# TCP_CRR opens a connection per transaction: policy only checks a
+# connection's first packet, so that is where its cost shows. Lab numbers are
+# relative: veth pairs on one CPU-bound machine, no NIC.
 
 set -euo pipefail
 
@@ -28,8 +23,9 @@ source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 
 DUR="${DUR:-5}"
 REPS="${REPS:-3}"
-VARIANTS=(none filter +100)
+VARIANTS=(none identity policy +100)
 EXTRA=100
+BENCH_UID=3000
 
 TMP=""
 stop_servers() {   # they live in the lab's namespaces and would keep them alive
@@ -45,88 +41,108 @@ cleanup() {
   [[ -n $TMP ]] && rm -rf "$TMP"
 }
 
-# --- variants --------------------------------------------------------------------
-
-# testdata/lab plus EXTRA declared workloads: process workloads on n1 (users
-# u2001.. with uids 2001..), namespaced ones on n2.
-declare_extra() {   # <decl in> <facts in> <decl out> <facts out>
-  python3 - "$@" "$EXTRA" <<'EOF'
+# bench_decl <policy mode> <extra workloads> <tag>: testdata/lab plus the
+# bench workload and flow, the given policy mode and optionally EXTRA more
+# workloads per node with flows between them; compiled into <tmp>/<tag>.
+bench_decl() {
+  python3 - "$TMP/decl-$MODE.yml" "$FACTS" "$TMP/decl-$3.yml" "$TMP/facts-$3.yml" "$1" "$2" "$BENCH_UID" <<'EOF'
 import sys
-decl_in, facts_in, decl_out, facts_out, extra = sys.argv[1:6]
-extra = int(extra)
+decl_in, facts_in, decl_out, facts_out, mode, extra, buid = sys.argv[1:8]
+extra, buid = int(extra), int(buid)
 decl = open(decl_in).read()
-lines = [f"  b{i:03d}: {{ node: n1, kind: process, user: u{2000 + i}, ports: {{ p: 9000 }} }}" for i in range(1, extra + 1)]
-lines += [f"  d{i:03d}: {{ node: n2, kind: docker, ports: {{ p: 9000 }} }}" for i in range(1, extra + 1)]
-assert decl.count("\nworkloads:\n") == 1
-decl = decl.replace("\nworkloads:\n", "\nworkloads:\n" + "\n".join(lines) + "\n", 1)
-open(decl_out, "w").write(decl)
 facts = open(facts_in).read()
-users = "users: { www-data: 1001, app: 1002 }"
-assert facts.count(users) == 1, "n1's users line changed in testdata/lab/facts.yml"
-more = ", ".join(f"u{2000 + i}: {2000 + i}" for i in range(1, extra + 1))
-facts = facts.replace(users, "users: { www-data: 1001, app: 1002, " + more + " }")
+
+def once(text, old, new):
+    assert text.count(old) == 1, f"testdata/lab changed: {old!r}"
+    return text.replace(old, new)
+
+workloads = ['  bench: { node: n2, kind: process, user: u%d, address: "fdca:cf60:e073:2::be:4c",'
+             ' ports: { iperf: 5201, netctl: 12865, netdata: 12866 } }' % buid]
+flows = ["  - { from: web, to: [bench] }"]
+workloads += [f"  b{i:03d}: {{ node: n1, kind: process, user: u{2000 + i}, ports: {{ p: 9000 }} }}" for i in range(1, extra + 1)]
+workloads += [f"  d{i:03d}: {{ node: n2, kind: namespace, ports: {{ p: 9000 }} }}" for i in range(1, extra + 1)]
+flows += [f"  - {{ from: b{i:03d}, to: [d{i:03d}] }}" for i in range(1, extra + 1)]
+decl = once(decl, "\nworkloads:\n", "\nworkloads:\n" + "\n".join(workloads) + "\n")
+decl = once(decl, "policy:\n  mode: enforce", "policy:\n  mode: " + mode)
+decl = decl.rstrip("\n") + "\n" + "\n".join(flows) + "\n"
+open(decl_out, "w").write(decl)
+
+n1users = "users: { www-data: 1001, app: 1002 }"
+more = "".join(f", u{2000 + i}: {2000 + i}" for i in range(1, extra + 1))
+facts = once(facts, n1users, n1users[:-2] + more + " }")
+facts = once(facts, "\n  n2:\n", "\n  n2:\n    users: { u%d: %d }\n" % (buid, buid))
 open(facts_out, "w").write(facts)
 EOF
+  overlay_compile "$TMP" "$MODE" "$TMP/decl-$3.yml" "$TMP/facts-$3.yml" "$MODE-$3" n1 n2
 }
 
 set_variant() {
   case "$1" in
-    none)   lab exec n1 -- nft delete table inet wlnet; lab exec n2 -- nft delete table inet wlnet ;;
-    filter) overlay_apply "$TMP" "$MODE" n1 n2 >/dev/null ;;
-    +100)   declare_extra "$TMP/decl-$MODE.yml" "$FACTS" "$TMP/decl-$MODE-extra.yml" "$TMP/facts-$MODE-extra.yml"
-            overlay_compile "$TMP" "$MODE" "$TMP/decl-$MODE-extra.yml" "$TMP/facts-$MODE-extra.yml" \
-              "$MODE-extra" n1 n2
-            overlay_apply "$TMP" "$MODE-extra" n1 n2 >/dev/null ;;
+    none)     overlay_apply "$TMP" "$MODE-identity" n1 n2 >/dev/null
+              lab exec n1 -- nft delete table inet wlnet; lab exec n2 -- nft delete table inet wlnet ;;
+    identity) overlay_apply "$TMP" "$MODE-identity" n1 n2 >/dev/null ;;
+    policy)   overlay_apply "$TMP" "$MODE-policy" n1 n2 >/dev/null ;;
+    +100)     overlay_apply "$TMP" "$MODE-extra" n1 n2 >/dev/null ;;
   esac
 }
 
 as_web() { lab exec n1 -- setpriv --reuid 1001 --regid 1001 --clear-groups "$@"; }
 
-measure() {   # prints: gbps cpu_pct trans_per_s latency_us, or STALL
-  # A variant that drops legitimate traffic would leave iperf3/netperf
-  # waiting forever: bound every run.
-  local json rr limit=$(( DUR + 10 ))
-  json="$(as_web timeout "$limit" iperf3 -6 -c "$N2" -t "$DUR" -J)" || { echo STALL; return; }
-  rr="$(as_web timeout "$limit" netperf -6 -H "$N2" -l "$DUR" -t TCP_RR -P 0 -- -o THROUGHPUT,MEAN_LATENCY)" ||
-    { echo STALL; return; }
+measure() {   # prints: gbps cpu_pct rr_per_s latency_us crr_per_s, or STALL
+  # Bounded: a variant dropping legitimate traffic would hang the tools.
+  # netperf's data connections use the declared port 12866, not a random one.
+  local json rr crr limit=$(( DUR + 10 ))
+  json="$(as_web timeout "$limit" iperf3 -6 -c "$BENCH" -t "$DUR" -J)" || { echo STALL; return; }
+  rr="$(as_web timeout "$limit" netperf -6 -H "$BENCH" -p 12865 -l "$DUR" -t TCP_RR -P 0 -- -P ,12866 \
+    -o THROUGHPUT,MEAN_LATENCY)" || { echo STALL; return; }
+  crr="$(as_web timeout "$limit" netperf -6 -H "$BENCH" -p 12865 -l "$DUR" -t TCP_CRR -P 0 -- -P ,12866 \
+    -o THROUGHPUT)" || { echo STALL; return; }
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
 gbps = d["end"]["sum_received"]["bits_per_second"] / 1e9
 cpu = d["end"]["cpu_utilization_percent"]["host_total"]
 tps, lat = sys.argv[2].strip().split(",")
-print(f"{gbps:.2f} {cpu:.0f} {float(tps):.0f} {float(lat):.1f}")' "$json" "$rr"
+print(f"{gbps:.2f} {cpu:.0f} {float(tps):.0f} {float(lat):.1f} {float(sys.argv[3]):.0f}")' "$json" "$rr" "$crr"
 }
 
+pct() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%+.1f%%", (a - b) / b * 100 }'; }
 median() { sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }'; }
 
 bench_transport() {
   MODE="$1"
   overlay_lab_up "$MODE" "$TMP" >/dev/null || { echo "bench: lab setup failed ($MODE)" >&2; exit 1; }
-  N2="$(overlay_addr "$TMP" "$MODE" n2)"
+  bench_decl off 0 identity && bench_decl enforce 0 policy && bench_decl enforce "$EXTRA" extra ||
+    { echo "bench: compiling the variants failed ($MODE)" >&2; exit 1; }
+  overlay_apply "$TMP" "$MODE-identity" n1 n2 >/dev/null
+  BENCH="$(awk '$2 == "bench.wln" { print $1 }' "$TMP/$MODE-identity/n1/etc/wlnet/hosts")"
 
-  # Servers on n2, in the foreground of a shell that records their PIDs.
-  lab exec n2 -- sh -c 'iperf3 -6 -s >/dev/null 2>&1 & echo $! >"$1"; wait' sh "$TMP/iperf3.pid" &
-  lab exec n2 -- sh -c 'netserver -6 -D >/dev/null 2>&1 & echo $! >"$1"; wait' sh "$TMP/netserver.pid" &
-  sleep 1
+  # The lab's root writes the pidfiles: the workload user cannot write $TMP.
+  local as_bench=(setpriv --reuid "$BENCH_UID" --regid "$BENCH_UID" --clear-groups)
+  lab exec n2 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/iperf3.pid" \
+    "${as_bench[@]}" iperf3 -6 -s -B "$BENCH" >/dev/null 2>&1 &
+  lab exec n2 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/netserver.pid" \
+    "${as_bench[@]}" netserver -6 -L "$BENCH" -p 12865 -D >/dev/null 2>&1 &
+  wait_listen n2 "$BENCH_UID" tcp 5201 && wait_listen n2 "$BENCH_UID" tcp 12865 ||
+    { echo "bench: servers did not start ($MODE)" >&2; exit 1; }
 
-  local v r runs gbps cpu tps lat base_gbps="" base_tps=""
+  local v r runs gbps cpu tps lat crr base_gbps="" base_tps="" base_crr=""
   for v in "${VARIANTS[@]}"; do
     set_variant "$v"
     runs=()
     for r in $(seq 1 "$REPS"); do runs+=("$(measure)"); done
     if printf '%s\n' "${runs[@]}" | grep -q STALL; then
-      printf '%-10s %-8s %s\n' "$MODE" "$v" "STALL: traffic stopped (the variant drops legitimate packets)"
+      printf '%-10s %-9s %s\n' "$MODE" "$v" "STALL: traffic stopped (the variant drops legitimate packets)"
       continue
     fi
     gbps="$(printf '%s\n' "${runs[@]}" | awk '{ print $1 }' | median)"
     cpu="$(printf '%s\n' "${runs[@]}" | awk '{ print $2 }' | median)"
     tps="$(printf '%s\n' "${runs[@]}" | awk '{ print $3 }' | median)"
     lat="$(printf '%s\n' "${runs[@]}" | awk '{ print $4 }' | median)"
-    [[ -n $base_gbps ]] || { base_gbps="$gbps"; base_tps="$tps"; }
-    printf '%-10s %-8s %8s %7s  %6s%%  %9s %7s  %6s\n' "$MODE" "$v" "$gbps" \
-      "$(awk -v a="$gbps" -v b="$base_gbps" 'BEGIN { printf "%+.1f%%", (a - b) / b * 100 }')" "$cpu" \
-      "$tps" "$(awk -v a="$tps" -v b="$base_tps" 'BEGIN { printf "%+.1f%%", (a - b) / b * 100 }')" "$lat"
+    crr="$(printf '%s\n' "${runs[@]}" | awk '{ print $5 }' | median)"
+    [[ -n $base_gbps ]] || { base_gbps="$gbps"; base_tps="$tps"; base_crr="$crr"; }
+    printf '%-10s %-9s %8s %7s  %6s%%  %9s %7s  %6s  %8s %7s\n' "$MODE" "$v" "$gbps" \
+      "$(pct "$gbps" "$base_gbps")" "$cpu" "$tps" "$(pct "$tps" "$base_tps")" "$lat" "$crr" "$(pct "$crr" "$base_crr")"
   done
 
   stop_servers
@@ -145,8 +161,9 @@ main() {
   trap 'exit 130' INT TERM
   overlay_build "$TMP"
 
-  echo "DUR=${DUR}s REPS=$REPS (median); client: web's user on n1 -> n2; lab numbers are relative"
-  printf '%-10s %-8s %8s %7s  %7s  %9s %7s  %7s\n' transport variant "Gbit/s" "vs none" "tx cpu" "RR/s" "vs none" "lat µs"
+  echo "DUR=${DUR}s REPS=$REPS (median); client: web's user on n1 -> bench on n2; lab numbers are relative"
+  printf '%-10s %-9s %8s %7s  %7s  %9s %7s  %6s  %8s %7s\n' transport variant "Gbit/s" "vs none" "tx cpu" \
+    "RR/s" "vs none" "lat µs" "CRR/s" "vs none"
   for m in "${modes[@]}"; do bench_transport "$m"; done
 }
 

@@ -8,8 +8,8 @@ Every key, command and name is [listed below](#inputs-commands-and-files).
 wlnet is a private IPv6 network for a handful of Linux machines running a
 fixed set of workloads: Docker containers, other containers in network
 namespaces, rootless Podman containers and plain processes. Every workload has
-its own address, and that address is its identity, the base for policy
-between workloads. The machine side is a
+its own address, that address is its identity, and policy is a list of
+flows between workloads, checked on both ends. The machine side is a
 generated POSIX shell script that needs only `ip`, `nft` and `wg`, with
 no dependency on a particular service manager.
 
@@ -52,8 +52,11 @@ files.
 `wlnet.service` runs `apply up` at boot and on `systemctl reload wlnet`,
 and `apply down` when stopped, and logs to the journal. The firewall's
 counters
-(`spoof_drops`, `rpf_drops`, `entry_drops` and `public_drops`) stay at
-0 in normal running, apart from underlay noise in `entry_drops`.
+(`spoof_drops`, `rpf_drops`, `entry_drops`, `public_drops` and
+`policy_denied`) stay at
+0 in normal running, apart from underlay noise in `entry_drops` and
+denied flows in `policy_denied`, which are also logged with the prefix
+`wlnet policy denied:`.
 
 Everything wlnet creates is named `wln…`, tagged with route protocol 47,
 or lives in its own nftables table. It never touches anything else, and
@@ -121,7 +124,7 @@ runtime facts, and nothing inside the namespace can get past it. The
 namespace holds only the overlay: its `eth0`, the workload's addresses
 and a default route via the host. The runtime's own networking is not
 used, so there are no published ports. There is no bridge, so even
-traffic between two workloads on one machine crosses the host's filter.
+traffic between two workloads on one machine crosses the host's policy.
 
 A `process` workload is for what must share the host's network, such as
 a reverse proxy on a public address. A `rootless` workload is a rootless
@@ -161,15 +164,22 @@ an extra layer. The kernel's `rp_filter` cannot do this job: it covers
 only IPv4 and checks sources, not destinations.
 
 Bindings live in concatenated nftables sets, so each check is one rule
-whatever the number of workloads.
+whatever the number of workloads. The identity layer has no log mode,
+because policy would mean nothing without it.
 
 ### Policy on both ends
 
-Policy is designed and not built. Because every workload has its own
-address, a flow compiles to the same address rule on both ends. The
-receiving machine enforces it on its own, so a compromised machine cannot
-widen its workloads' reach. Replies and ICMPv6 are to be always allowed,
-with a log-only mode for rollouts.
+The receiving machine checks every flow into its workloads on its own,
+which is sound given the identity layer. The sending machine checks every
+flow out, so disallowed traffic stops before it crosses the transport. A
+compromised sender can skip its own check, and the receiver still refuses.
+Same-machine traffic between workloads on `wln0` is checked once, by uid,
+because the kernel gives it the destination's own address as source.
+
+Replies and ICMPv6 are always allowed. The modes are `enforce`, `log`
+(counted and logged, let through, for rollouts) and `off`. Only `enforce`
+keeps host services bound to `[::]` closed on the machine's overlay
+addresses.
 
 ### A generated script, not a daemon
 
@@ -183,9 +193,9 @@ load, the script stops there. systemd-networkd cannot express that
 ordering, which is one reason for a generated script.
 
 Re-applying leaves running workloads alone: addresses are synced rather
-than flushed, and WireGuard peers are set with `wg setconf`. The script
-runs `ip`, `nft` and `wg` on the rendered files, so they stay what the
-kernel loads.
+than flushed, and WireGuard peers are updated with `wg syncconf`, which
+keeps sessions. The script runs `ip`, `nft` and `wg` on the rendered
+files, so they stay what the kernel loads.
 
 Nothing watches routes and rules. A network manager that
 reconfigures a link it manages, such as systemd-networkd, may delete
@@ -225,14 +235,16 @@ with its line.
 | `overlay.domain` | the suffix of the names in the hosts file (`db.wln`) |
 | `transport.mode` | required: `wireguard` or `routed` |
 | `transport.mtu` | `0` (default) derives it from the underlay; else 1280 to 9000 |
+| `policy.mode` | `enforce` (default), `log` or `off` |
 | `nodes.<name>.index` | required: 1 to 65535, unique |
+| `nodes.<name>.policy` | overrides `policy.mode` on this node |
 | `workloads.<name>.node` | required: the node it runs on |
 | `workloads.<name>.kind` | required: `docker`, `namespace`, `process` or `rootless` |
 | `workloads.<name>.user` | `process`, `rootless`: required, the socket owner |
-| `workloads.<name>.ports` | named TCP ports: `{ http: 8080 }` |
+| `workloads.<name>.ports` | named ports: `{ http: 8080 }` (TCP) or `{ dns: { port: 53, proto: udp } }` |
 | `workloads.<name>.public_egress` | `true`: a second address in the node's public `/64`, for egress |
 | `workloads.<name>.address` | pins the workload's address in its node's `/64` |
-| `flows` | a list of `{ from, to }`: `from` names workloads, `to` names `workload` (all its ports) or `workload:port`; validated, not enforced |
+| `flows` | a list of `{ from, to }`: `from` names workloads, `to` names `workload` (all its ports) or `workload:port` |
 
 Node and workload names share one namespace of `a-z0-9-`.
 

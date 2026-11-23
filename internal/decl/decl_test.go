@@ -44,6 +44,18 @@ func TestUnknownKeyRejected(t *testing.T) {
 	}
 }
 
+// A port mapping has its own UnmarshalYAML, which does not inherit the
+// decoder's strictness, so a misspelled key must still be refused.
+func TestUnknownPortKeyRejected(t *testing.T) {
+	_, err := load(t, strings.Replace(valid, "ports: { sql: 5432 }", "ports: { sql: { port: 5432, protcol: udp } }", 1))
+	if err == nil || !strings.Contains(err.Error(), "protcol") {
+		t.Fatalf("want unknown-key error, got %v", err)
+	}
+	if _, err := load(t, strings.Replace(valid, "ports: { sql: 5432 }", "ports: { sql: { port: 5432, proto: udp } }", 1)); err != nil {
+		t.Fatalf("a valid port mapping refused: %v", err)
+	}
+}
+
 func TestAllErrorsReported(t *testing.T) {
 	_, err := load(t, `
 overlay: { prefix: "fdca:cf60:e073:1::/48" }
@@ -88,5 +100,31 @@ func TestOverlayPrefix(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("prefix %s: want %q, got %v", yml, want, err)
 		}
+	}
+}
+
+func TestPortsAndPolicy(t *testing.T) {
+	d, err := load(t, strings.Replace(valid, "ports: { sql: 5432 }",
+		"ports: { sql: 5432, stats: { port: 9121, proto: udp }, admin: { port: 9000 } }", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ports := d.Workloads["db"].Ports
+	if ports["sql"] != (Port{5432, "tcp"}) || ports["stats"] != (Port{9121, "udp"}) || ports["admin"] != (Port{9000, "tcp"}) {
+		t.Fatalf("ports: %+v", ports)
+	}
+
+	_, err = load(t, strings.Replace(valid, "ports: { sql: 5432 }", "ports: { sql: { port: 5432, proto: sctp } }", 1))
+	if err == nil || !strings.Contains(err.Error(), `proto "sctp"`) {
+		t.Fatalf("want proto error, got %v", err)
+	}
+
+	_, err = load(t, valid+"policy: { mode: strict }\n")
+	if err == nil || !strings.Contains(err.Error(), `policy.mode: "strict"`) {
+		t.Fatalf("want mode error, got %v", err)
+	}
+	_, err = load(t, strings.Replace(valid, "b: { index: 2 }", "b: { index: 2, policy: maybe }", 1))
+	if err == nil || !strings.Contains(err.Error(), `nodes.b.policy: "maybe"`) {
+		t.Fatalf("want node mode error, got %v", err)
 	}
 }

@@ -87,7 +87,7 @@ func TestApplyOrder(t *testing.T) {
 	order := []string{
 		`nft -f "$D/wlnet.nft"`,
 		"ip link add wln0 type dummy",
-		"wg setconf wlnwg",
+		"wg syncconf wlnwg",
 		"sync_addrs - wln0 ",
 		"ip -6 route flush table all proto 47",
 		`ip -6 -batch "$D/routes.batch"`,
@@ -230,5 +230,67 @@ func TestUserRules(t *testing.T) {
 	// app has no public egress: exactly one default route, web's.
 	if n := strings.Count(string(files["etc/wlnet/routes.batch"].Data), "route replace ::/0"); n != 1 {
 		t.Errorf("%d default routes, want 1 (web's)", n)
+	}
+}
+
+func TestPolicyChains(t *testing.T) {
+	files := renderLab(t, decl.ModeWireGuard, "n1")
+	nft := string(files["etc/wlnet/wlnet.nft"].Data)
+	// Base chains jump to the checks only on a positive match for overlay
+	// traffic, so IPv4 and non-overlay IPv6 keep the default accept.
+	for _, hook := range []string{"out", "in", "fwd"} {
+		want := "ip6 daddr fdca:cf60:e073::/48 jump policy_" + hook + "_overlay"
+		if !strings.Contains(nft, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(nft, "ip6 daddr != ") {
+		t.Error("negated ip6 match in the ruleset: it never matches IPv4 packets, which then fall through")
+	}
+	for _, want := range []string{
+		"1001 . fdca:cf60:e073:1:1ca8:cc84:b384:9450 . tcp . 3000 comment \"web -> app:http\"",
+		"1002 . fdca:cf60:e073:3::cac:e . udp . 9121 comment \"app -> cache:metrics\"",
+		"counter name \"policy_denied\"",
+		// Same-node traffic carries the destination's address as its
+		// source, so the log names the sending uid too.
+		"log prefix \"wlnet policy denied: \" level info flags skuid",
+		"\t\tdrop\n",
+	} {
+		if !strings.Contains(nft, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+}
+
+func TestPolicyModes(t *testing.T) {
+	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	render := func() string {
+		p, err := compile.Compile(d, f, "n3")
+		if err != nil {
+			t.Fatal(err)
+		}
+		files, err := Files(p, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(files["etc/wlnet/wlnet.nft"].Data)
+	}
+	n := d.Nodes["n3"]
+	n.Policy = decl.PolicyLog
+	d.Nodes["n3"] = n
+	if s := render(); !strings.Contains(s, "accept # mode log") || strings.Contains(s, "\t\tdrop\n") {
+		t.Error("mode log: deny must count and accept")
+	}
+	n.Policy = decl.PolicyOff
+	d.Nodes["n3"] = n
+	if s := render(); strings.Contains(s, "policy_") || !strings.Contains(s, "chain entry") {
+		t.Error("mode off: no policy chains, identity chains kept")
 	}
 }

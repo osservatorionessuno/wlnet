@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/osservatorionessuno/wlnet/internal/decl"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
 
@@ -102,9 +103,27 @@ table inet wlnet {
 	setBlock(&b, "link_addrs", "typeof iifname . ip6 saddr", linkAddrs)
 	setBlock(&b, "workload_addrs", "type ipv6_addr", userAddrs)
 	setBlock(&b, "addr_owner", "typeof ip6 saddr . meta skuid", owners)
+
+	pol := p.Policy
+	policy := pol.Mode == decl.PolicyEnforce || pol.Mode == decl.PolicyLog
+	if policy {
+		var flows, uidFlows []element
+		for _, f := range pol.Flows {
+			flows = append(flows, element{fmt.Sprintf("%s . %s . %s . %d", f.Src, f.Dst, f.Proto, f.Port), f.Comment})
+		}
+		for _, f := range pol.UIDFlows {
+			uidFlows = append(uidFlows, element{fmt.Sprintf("%d . %s . %s . %d", f.UID, f.Dst, f.Proto, f.Port), f.Comment})
+		}
+		setBlock(&b, "flows", "typeof ip6 saddr . ip6 daddr . meta l4proto . th dport", flows)
+		setBlock(&b, "uid_flows", "typeof meta skuid . ip6 daddr . meta l4proto . th dport", uidFlows)
+	}
 	b.WriteString("\n")
 
-	for _, c := range []string{"rpf_drops", "spoof_drops", "entry_drops", "public_drops"} {
+	counters := []string{"rpf_drops", "spoof_drops", "entry_drops", "public_drops"}
+	if policy {
+		counters = append(counters, "policy_denied")
+	}
+	for _, c := range counters {
 		fmt.Fprintf(&b, "\tcounter %s {}\n", c)
 	}
 
@@ -145,8 +164,69 @@ table inet wlnet {
 		# process/rootless workloads: their addresses leave the node only from their uid
 		oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop
 	}
-}
 `, id.OverlayPrefix, id.TransportLink)
+
+	if policy {
+		verdict := "drop"
+		if pol.Mode == decl.PolicyLog {
+			verdict = "accept # mode log: counted and logged, let through"
+		}
+		fmt.Fprintf(&b, `
+	# Policy (mode %[2]s): new connections into the overlay need a flow.
+	# Replies and ICMPv6 are always allowed.
+
+	# Base chains only send traffic *to the overlay* into the checks, by a
+	# positive match: everything else (IPv4 included: an ip6 match never
+	# matches an IPv4 packet, so a negated one would catch it) keeps the
+	# default accept.
+	chain policy_out {
+		type filter hook output priority filter; policy accept;
+		ip6 daddr %[1]s jump policy_out_overlay
+	}
+	chain policy_in {
+		type filter hook input priority filter; policy accept;
+		ip6 daddr %[1]s jump policy_in_overlay
+	}
+	chain policy_fwd {
+		type filter hook forward priority filter; policy accept;
+		ip6 daddr %[1]s jump policy_fwd_overlay
+	}
+
+	chain policy_out_overlay {
+		# sent from this node (its process/rootless workloads, or anything
+		# local): matched on the socket owner, wherever it goes
+		ct state established,related accept
+		meta l4proto ipv6-icmp accept
+		meta skuid . ip6 daddr . meta l4proto . th dport @uid_flows accept
+		jump policy_deny
+	}
+
+	chain policy_in_overlay {
+		# arriving for this node's process/rootless workloads; same-node
+		# traffic (lo) was checked in policy_out by socket owner
+		ct state established,related accept
+		meta l4proto ipv6-icmp accept
+		iifname "lo" accept
+		ip6 saddr . ip6 daddr . meta l4proto . th dport @flows accept
+		jump policy_deny
+	}
+
+	chain policy_fwd_overlay {
+		# to and from this node's namespaced workloads
+		ct state established,related accept
+		meta l4proto ipv6-icmp accept
+		ip6 saddr . ip6 daddr . meta l4proto . th dport @flows accept
+		jump policy_deny
+	}
+
+	chain policy_deny {
+		counter name "policy_denied"
+		limit rate 10/second log prefix "wlnet policy denied: " level info flags skuid
+		%[3]s
+	}
+`, id.OverlayPrefix, pol.Mode, verdict)
+	}
+	b.WriteString("}\n")
 	return &b
 }
 
@@ -196,7 +276,7 @@ func addrs(as []netip.Addr) []string {
 func wireguardConf(wg *plan.WireGuard) *strings.Builder {
 	var b strings.Builder
 	b.WriteString(header)
-	b.WriteString("# For `wg setconf`. The private key is set separately from " + wg.PrivateKeyFile + ",\n" +
+	b.WriteString("# For `wg syncconf`. The private key is set separately from " + wg.PrivateKeyFile + ",\n" +
 		"# generated on this node (wg genkey, mode 0600); it never leaves it.\n")
 	fmt.Fprintf(&b, "[Interface]\nListenPort = %d\n", wg.ListenPort)
 	for _, peer := range wg.Peers {
@@ -301,7 +381,9 @@ up() {
 	if p.WireGuard != nil {
 		fmt.Fprintf(&b, `	ip link show %[1]s >/dev/null 2>&1 || ip link add %[1]s type wireguard
 	ip link set %[1]s mtu %[2]d
-	wg setconf %[1]s "$D/wireguard.conf"
+	# syncconf, not setconf: setconf drops peers' sessions, cutting traffic
+	# they initiate until they re-handshake (~10 s).
+	wg syncconf %[1]s "$D/wireguard.conf"
 	wg set %[1]s private-key "$D/wireguard.key"
 	ip link set %[1]s up
 `, plan.WireGuardLink, p.MTU)

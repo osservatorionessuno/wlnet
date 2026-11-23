@@ -41,6 +41,7 @@ const (
 type Declarations struct {
 	Overlay   Overlay             `yaml:"overlay"`
 	Transport Transport           `yaml:"transport"`
+	Policy    Policy              `yaml:"policy"`
 	Nodes     map[string]Node     `yaml:"nodes"`
 	Workloads map[string]Workload `yaml:"workloads"`
 	Flows     []Flow              `yaml:"flows"`
@@ -71,13 +72,62 @@ type Node struct {
 	// It is explicit so adding a node never renumbers the others. 0 is
 	// reserved.
 	Index int `yaml:"index"`
+	// Policy overrides Policy.Mode for this node (e.g. log during a rollout).
+	Policy PolicyMode `yaml:"policy"`
+}
+
+// PolicyMode is what happens to traffic into the overlay that no flow
+// allows.
+type PolicyMode string
+
+const (
+	PolicyEnforce PolicyMode = "enforce" // dropped (default)
+	PolicyLog     PolicyMode = "log"     // counted and logged, let through
+	PolicyOff     PolicyMode = "off"     // identity layer only
+)
+
+type Policy struct {
+	Mode PolicyMode `yaml:"mode"` // empty = enforce
+}
+
+// Port is a declared port, in YAML either a number (TCP) or
+// { port: N, proto: tcp|udp }.
+type Port struct {
+	Port  int    `yaml:"port"`
+	Proto string `yaml:"proto"`
+}
+
+func (p *Port) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		p.Proto = "tcp"
+		return n.Decode(&p.Port)
+	}
+	// Node.Decode does not inherit the decoder's KnownFields, so a typo
+	// would silently mean tcp.
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if k := n.Content[i]; k.Value != "port" && k.Value != "proto" {
+				return fmt.Errorf("line %d: field %s not found in a port (port, proto)", k.Line, k.Value)
+			}
+		}
+	}
+	type plain Port
+	var v plain
+	if err := n.Decode(&v); err != nil {
+		return err
+	}
+	*p = Port(v)
+	if p.Proto == "" {
+		p.Proto = "tcp"
+	}
+	return nil
 }
 
 type Workload struct {
-	Node  string         `yaml:"node"`
-	Kind  Kind           `yaml:"kind"`
-	User  string         `yaml:"user"` // process, rootless: the identity the address is bound to
-	Ports map[string]int `yaml:"ports"`
+	Node  string          `yaml:"node"`
+	Kind  Kind            `yaml:"kind"`
+	User  string          `yaml:"user"` // process, rootless: the identity the address is bound to
+	Ports map[string]Port `yaml:"ports"`
 	// Address pins the workload's overlay address inside its node's /64.
 	// Unset, the interface ID is hashed from the workload's name, so it
 	// never depends on which other workloads exist.
@@ -208,6 +258,18 @@ func (d *Declarations) Validate() error {
 		add("overlay.prefix: fd00::/48 has no random Global ID; generate one (RFC 4193)")
 	}
 
+	modes := map[string]PolicyMode{"policy.mode": d.Policy.Mode}
+	for _, n := range sortedKeys(d.Nodes) {
+		modes["nodes."+n+".policy"] = d.Nodes[n].Policy
+	}
+	for _, where := range sortedKeys(modes) {
+		switch modes[where] {
+		case "", PolicyEnforce, PolicyLog, PolicyOff:
+		default:
+			add("%s: %q, want enforce, log or off", where, modes[where])
+		}
+	}
+
 	switch d.Transport.Mode {
 	case ModeRouted, ModeWireGuard:
 	default:
@@ -264,8 +326,11 @@ func (d *Declarations) Validate() error {
 			if !nameRE.MatchString(p) {
 				add("%s.ports: invalid port name %q", where, p)
 			}
-			if port < 1 || port > 65535 {
-				add("%s.ports.%s: %d out of range", where, p, port)
+			if port.Port < 1 || port.Port > 65535 {
+				add("%s.ports.%s: %d out of range", where, p, port.Port)
+			}
+			if port.Proto != "tcp" && port.Proto != "udp" {
+				add("%s.ports.%s: proto %q, want tcp or udp", where, p, port.Proto)
 			}
 		}
 		if w.Address.IsValid() && (!w.Address.Is6() || w.Address.Is4In6()) {

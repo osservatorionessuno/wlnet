@@ -182,21 +182,24 @@ run_transport() {
     fail "api's veth: a foreign source address got through"
   fi
 
-  # Re-applying must leave running workloads alone: addresses are synced (the
-  # foreign one above goes, api's stays), not flushed and re-added. The ping
-  # uses api's address explicitly: the foreign one is still there when it
-  # starts, and packets the kernel sends from it are rightly dropped.
-  local out="$TMP/$mode/n2" log="$TMP/reapply-ping.log"
+  # Re-applying must not disturb traffic in either direction, and a peer's
+  # WireGuard session must survive it. The ping binds api's address because
+  # the foreign one added above is still there when it starts, and would be
+  # chosen and dropped.
+  local out="$TMP/$mode/n2" log="$TMP/reapply-ping.log" log2="$TMP/reapply-ping-in.log"
   lab exec n2 -- ip netns exec "$ns" ping -6 -c 30 -i 0.05 -W1 -I "$api" "$n1a" >"$log" 2>&1 &
   local pinger=$!
+  lab exec n1 -- ping -6 -c 30 -i 0.05 -W1 "$api" >"$log2" 2>&1 &
+  local pinger2=$!
   sleep 0.3
   lab exec n2 -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up
   wait "$pinger" || true
-  if grep -q ' 0% packet loss' "$log" &&
+  wait "$pinger2" || true
+  if grep -q ' 0% packet loss' "$log" && grep -q ' 0% packet loss' "$log2" &&
      [[ $(inns ip -6 -o addr show dev eth0 scope global | awk '{ print $4 }' | tr '\n' ' ') == "$api/128 " ]]; then
-    pass "re-applying during traffic: no packet lost; foreign address removed, api's kept"
+    pass "re-applying during traffic: no packet lost either way; foreign address removed, api's kept"
   else
-    fail "re-applying during traffic: $(grep -o '[0-9.]*% packet loss' "$log"); addresses: $(inns ip -6 -o addr show dev eth0 scope global | awk '{ print $4 }' | tr '\n' ' ')"
+    fail "re-applying during traffic: out $(grep -o '[0-9.]*% packet loss' "$log"), in $(grep -o '[0-9.]*% packet loss' "$log2"); addresses: $(inns ip -6 -o addr show dev eth0 scope global | awk '{ print $4 }' | tr '\n' ' ')"
   fi
 
   # The lab's nodes share /run/netns, so this also checks that another node's
@@ -221,6 +224,72 @@ run_transport() {
     fail "IPv6 forwarding off: apply did not refuse cleanly"
   fi
   lab exec n2 -- sysctl -qw net.ipv6.conf.all.forwarding=1
+
+  # Listeners run as their workload: its uid, or in its namespace.
+  local cache; cache="$(addr_of cache)"
+  probe_listen "$TMP/l-web.pid"    n1 1001      tcp "$web"   8080
+  probe_listen "$TMP/l-app.pid"    n1 1002      tcp "$app"   3000
+  probe_listen "$TMP/l-api.pid"    n2 "ns:$ns"  tcp "$api"   8000
+  probe_listen "$TMP/l-cache.pid"  n3 1003      tcp "$cache" 6379
+  probe_listen "$TMP/l-cacheu.pid" n3 1003      udp "$cache" 9121
+  wait_listen n1 1001 tcp 8080; wait_listen n1 1002 tcp 3000; wait_listen n2 "ns:$ns" tcp 8000
+  wait_listen n3 1003 tcp 6379; wait_listen n3 1003 udp 9121
+
+  local desc node who proto dst port want got ok_n=0 wrong=()
+  while read -r desc node who proto dst port want; do
+    if probe "$node" "$who" "$proto" "${!dst}" "$port"; then got=allow; else got=deny; fi
+    if [[ $got == "$want" ]]; then ok_n=$((ok_n + 1)); else wrong+=("$desc: $got, want $want"); fi
+  done <<EOF
+web->app:http(same-node) n1 1001 tcp app 3000 allow
+web->api:http(ns) n1 1001 tcp api 8000 allow
+app->cache:redis n1 1002 tcp cache 6379 allow
+app->cache:metrics(udp) n1 1002 udp cache 9121 allow
+api->cache:redis(from-ns) n2 ns:$ns tcp cache 6379 allow
+web->cache:redis n1 1001 tcp cache 6379 deny
+web->cache:metrics(udp) n1 1001 udp cache 9121 deny
+app->web:http(same-node) n1 1002 tcp web 8080 deny
+api->app:http(from-ns) n2 ns:$ns tcp app 3000 deny
+cache->api:http n3 1003 tcp api 8000 deny
+root@n1->cache:redis n1 root tcp cache 6379 deny
+EOF
+  if [[ ${#wrong[@]} -eq 0 ]]; then
+    pass "policy: all $ok_n flow checks as declared (5 allowed, 6 denied; tcp, udp, same-node, namespaces)"
+  else
+    fail "policy: ${wrong[*]}"
+  fi
+
+  # With n1's sender-side policy gone, n3 must still refuse on its own.
+  lab exec n1 -- nft flush chain inet wlnet policy_out
+  before="$(counter n3 policy_denied)"
+  if ! probe n1 1001 tcp "$cache" 6379 && [[ $(counter n3 policy_denied) -gt $before ]]; then
+    pass "policy: without the sender's check, the receiver still denies (policy_denied on n3)"
+  else
+    fail "policy: the receiver let an undeclared flow in"
+  fi
+
+  local variant
+  for variant in log off; do
+    sed -E "s/^  n3: \{ index: 3 \}/  n3: { index: 3, policy: $variant }/" "$TMP/decl-$mode.yml" >"$TMP/decl-$mode-$variant.yml"
+    overlay_compile "$TMP" "$mode" "$TMP/decl-$mode-$variant.yml" "$FACTS" "$mode-$variant" n3
+    overlay_apply "$TMP" "$mode-$variant" n3 >/dev/null
+  done 2>/dev/null
+  overlay_apply "$TMP" "$mode-log" n3 >/dev/null
+  before="$(counter n3 policy_denied)"
+  if probe n1 1001 tcp "$cache" 6379 && [[ $(counter n3 policy_denied) -gt $before ]]; then
+    pass "policy mode log: an undeclared flow passes and is counted"
+  else
+    fail "policy mode log"
+  fi
+  overlay_apply "$TMP" "$mode-off" n3 >/dev/null
+  if probe n1 1001 tcp "$cache" 6379 && ! lab exec n3 -- nft list chain inet wlnet policy_in >/dev/null 2>&1; then
+    pass "policy mode off: no policy chains, identity layer only"
+  else
+    fail "policy mode off"
+  fi
+  overlay_apply "$TMP" "$mode" n1 n3 >/dev/null
+
+  local f
+  for f in "$TMP"/l-*.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
 }
 
 main() {

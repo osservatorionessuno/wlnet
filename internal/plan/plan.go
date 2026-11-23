@@ -70,7 +70,7 @@ type Plan struct {
 	Identity  Identity
 	UserRules []UserRule
 
-	// 4. policy: TODO (roadmap step 6).
+	Policy Policy
 
 	Warnings []string
 }
@@ -94,6 +94,29 @@ type Identity struct {
 	// LinkSpoof lists namespaced workloads, whose veth may send only their
 	// addresses.
 	LinkSpoof []Spoof
+}
+
+// Policy holds the allowed flows as set elements. Traffic into the overlay
+// that matches none and is not a reply or ICMPv6 is denied as Mode says.
+type Policy struct {
+	Mode decl.PolicyMode
+	// Flows match src . dst . proto . port, for traffic arriving for this
+	// node's workloads and traffic its namespaced workloads send.
+	Flows []Flow
+	// UIDFlows: uid . dst . proto . port. Checked for traffic sent by this
+	// node's process/rootless workloads (socket owner), wherever it goes.
+	UIDFlows []Flow
+}
+
+// Flow is one allowed source, destination, protocol and port. The source
+// is Src in Flows and UID in UIDFlows.
+type Flow struct {
+	Src     netip.Addr
+	UID     int
+	Dst     netip.Addr
+	Proto   string
+	Port    int
+	Comment string
 }
 
 // Namespace is /run/netns/Name with a veth pair: Link on the host side
@@ -172,7 +195,7 @@ type Workload struct {
 	UID           int    // process, rootless (fact)
 	Link          string // docker, namespace: host side of its veth
 	Netns         string // namespace: /run/netns/<Netns>
-	Ports         map[string]int
+	Ports         map[string]decl.Port
 }
 
 // Addrs: the workload's addresses (ULA, and public if any).
