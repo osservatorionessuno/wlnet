@@ -237,7 +237,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			}
 			w.UID = uid
 			if other, dup := uidOwner[uid]; dup && ok {
-				add("workloads %s and %s on %s share uid %d: each process/rootless workload needs "+
+				add("workloads %s and %s on %s share uid %d: each process workload needs "+
 					"its own user, its identity on the node", other, w.Name, node, uid)
 			}
 			uidOwner[uid] = w.Name
@@ -298,9 +298,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		}
 		id.UserSpoof = append(id.UserSpoof, plan.Spoof{Workload: w.Name, UID: w.UID, Addrs: w.Addrs()})
 
-		// A rootless workload with a single address needs no rule: the
-		// operator runs pasta with --outbound <its ULA>.
-		if w.Kind == decl.KindRootless && !w.PublicAddress.IsValid() {
+		if w.Source == decl.SourceBound && !w.PublicAddress.IsValid() {
 			continue
 		}
 		// The table holds the node's overlay routes with this workload's
@@ -333,9 +331,9 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	return p, nil
 }
 
-// compilePolicy returns this node's set elements: receiver side for flows into
-// its workloads, sender side for flows out of them (by uid for
-// process/rootless workloads, by address for namespaced ones).
+// compilePolicy returns this node's set elements: the receiver side for
+// flows into its workloads, and the sender side for flows out of them, by
+// uid for process workloads and by address for namespaced ones.
 func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Workload, local []plan.Workload) plan.Policy {
 	pol := plan.Policy{Mode: d.Policy.Mode}
 	if m := d.Nodes[node].Policy; m != "" {
@@ -389,7 +387,7 @@ func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Work
 					}
 					if nodeOf(srcName) == node {
 						switch src.Kind {
-						case decl.KindProcess, decl.KindRootless:
+						case decl.KindProcess:
 							u := el
 							u.Src, u.UID = netip.Addr{}, src.UID
 							addFlow(&pol.UIDFlows, u) // sender side, by socket owner
@@ -482,7 +480,7 @@ func allocate(d *decl.Declarations, f *decl.Facts, subnets map[string]netip.Pref
 			}
 			used[a] = "workload " + name
 
-			pw := plan.Workload{Name: name, Kind: w.Kind, Address: a, Pinned: pinned, User: w.User,
+			pw := plan.Workload{Name: name, Kind: w.Kind, Address: a, Pinned: pinned, User: w.User, Source: w.Source,
 				Ports: map[string]decl.Port{}}
 			for k, v := range w.Ports {
 				pw.Ports[k] = v

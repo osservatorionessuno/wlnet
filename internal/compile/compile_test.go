@@ -330,7 +330,7 @@ func TestIdentity(t *testing.T) {
 			t.Fatalf("web: %+v", s) // ULA and public address
 		}
 	}
-	// web (process) has a rule; app (rootless, one address) relies on pasta --outbound.
+	// web has a rule, and app's source is bound.
 	if len(p.UserRules) != 1 || p.UserRules[0].Workload != "web" {
 		t.Fatalf("user rules: %+v", p.UserRules)
 	}
@@ -539,7 +539,7 @@ func TestPolicyModes(t *testing.T) {
 	}
 }
 
-func TestRootlessUserRule(t *testing.T) {
+func TestBoundSource(t *testing.T) {
 	d, f := lab(t)
 	rules := func() []string {
 		var names []string
@@ -549,14 +549,14 @@ func TestRootlessUserRule(t *testing.T) {
 		return names
 	}
 	if got := rules(); len(got) != 1 || got[0] != "web" {
-		t.Fatalf("rootless app without public egress: rules %v", got)
+		t.Fatalf("bound app: rules %v", got)
 	}
-	// With two addresses, pasta --outbound cannot choose: app needs its rule.
+	// With two addresses, one bound source cannot cover both: app needs its rule.
 	w := d.Workloads["app"]
 	w.PublicEgress = true
 	d.Workloads["app"] = w
 	if got := rules(); len(got) != 2 {
-		t.Fatalf("rootless app with public egress: rules %v", got)
+		t.Fatalf("bound app with public egress: rules %v", got)
 	}
 }
 

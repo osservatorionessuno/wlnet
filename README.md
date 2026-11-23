@@ -22,11 +22,11 @@ wlnet is experimental, and its formats and commands may change.
 Everything described here is covered by the unit tests, which run in CI,
 and by the local suites under [Development](#development): both
 transports, the identity filter, policy and the `namespace` and
-`process` kinds, but not the `rootless` kind.
+`process` kinds, except rootless containers through pasta.
 
 Known limits:
 
-- Workloads on the host's network (`process`, `rootless`) have weaker
+- Workloads on the host's network (`kind: process`) have weaker
   guarantees than those with a namespace of their own.
 - Renaming a workload changes its address.
 - `docker` workloads get their anti-spoofing rule but are not wired.

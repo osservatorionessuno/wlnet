@@ -24,7 +24,7 @@ it does not start or restart them.
  policy      which workloads may reach which ports        (flows)
  identity    a source address is the workload it claims   (anti-spoofing)
  attachment  how a workload gets its address              (docker | namespace |
-                                                          process | rootless)
+                                                          process)
  transport   machine to machine                           (wireguard | routed)
 ```
 
@@ -119,11 +119,11 @@ for them and could forge their addresses.
 
 ### Two attachment tiers
 
-| | `namespace`, `docker` | `process`, `rootless` |
+| | `namespace`, `docker` | `process` |
 |---|---|---|
 | identity rests on | the host end of the veth | the uid that created the socket |
-| outgoing source | source selection inside the namespace | a per-user routing rule, or pasta's `--outbound` |
-| traffic | forwarded | local; `rootless` through pasta |
+| outgoing source | source selection inside the namespace | a per-user routing rule, or the app binds it |
+| traffic | forwarded | local; rootless containers through pasta |
 
 A namespaced workload's identity is the interface its packets arrive on,
 which the compiler names. Anti-spoofing is a static rule needing no
@@ -134,12 +134,13 @@ used, so there are no published ports. There is no bridge, so even
 traffic between two workloads on one machine crosses the host's policy.
 
 A `process` workload is for what must share the host's network, such as
-a reverse proxy on a public address. A `rootless` workload is a rootless
-Podman container, whose pasta re-originates its connections as the
-user's own sockets. Their identity is weaker, because on the same machine
-it rests on the uid rather than the address. A `rootless` workload gets
-its source from pasta's `--outbound`, with no routing rule, unless it
-also has a public egress address, which one bound source cannot cover.
+a reverse proxy on a public address, or a rootless container, whose
+pasta re-originates its connections as the user's own sockets. Its
+identity is weaker, because on the same machine it rests on the uid
+rather than the address. An application that binds its address itself
+(pasta does, with `--outbound`) can declare `source: bound` and skip the
+routing rule, unless the workload also has a public egress address, which
+one bound source cannot cover.
 
 ### Docker needs a holder
 
@@ -178,7 +179,7 @@ The receiving machine checks every flow into its workloads on its own,
 which is sound given the identity layer. The sending machine checks every
 flow out, so disallowed traffic stops before it crosses the transport. A
 compromised sender can skip its own check, and the receiver still refuses.
-Same-machine traffic between workloads on `wln0` is checked once, by uid,
+Same-machine traffic between process workloads is checked once, by uid,
 because the kernel gives it the destination's own address as source.
 
 Replies and ICMPv6 are always allowed. The modes are `enforce`, `log`
@@ -250,9 +251,10 @@ with its line.
 | `nodes.<name>.index` | required: 1 to 65535, unique |
 | `nodes.<name>.policy` | overrides `policy.mode` on this node |
 | `workloads.<name>.node` | required: the node it runs on |
-| `workloads.<name>.kind` | required: `docker`, `namespace`, `process` or `rootless` |
-| `workloads.<name>.user` | `process`, `rootless`: required, the socket owner |
+| `workloads.<name>.kind` | required: `docker`, `namespace` or `process` |
+| `workloads.<name>.user` | `process`: required, the socket owner |
 | `workloads.<name>.ports` | named ports: `{ http: 8080 }` (TCP) or `{ dns: { port: 53, proto: udp } }` |
+| `workloads.<name>.source` | `process`: `bound` if the application binds its address itself |
 | `workloads.<name>.public_egress` | `true`: a second address in the node's public `/64`, for egress |
 | `workloads.<name>.address` | pins the workload's address in its node's `/64` |
 | `flows` | a list of `{ from, to }`: `from` names workloads, `to` names `workload` (all its ports) or `workload:port` |
@@ -286,7 +288,7 @@ the machine, which never leaves it. `compile` also writes
 `wlnet.service` for `/etc/systemd/system`, which runs it. Namespaces are
 at `/run/netns/wln-<node>.<workload>`. The interfaces are `wln0`, `wlnwg`
 and the host veth ends `wlnv<8 hex digits>`. Routes and rules carry
-route protocol 47, a workload's per-user routing uses table and rule
+route protocol 47, a `process` workload's routing uses table and rule
 preference 4700+*n*, and the firewall is `table inet wlnet`.
 
 ## Related projects

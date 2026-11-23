@@ -237,8 +237,8 @@ run_transport() {
   wait_listen n1 1001 tcp 8080; wait_listen n1 1002 tcp 3000; wait_listen n2 "ns:$ns" tcp 8000
   wait_listen n3 1003 tcp 6379; wait_listen n3 1003 udp 9121
 
-  # app is rootless: in production pasta binds its connections to app's
-  # address (--outbound); here the probe does.
+  # app's source is bound (e.g. pasta --outbound in production); here the
+  # probe binds it.
   local desc node who proto dst port want got src ok_n=0 wrong=()
   while read -r desc node who proto dst port want; do
     src=""; [[ $who == 1002 ]] && src="$app"

@@ -29,9 +29,8 @@ const (
 type Kind string
 
 const (
-	KindProcess  Kind = "process"  // plain process, address on wln0, bound to a user
-	KindRootless Kind = "rootless" // rootless podman via pasta, address on wln0, bound to a user
-	KindDocker   Kind = "docker"   // rootful docker in a holder container's namespace, wired by the watcher (not yet)
+	KindProcess Kind = "process" // address on wln0, bound to a user: plain processes, rootless containers (pasta)
+	KindDocker  Kind = "docker"  // rootful docker in a holder container's namespace, wired by the watcher (not yet)
 	// KindNamespace: apply creates /run/netns/wln-<node>.<workload>; the
 	// workload joins it by path (podman --network ns:…, ip netns exec).
 	KindNamespace Kind = "namespace"
@@ -127,11 +126,20 @@ func (p *Port) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+type Source string
+
+const SourceBound Source = "bound"
+
 type Workload struct {
-	Node  string          `yaml:"node"`
-	Kind  Kind            `yaml:"kind"`
-	User  string          `yaml:"user"` // process, rootless: the identity the address is bound to
-	Ports map[string]Port `yaml:"ports"`
+	Node string `yaml:"node"`
+	Kind Kind   `yaml:"kind"`
+	User string `yaml:"user"` // process: the identity the address is bound to
+	// Source (process only): "bound" when something else makes the workload's
+	// connections leave from its ULA (pasta --outbound, the application's own
+	// bind setting), so it needs no per-user routing rule. Unset: the overlay
+	// adds one. Ignored with public egress: one bound source cannot cover two.
+	Source Source          `yaml:"source"`
+	Ports  map[string]Port `yaml:"ports"`
 	// Address pins the workload's overlay address inside its node's /64.
 	// Unset, the interface ID is hashed from the workload's name, so it
 	// never depends on which other workloads exist.
@@ -199,7 +207,7 @@ type NodeFacts struct {
 	// addresses, on Interface (e.g. fe80::1). Needed with public_egress.
 	PublicGateway netip.Addr `yaml:"public_gateway"`
 
-	// Users: numeric uid of each process/rootless workload user on this
+	// Users: numeric uid of each process workload user on this
 	// node. Anti-spoofing and per-user routing rules work on uids.
 	Users map[string]int `yaml:"users"`
 
@@ -327,7 +335,7 @@ func (d *Declarations) Validate() error {
 			add("%s: node %q not declared", where, w.Node)
 		}
 		switch w.Kind {
-		case KindProcess, KindRootless:
+		case KindProcess:
 			if w.User == "" {
 				add("%s: kind %s needs user (the identity its address is bound to)", where, w.Kind)
 			}
@@ -336,7 +344,13 @@ func (d *Declarations) Validate() error {
 				add("%s: user does not apply to kind %s (identity is its veth)", where, w.Kind)
 			}
 		default:
-			add("%s: kind %q, want process, rootless, namespace or docker", where, w.Kind)
+			add("%s: kind %q, want process, namespace or docker", where, w.Kind)
+		}
+		switch {
+		case w.Source != "" && w.Source != SourceBound:
+			add("%s.source: %q, want bound or unset", where, w.Source)
+		case w.Source != "" && w.Kind != KindProcess:
+			add("%s.source: only for kind process", where)
 		}
 		for p, port := range w.Ports {
 			if !nameRE.MatchString(p) {

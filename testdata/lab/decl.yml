@@ -19,7 +19,8 @@ nodes:
 workloads:
   web:   { node: n1, kind: process,  user: www-data, ports: { http: 8080 },
            public_egress: true }
-  app:   { node: n1, kind: rootless, user: app,      ports: { http: 3000 } }
+  app:   { node: n1, kind: process,  user: app,      ports: { http: 3000 },
+           source: bound }   # e.g. a rootless container: pasta --outbound
   db:    { node: n2, kind: docker,   ports: { sql: 5432 } }
   api:   { node: n2, kind: namespace, ports: { http: 8000 } }
   cache: { node: n3, kind: process,  user: cache,

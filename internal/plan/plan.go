@@ -26,7 +26,7 @@ const (
 )
 
 const (
-	DummyLink     = LinkPrefix + "0"  // holds node and process/rootless workload addresses (ULA and public)
+	DummyLink     = LinkPrefix + "0"  // holds node and process workload addresses (ULA and public)
 	WireGuardLink = LinkPrefix + "wg" // wireguard transport
 	// NamespacePrefix starts "<node>.<workload>" namespace names. The node
 	// in the name lets apply remove only this node's stale namespaces.
@@ -88,7 +88,7 @@ type Identity struct {
 	PeerSubnets []netip.Prefix
 	// PublicAddrs: this node's public egress addresses: replies only.
 	PublicAddrs []netip.Addr
-	// UserSpoof: process/rootless workloads; their addresses may leave the
+	// UserSpoof lists process workloads, whose addresses may leave the
 	// node only from sockets of their uid.
 	UserSpoof []Spoof
 	// LinkSpoof lists namespaced workloads, whose veth may send only their
@@ -103,8 +103,8 @@ type Policy struct {
 	// Flows match src . dst . proto . port, for traffic arriving for this
 	// node's workloads and traffic its namespaced workloads send.
 	Flows []Flow
-	// UIDFlows: uid . dst . proto . port. Checked for traffic sent by this
-	// node's process/rootless workloads (socket owner), wherever it goes.
+	// UIDFlows match uid . dst . proto . port, by socket owner, for traffic
+	// this node's process workloads send, wherever it goes.
 	UIDFlows []Flow
 }
 
@@ -194,10 +194,11 @@ type Workload struct {
 	// PublicAddress: provider-routed, internet egress only (zero if the
 	// workload has no public_egress).
 	PublicAddress netip.Addr
-	User          string // process, rootless
-	UID           int    // process, rootless (fact)
-	Link          string // docker, namespace: host side of its veth
-	Netns         string // namespace: /run/netns/<Netns>
+	User          string      // process
+	UID           int         // process (fact)
+	Source        decl.Source // process: bound means no per-user rule
+	Link          string      // docker, namespace: host side of its veth
+	Netns         string      // namespace: /run/netns/<Netns>
 	Ports         map[string]decl.Port
 }
 

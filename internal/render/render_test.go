@@ -225,7 +225,7 @@ func TestUserRules(t *testing.T) {
 	contains(t, files, "etc/wlnet/routes.batch",
 		"route replace fdca:cf60:e073:3::/64 dev wlnwg src "+web+" table 4700 proto 47",
 		"route replace ::/0 via fe80::1 dev eth0 src "+webP+" table 4700 proto 47")
-	// app is rootless with one address: pasta --outbound, no rule.
+	// app's source is bound: no rule.
 	lacks(t, files, "etc/wlnet/rules.batch", "uidrange 1002-1002")
 	lacks(t, files, "etc/wlnet/routes.batch", "src "+app)
 	// app has no public egress: exactly one default route, web's.

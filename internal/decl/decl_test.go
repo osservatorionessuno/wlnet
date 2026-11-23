@@ -147,3 +147,18 @@ func TestTransportLink(t *testing.T) {
 		t.Errorf("routed with link: got %v", err)
 	}
 }
+
+func TestSource(t *testing.T) {
+	const web = "web: { node: a, kind: process, user: www-data, ports: { http: 80 } }"
+	for repl, want := range map[string]string{
+		"web: { node: a, kind: process, user: www-data, source: bound }": "",
+		"web: { node: a, kind: process, user: www-data, source: rule }":  `source: "rule", want bound or unset`,
+		"web: { node: a, kind: namespace, source: bound }":               "source: only for kind process",
+		"web: { node: a, kind: rootless, user: www-data }":               `kind "rootless", want process, namespace or docker`,
+	} {
+		_, err := load(t, strings.Replace(valid, web, repl, 1))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: want %q, got %v", repl, want, err)
+		}
+	}
+}

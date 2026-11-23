@@ -157,7 +157,7 @@ table inet wlnet {
 	chain spoof {
 		type filter hook output priority -150; policy accept;
 
-		# process/rootless workloads: their addresses leave the node only from their uid
+		# process workloads: their addresses leave the node only from their uid
 		oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop
 	}
 `, id.OverlayPrefix, id.TransportLink, publicRules(id))
@@ -189,7 +189,7 @@ table inet wlnet {
 	}
 
 	chain policy_out_overlay {
-		# sent from this node (its process/rootless workloads, or anything
+		# sent from this node (its process workloads, or anything
 		# local): matched on the socket owner, wherever it goes
 		ct state established,related accept
 		meta l4proto ipv6-icmp accept
@@ -198,7 +198,7 @@ table inet wlnet {
 	}
 
 	chain policy_in_overlay {
-		# arriving for this node's process/rootless workloads; same-node
+		# arriving for this node's process workloads; same-node
 		# traffic (lo) was checked in policy_out by socket owner
 		ct state established,related accept
 		meta l4proto ipv6-icmp accept
@@ -462,7 +462,7 @@ up() {
 		addrs = append(addrs, a.Prefix.String())
 	}
 	fmt.Fprintf(&b, `
-	# Addresses of the node and its process/rootless workloads
+	# Addresses of the node and its process workloads
 	sync_addrs - %[1]s %[3]s
 
 	# Routes and per-user rules

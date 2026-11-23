@@ -159,8 +159,8 @@ except OSError:
     sys.exit(1)
 '
 
-# as_wl <node> <who> <cmd...>: run as a workload: <who> is a uid (process,
-# rootless), "ns:<netns>" (namespaced) or "root".
+# as_wl <node> <who> <cmd...>: run as a workload: <who> is a uid (process),
+# "ns:<netns>" (namespaced) or "root".
 as_wl() {
   local node="$1" who="$2"; shift 2
   case "$who" in
