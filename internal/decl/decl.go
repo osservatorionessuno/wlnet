@@ -1,0 +1,307 @@
+// Package decl holds the compiler's inputs: declarations, written by
+// people, and facts, discovered on the machines. Unknown keys are errors,
+// so a typo never silently becomes a default.
+package decl
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"net/netip"
+	"os"
+	"regexp"
+	"sort"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
+)
+
+// Mode is the node-to-node transport.
+type Mode string
+
+const (
+	ModeRouted    Mode = "routed"
+	ModeWireGuard Mode = "wireguard"
+)
+
+// Kind is how a workload attaches to the overlay.
+type Kind string
+
+const (
+	KindProcess  Kind = "process"  // plain process, address on wln0, bound to a user
+	KindRootless Kind = "rootless" // rootless podman via pasta, address on wln0, bound to a user
+	KindDocker   Kind = "docker"   // rootful docker in an overlay-wired holder namespace, address inside it
+)
+
+// Declarations describe the overlay, written by people.
+type Declarations struct {
+	Overlay   Overlay             `yaml:"overlay"`
+	Transport Transport           `yaml:"transport"`
+	Nodes     map[string]Node     `yaml:"nodes"`
+	Workloads map[string]Workload `yaml:"workloads"`
+	Flows     []Flow              `yaml:"flows"`
+}
+
+// Overlay is the IPv6-only addressing: a ULA /48 (RFC 4193), one /64 per
+// node.
+type Overlay struct {
+	// Prefix is a randomly generated ULA /48, e.g. fdca:cf60:e073::/48:
+	// printf 'fd%s:%s%s:%s%s::/48\n' $(od -An -N5 -tx1 /dev/urandom)
+	Prefix netip.Prefix `yaml:"prefix"`
+	Domain string       `yaml:"domain"` // names for the hosts fragment, e.g. wln
+}
+
+// PrefixBits is the required length of Overlay.Prefix; nodes get /64s.
+const (
+	PrefixBits = 48
+	NodeBits   = 64
+)
+
+type Transport struct {
+	Mode Mode `yaml:"mode"`
+	MTU  int  `yaml:"mtu"` // 0 = auto: underlay MTU minus transport overhead
+}
+
+type Node struct {
+	// Index is the node's 16-bit subnet ID: node 1 owns <prefix>:1::/64.
+	// It is explicit so adding a node never renumbers the others. 0 is
+	// reserved.
+	Index int `yaml:"index"`
+}
+
+type Workload struct {
+	Node  string         `yaml:"node"`
+	Kind  Kind           `yaml:"kind"`
+	User  string         `yaml:"user"` // process, rootless: the identity the address is bound to
+	Ports map[string]int `yaml:"ports"`
+	// Address pins the workload's overlay address inside its node's /64.
+	// Unset, the interface ID is hashed from the workload's name, so it
+	// never depends on which other workloads exist.
+	Address netip.Addr `yaml:"address"`
+	// PublicEgress also gives the workload an address in its node's
+	// provider-routed public /64 (fact public_prefix), with the same interface
+	// ID, used only as the source for internet egress; never for inbound.
+	PublicEgress bool `yaml:"public_egress"`
+}
+
+// Flow allows traffic from one or more workloads to one or more
+// destinations, each "workload" (all its ports) or "workload:port".
+type Flow struct {
+	From StringList `yaml:"from"`
+	To   StringList `yaml:"to"`
+}
+
+// StringList accepts a scalar or a sequence.
+type StringList []string
+
+func (s *StringList) UnmarshalYAML(n *yaml.Node) error {
+	switch n.Kind {
+	case yaml.ScalarNode:
+		*s = StringList{n.Value}
+		return nil
+	case yaml.SequenceNode:
+		var l []string
+		if err := n.Decode(&l); err != nil {
+			return err
+		}
+		*s = l
+		return nil
+	}
+	return fmt.Errorf("line %d: expected a string or a list of strings", n.Line)
+}
+
+// Facts holds what only the machines know, as wlnet facts discovers it.
+type Facts struct {
+	Nodes map[string]NodeFacts `yaml:"nodes"`
+}
+
+type NodeFacts struct {
+	// Underlay is the address other nodes reach this one at, of either
+	// family, with its prefix, e.g. 203.0.113.10/32.
+	Underlay netip.Prefix `yaml:"underlay"`
+	// Interface carries the underlay, e.g. eth0.
+	Interface string `yaml:"interface"`
+	MTU       int    `yaml:"mtu"` // underlay MTU; 0 = 1500
+
+	// Routed mode only. An IPv6 route needs an IPv6 next hop, so the underlay
+	// segment must carry IPv6 (a link-local address is enough between nodes on
+	// one segment). Underlay6 is this node's IPv6 address there with its
+	// on-link prefix, e.g. fd00:a::11/64 or fe80::11/64; Gateway6 the
+	// segment's router, which must carry routes for off-link nodes' /64s.
+	Underlay6 netip.Prefix `yaml:"underlay6"`
+	Gateway6  netip.Addr   `yaml:"gateway6"`
+
+	// PublicPrefix: the provider's globally routed IPv6 /64 for this node
+	// (e.g. a cloud provider's per-server /64). Needed only for workloads with
+	// public_egress.
+	PublicPrefix netip.Prefix `yaml:"public_prefix"`
+
+	WireGuardPublicKey string `yaml:"wireguard_public_key"`
+	WireGuardPort      int    `yaml:"wireguard_port"` // 0 = 51820
+}
+
+func LoadDeclarations(path string) (*Declarations, error) {
+	var d Declarations
+	if err := loadStrict(path, &d); err != nil {
+		return nil, err
+	}
+	if err := d.Validate(); err != nil {
+		return nil, fmt.Errorf("%s:\n%w", path, err)
+	}
+	return &d, nil
+}
+
+func LoadFacts(path string) (*Facts, error) {
+	var f Facts
+	if err := loadStrict(path, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+func loadStrict(path string, out any) error {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(out); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
+var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
+
+// Validate checks the declarations without facts and returns every
+// problem found.
+func (d *Declarations) Validate() error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	o := d.Overlay
+	switch {
+	case !o.Prefix.IsValid():
+		add("overlay.prefix: missing or invalid")
+	case !o.Prefix.Addr().Is6() || o.Prefix.Addr().Is4In6():
+		add("overlay.prefix: must be IPv6 (the overlay is IPv6-only)")
+	case o.Prefix.Bits() != PrefixBits:
+		add("overlay.prefix: must be a /%d, got /%d", PrefixBits, o.Prefix.Bits())
+	case o.Prefix != o.Prefix.Masked():
+		add("overlay.prefix: %s has host bits set (did you mean %s?)", o.Prefix, o.Prefix.Masked())
+	case o.Prefix.Addr().As16()[0] != 0xfd:
+		add("overlay.prefix: %s is not a ULA (fd00::/8); generate a random one", o.Prefix)
+	case o.Prefix.Addr().As16()[1] == 0 && o.Prefix.Addr().As16()[2] == 0 &&
+		o.Prefix.Addr().As16()[3] == 0 && o.Prefix.Addr().As16()[4] == 0 && o.Prefix.Addr().As16()[5] == 0:
+		add("overlay.prefix: fd00::/48 has no random Global ID; generate one (RFC 4193)")
+	}
+
+	switch d.Transport.Mode {
+	case ModeRouted, ModeWireGuard:
+	default:
+		add("transport.mode: %q, want %q or %q", d.Transport.Mode, ModeRouted, ModeWireGuard)
+	}
+	if d.Transport.MTU != 0 && (d.Transport.MTU < 1280 || d.Transport.MTU > 9000) {
+		add("transport.mtu: %d out of range (1280, the IPv6 minimum, to 9000; or 0 for auto)", d.Transport.MTU)
+	}
+
+	if len(d.Nodes) == 0 {
+		add("nodes: none declared")
+	}
+	const maxIndex = 1<<(NodeBits-PrefixBits) - 1
+	byIndex := map[int]string{}
+	for _, name := range sortedKeys(d.Nodes) {
+		n := d.Nodes[name]
+		if !nameRE.MatchString(name) {
+			add("nodes.%s: invalid name (lowercase letters, digits, '-')", name)
+		}
+		if n.Index < 1 || n.Index > maxIndex {
+			add("nodes.%s: index %d out of range 1-%d", name, n.Index, maxIndex)
+		}
+		if other, dup := byIndex[n.Index]; dup {
+			add("nodes.%s: index %d already used by %s", name, n.Index, other)
+		}
+		byIndex[n.Index] = name
+	}
+
+	for _, name := range sortedKeys(d.Workloads) {
+		w := d.Workloads[name]
+		where := "workloads." + name
+		if !nameRE.MatchString(name) {
+			add("%s: invalid name (lowercase letters, digits, '-')", where)
+		}
+		if _, clash := d.Nodes[name]; clash {
+			add("%s: name clashes with a node (they share the overlay's name space)", where)
+		}
+		if _, ok := d.Nodes[w.Node]; !ok {
+			add("%s: node %q not declared", where, w.Node)
+		}
+		switch w.Kind {
+		case KindProcess, KindRootless:
+			if w.User == "" {
+				add("%s: kind %s needs user (the identity its address is bound to)", where, w.Kind)
+			}
+		case KindDocker:
+			if w.User != "" {
+				add("%s: user does not apply to kind docker (identity is its veth)", where)
+			}
+		default:
+			add("%s: kind %q, want process, rootless or docker", where, w.Kind)
+		}
+		for p, port := range w.Ports {
+			if !nameRE.MatchString(p) {
+				add("%s.ports: invalid port name %q", where, p)
+			}
+			if port < 1 || port > 65535 {
+				add("%s.ports.%s: %d out of range", where, p, port)
+			}
+		}
+		if w.Address.IsValid() && (!w.Address.Is6() || w.Address.Is4In6()) {
+			add("%s.address: must be IPv6", where)
+		}
+	}
+
+	for i, f := range d.Flows {
+		where := fmt.Sprintf("flows[%d]", i)
+		if len(f.From) == 0 || len(f.To) == 0 {
+			add("%s: needs from and to", where)
+		}
+		for _, s := range f.From {
+			if _, ok := d.Workloads[s]; !ok {
+				add("%s: unknown source workload %q", where, s)
+			}
+		}
+		for _, t := range f.To {
+			name, port, hasPort := strings.Cut(t, ":")
+			w, ok := d.Workloads[name]
+			if !ok {
+				add("%s: unknown destination workload %q", where, name)
+				continue
+			}
+			if len(w.Ports) == 0 {
+				add("%s: destination %q has no ports", where, name)
+			}
+			if hasPort {
+				if _, ok := w.Ports[port]; !ok {
+					add("%s: %q has no port named %q", where, name, port)
+				}
+			}
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// SortedKeys returns the map's keys in order (deterministic output everywhere).
+func SortedKeys[V any](m map[string]V) []string { return sortedKeys(m) }

@@ -1,0 +1,23 @@
+# Facts for the lab's split topology: n1 and n2 share segA, n3 is on segB
+# behind the lab router. Keys are throwaway test values; the public prefix is
+# from the documentation range (2001:db8::/32).
+nodes:
+  n1:
+    underlay: 192.168.10.11/24
+    interface: eth0
+    underlay6: fd00:a::11/64
+    gateway6: fd00:a::1
+    public_prefix: 2001:db8:1:1::/64
+    wireguard_public_key: ujmn/PaiguP4uE+DHiqnkk8C6jGNdQlNyrzecVii5kI=
+  n2:
+    underlay: 192.168.10.12/24
+    interface: eth0
+    underlay6: fd00:a::12/64
+    gateway6: fd00:a::1
+    wireguard_public_key: y5Q0ERnIW0XtOprTt06VBMC4acdeDcRpHg7EEllNUQU=
+  n3:
+    underlay: 192.168.20.13/24
+    interface: eth0
+    underlay6: fd00:b::13/64
+    gateway6: fd00:b::1
+    wireguard_public_key: kjwM9lDFZg4C6jNLwSfd7z4pVk3Zdb6Or1pG3D9ichg=

@@ -1,0 +1,313 @@
+package compile
+
+import (
+	"net/netip"
+	"strings"
+	"testing"
+
+	"github.com/osservatorionessuno/wlnet/internal/decl"
+	"github.com/osservatorionessuno/wlnet/internal/plan"
+)
+
+func lab(t *testing.T) (*decl.Declarations, *decl.Facts) {
+	t.Helper()
+	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, f
+}
+
+func mustCompile(t *testing.T, d *decl.Declarations, f *decl.Facts, node string) *plan.Plan {
+	t.Helper()
+	p, err := Compile(d, f, node)
+	if err != nil {
+		t.Fatalf("compile %s: %v", node, err)
+	}
+	return p
+}
+
+func mustHosts(t *testing.T, d *decl.Declarations, f *decl.Facts) map[string]netip.Addr {
+	t.Helper()
+	h, err := Hosts(d, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func wantErr(t *testing.T, err error, substr string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), substr) {
+		t.Fatalf("want error containing %q, got %v", substr, err)
+	}
+}
+
+func setFacts(f *decl.Facts, node string, mod func(*decl.NodeFacts)) {
+	nf := f.Nodes[node]
+	mod(&nf)
+	f.Nodes[node] = nf
+}
+
+var (
+	pfx  = netip.MustParsePrefix
+	addr = netip.MustParseAddr
+)
+
+func TestNodeSubnets(t *testing.T) {
+	d, f := lab(t)
+	p := mustCompile(t, d, f, "n3")
+	if p.NodeSubnet != pfx("fdca:cf60:e073:3::/64") || p.NodeAddress != addr("fdca:cf60:e073:3::1") {
+		t.Fatalf("n3: %s / %s", p.NodeSubnet, p.NodeAddress)
+	}
+	h := mustHosts(t, d, f)
+	if h["n1"] != addr("fdca:cf60:e073:1::1") {
+		t.Fatalf("n1: %s", h["n1"])
+	}
+}
+
+func TestWorkloadAddressesAreHashedAndStable(t *testing.T) {
+	d, f := lab(t)
+	before := mustHosts(t, d, f)
+
+	for _, name := range []string{"web", "app", "db"} {
+		a := before[name]
+		node := d.Workloads[name].Node
+		if !nodeSubnets(d)[node].Contains(a) {
+			t.Fatalf("%s: %s outside its node's subnet", name, a)
+		}
+		if iidOf(a) < reservedLowIID {
+			t.Fatalf("%s: %s in the reserved low range", name, a)
+		}
+	}
+
+	// Adding a workload, even one sorting first, moves nobody else.
+	d.Workloads["aaa"] = decl.Workload{Node: "n1", Kind: decl.KindProcess, User: "x"}
+	after := mustHosts(t, d, f)
+	for name, a := range before {
+		if after[name] != a {
+			t.Fatalf("%s moved from %s to %s after adding a workload", name, a, after[name])
+		}
+	}
+
+	// Moving a workload to another node keeps its interface ID.
+	w := d.Workloads["app"]
+	w.Node = "n2"
+	d.Workloads["app"] = w
+	moved := mustHosts(t, d, f)
+	if iidOf(moved["app"]) != iidOf(before["app"]) || !nodeSubnets(d)["n2"].Contains(moved["app"]) {
+		t.Fatalf("app moved to n2: %s (was %s)", moved["app"], before["app"])
+	}
+}
+
+func TestHashIIDSkipsReserved(t *testing.T) {
+	for _, name := range []string{"a", "b", "web", "db", "x-1", "x-2"} {
+		iid := hashIID(name)
+		if iid < reservedLowIID || reservedIID(iid) {
+			t.Fatalf("%s: reserved IID %x", name, iid)
+		}
+		if hashIID(name) != iid {
+			t.Fatal("hash not deterministic")
+		}
+	}
+}
+
+func TestPinned(t *testing.T) {
+	d, f := lab(t)
+	if h := mustHosts(t, d, f); h["cache"] != addr("fdca:cf60:e073:3::cac:e") {
+		t.Fatalf("pinned cache: %s", h["cache"])
+	}
+
+	pin := func(name, a string) {
+		w := d.Workloads[name]
+		w.Address = addr(a)
+		d.Workloads[name] = w
+	}
+	pin("cache", "fdca:cf60:e073:1::cac:e")
+	_, err := Compile(d, f, "n3")
+	wantErr(t, err, "outside n3's subnet")
+
+	d, f = lab(t)
+	pin("cache", "fdca:cf60:e073:3::1")
+	_, err = Compile(d, f, "n3")
+	wantErr(t, err, "reserved for the node")
+
+	// Pinning onto another workload's hashed address is a collision.
+	d, f = lab(t)
+	web := mustHosts(t, d, f)["web"]
+	d.Workloads["dup"] = decl.Workload{Node: "n1", Kind: decl.KindProcess, User: "x", Address: web}
+	_, err = Compile(d, f, "n1")
+	wantErr(t, err, "pin one of them")
+}
+
+func TestPublicEgress(t *testing.T) {
+	d, f := lab(t)
+	p := mustCompile(t, d, f, "n1")
+	var web plan.Workload
+	for _, w := range p.Workloads {
+		if w.Name == "web" {
+			web = w
+		}
+		if w.Name == "app" && w.PublicAddress.IsValid() {
+			t.Fatal("app has no public_egress")
+		}
+	}
+	if !pfx("2001:db8:1:1::/64").Contains(web.PublicAddress) || iidOf(web.PublicAddress) != iidOf(web.Address) {
+		t.Fatalf("web public %s vs overlay %s", web.PublicAddress, web.Address)
+	}
+	found := false
+	for _, a := range p.Addresses {
+		if a.Prefix.Addr() == web.PublicAddress && a.Link == plan.DummyLink && a.Prefix.Bits() == 128 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("public address not on %s: %+v", plan.DummyLink, p.Addresses)
+	}
+	// Public addresses are not names: nothing should connect to them.
+	for _, a := range mustHosts(t, d, f) {
+		if a == web.PublicAddress {
+			t.Fatal("public address in hosts")
+		}
+	}
+
+	// public_egress without the node's public prefix fact.
+	d, f = lab(t)
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.PublicPrefix = netip.Prefix{} })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "public_egress needs facts.nodes.n1.public_prefix")
+
+	// A ULA is not a public prefix.
+	d, f = lab(t)
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.PublicPrefix = pfx("fd00:1::/64") })
+	_, err = Compile(d, f, "n1")
+	wantErr(t, err, "not a global IPv6 prefix")
+}
+
+func TestAddressesOnDummy(t *testing.T) {
+	d, f := lab(t)
+	p := mustCompile(t, d, f, "n2")
+	for _, a := range p.Addresses {
+		if a.Workload == "db" {
+			t.Fatal("docker workload address must not be on the dummy link")
+		}
+	}
+	p = mustCompile(t, d, f, "n1")
+	if len(p.Addresses) != 4 { // node + app + web + web's public
+		t.Fatalf("n1 addresses: %+v", p.Addresses)
+	}
+	for _, a := range p.Addresses {
+		if a.Link != plan.DummyLink || a.Prefix.Bits() != 128 {
+			t.Fatalf("address %+v", a)
+		}
+	}
+}
+
+func TestWireGuard(t *testing.T) {
+	d, f := lab(t)
+	p := mustCompile(t, d, f, "n1")
+	if p.Trust != "authenticated" || p.MTU != 1440 {
+		t.Fatalf("trust %s mtu %d", p.Trust, p.MTU)
+	}
+	if p.WireGuard == nil || len(p.WireGuard.Peers) != 2 {
+		t.Fatalf("peers: %+v", p.WireGuard)
+	}
+	n3 := p.WireGuard.Peers[1]
+	if n3.Node != "n3" || n3.Endpoint.String() != "192.168.20.13:51820" ||
+		len(n3.AllowedIPs) != 1 || n3.AllowedIPs[0] != pfx("fdca:cf60:e073:3::/64") {
+		t.Fatalf("peer n3: %+v", n3)
+	}
+	for _, r := range p.Routes {
+		if r.Dev != plan.WireGuardLink || r.Src != addr("fdca:cf60:e073:1::1") || r.Protocol != plan.RouteProtocol {
+			t.Fatalf("route %+v", r)
+		}
+	}
+	// WireGuard needs no IPv6 on the underlay.
+	setFacts(f, "n3", func(nf *decl.NodeFacts) { nf.Underlay6 = netip.Prefix{} })
+	mustCompile(t, d, f, "n1")
+}
+
+func TestWireGuardMTU(t *testing.T) {
+	d, f := lab(t)
+	// An IPv6 endpoint anywhere costs 20 more bytes.
+	setFacts(f, "n3", func(nf *decl.NodeFacts) { nf.Underlay = pfx("fd00:b::13/64") })
+	if p := mustCompile(t, d, f, "n1"); p.MTU != 1420 {
+		t.Fatalf("mtu %d", p.MTU)
+	}
+	// Below IPv6's minimum is refused.
+	d, f = lab(t)
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.MTU = 1300 })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "below IPv6's minimum")
+}
+
+func TestWireGuardNeedsPeerKeys(t *testing.T) {
+	d, f := lab(t)
+	setFacts(f, "n2", func(nf *decl.NodeFacts) { nf.WireGuardPublicKey = "" })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "n2.wireguard_public_key: missing")
+	mustCompile(t, d, f, "n2") // n2 does not need its own public key
+}
+
+func TestRoutedOnLinkAndOffLink(t *testing.T) {
+	d, f := lab(t)
+	d.Transport.Mode = decl.ModeRouted
+	p := mustCompile(t, d, f, "n1")
+	if p.Trust != "underlay" || p.MTU != 1500 || p.WireGuard != nil || len(p.Warnings) == 0 {
+		t.Fatalf("routed plan: trust %s mtu %d wg %v warnings %v", p.Trust, p.MTU, p.WireGuard, p.Warnings)
+	}
+	routes := map[netip.Prefix]plan.Route{}
+	for _, r := range p.Routes {
+		routes[r.Dst] = r
+	}
+	if r := routes[pfx("fdca:cf60:e073:2::/64")]; r.Via != addr("fd00:a::12") || r.Dev != "eth0" {
+		t.Fatalf("to n2 (on-link): %+v", r)
+	}
+	if r := routes[pfx("fdca:cf60:e073:3::/64")]; r.Via != addr("fd00:a::1") {
+		t.Fatalf("to n3 (off-link): %+v", r)
+	}
+	if len(p.ProviderRoutes) != 1 || p.ProviderRoutes[0].Dst != pfx("fdca:cf60:e073:3::/64") ||
+		p.ProviderRoutes[0].Via != addr("fd00:b::13") {
+		t.Fatalf("provider routes: %+v", p.ProviderRoutes)
+	}
+}
+
+func TestRoutedNeedsIPv6Underlay(t *testing.T) {
+	d, f := lab(t)
+	d.Transport.Mode = decl.ModeRouted
+	setFacts(f, "n2", func(nf *decl.NodeFacts) { nf.Underlay6 = netip.Prefix{} })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "n2.underlay6: routed mode needs an IPv6 address")
+}
+
+func TestRoutedOffLinkNeedsGateway(t *testing.T) {
+	d, f := lab(t)
+	d.Transport.Mode = decl.ModeRouted
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.Gateway6 = netip.Addr{} })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "n3 is not on-link from n1")
+}
+
+func TestRoutedRefusesPublicUnderlay(t *testing.T) {
+	d, f := lab(t)
+	d.Transport.Mode = decl.ModeRouted
+	setFacts(f, "n3", func(nf *decl.NodeFacts) { nf.Underlay = pfx("203.0.113.10/32") })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "public underlay")
+}
+
+func TestFactsMustMatchNodes(t *testing.T) {
+	d, f := lab(t)
+	delete(f.Nodes, "n3")
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "facts: node n3 missing")
+
+	d, f = lab(t)
+	f.Nodes["ghost"] = f.Nodes["n1"]
+	_, err = Compile(d, f, "n1")
+	wantErr(t, err, "ghost: not a declared node")
+}
