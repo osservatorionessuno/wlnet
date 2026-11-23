@@ -11,8 +11,31 @@ address per workload for reaching the internet. It runs over WireGuard
 or over plain routing on a network you trust. A pure compiler turns
 declarations and facts into a plan per machine, rendered to files and a
 shell script that loads them with `ip`, `nft` and `wg`.
+[Architecture](docs/architecture.md) explains how it is built and why.
 
-Experimental: formats and commands may change.
+## Status
+
+wlnet is experimental, and its formats and commands may change.
+
+Everything described here is covered by the unit tests, which run in CI,
+and by the local suites under [Development](#development): both
+transports, the identity filter and the `process` kind, but not the
+`rootless` kind.
+
+Known limits:
+
+- Workloads on the host's network (`process`, `rootless`) have weaker
+  guarantees than those with a namespace of their own.
+- Renaming a workload changes its address.
+- `docker` workloads get their anti-spoofing rule but are not wired.
+- Public egress addresses need the provider to route the node's `/64` to
+  it. wlnet sets up no proxy NDP for a `/64` that is only on-link.
+
+Planned next: namespaced workloads, created by `apply up` for runtimes
+that join a namespace by path and adopted from a holder container for
+Docker, then policy, a list of flows checked on both ends, a benchmark
+of the identity filter, and a choice of init integration (systemd,
+OpenRC or none) at compile time.
 
 ## Development
 

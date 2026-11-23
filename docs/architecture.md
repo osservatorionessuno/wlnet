@@ -1,0 +1,292 @@
+# Architecture
+
+How wlnet is built and why. To use it, start with the [README](../README.md).
+Every key, command and name is [listed below](#inputs-commands-and-files).
+
+## Goals and non-goals
+
+wlnet is a private IPv6 network for a handful of Linux machines running a
+fixed set of workloads: rootful Docker containers, rootless Podman
+containers and plain processes. Every workload has
+its own address, and that address is its identity, the base for policy
+between workloads. The machine side is a
+generated POSIX shell script that needs only `ip`, `nft` and `wg`, with
+no dependency on a particular service manager.
+
+It is a compiler, not a control plane. Nodes never talk to each other
+about the network, and there is no scheduler, no L7 policy, no mTLS and
+no sidecars. It is not meant for workloads that churn every minute.
+
+## Four layers
+
+```
+ policy      which workloads may reach which ports        (flows)
+ identity    a source address is the workload it claims   (anti-spoofing)
+ attachment  how a workload gets its address              (docker | process |
+                                                          rootless)
+ transport   machine to machine                           (wireguard | routed)
+```
+
+Each layer relies only on the one below it. The transport moves packets
+between machines. Attachment puts workloads on the overlay. Identity makes
+the source address of every packet trustworthy. Policy decides which
+trustworthy sources may reach which destinations.
+
+## The pieces and where they run
+
+The declarations live in git: the prefix, the transport, the machines,
+the workloads and the flows. Facts are what only the machines know:
+WireGuard public keys, the uids of workload users, the underlay addresses
+and interface. They are collected from each machine, and the private
+key never leaves it.
+
+`wlnet compile` turns declarations and facts into one machine's files:
+an `apply` script, an nftables table, a WireGuard peer list, route
+batches, a hosts fragment and a systemd unit. It is a pure function,
+so a diff of the compiled output is a review of the change. Copying the
+files to machines is the job of whatever deploy tool you already use.
+
+On each machine, `/etc/wlnet/apply up` makes the kernel match the
+files.
+
+`wlnet.service` runs `apply up` at boot and on `systemctl reload wlnet`,
+and `apply down` when stopped, and logs to the journal. The firewall's
+counters
+(`spoof_drops`, `rpf_drops`, `entry_drops` and `public_drops`) stay at
+0 in normal running, apart from underlay noise in `entry_drops`.
+
+Everything wlnet creates is named `wln…`, tagged with route protocol 47,
+or lives in its own nftables table. It never touches anything else, and
+`apply down` removes it all by these markers.
+
+## Addresses
+
+```
+ fd3c:91a7:52e4 : 0002 : 2c2b:843e:7259:b6d2
+ └── /48 prefix ┘ └─┬─┘   └─── hash of the workload's name ──┘
+                machine 2's /64
+```
+
+The prefix is a random ULA `/48`. Each machine owns a `/64`, numbered by
+its declared index, and is `::1` in it. A workload's address is its
+machine's `/64` plus a hash of its name. A workload with `public_egress`
+also gets the same hash in the machine's public `/64` from the provider.
+
+## Key decisions
+
+### Addresses come from names and placement
+
+There is no IPAM and no state file. The same declarations always give the
+same addresses, and adding or removing a workload renumbers nobody.
+
+A ULA prefix does not depend on any provider and is never routed from
+the internet. The machine's `/64` is part of the address on purpose:
+routing needs one route per machine, and the address says where a packet
+may come from, which the entry and reverse-path checks rely on. The cost
+is that moving or renaming a workload changes its address. Floating
+addresses would need per-workload routes and a way for machines to agree
+where each workload is, which is runtime coordination.
+
+### Public addresses for egress only
+
+A public egress address lets a workload reach the internet over IPv6
+under its own address, without NAT. It is no identity in the overlay,
+accepts only replies and is not in the hosts file. IPv4-only
+destinations go through a dual-stack proxy declared as a workload.
+
+### Two transports, and what each trusts
+
+| mode | how a packet crosses | needs | authenticated |
+|---|---|---|---|
+| `wireguard` | encrypted in UDP, peer chosen by AllowedIPs | UDP between machines, IPv4 or IPv6 | yes |
+| `routed` | as is, routed via the peer's underlay address | IPv6 on the underlay | no |
+
+WireGuard accepts a decrypted packet only if its source is in the
+AllowedIPs of the peer whose key decrypted it. With each peer's AllowedIPs
+set to its `/64`, "this source came from that machine" is a cryptographic
+fact. Routed mode has no equivalent, so it is for a private network where
+the machines are the only hosts, and the compiler warns about it.
+
+### Two attachment tiers
+
+| | `docker` | `process`, `rootless` |
+|---|---|---|
+| identity rests on | the host end of the veth | the uid that created the socket |
+| outgoing source | source selection inside the namespace | a per-user routing rule |
+| traffic | forwarded | local; `rootless` through pasta |
+
+A `docker` workload's identity is the interface its packets arrive on,
+which the compiler names. Anti-spoofing is a static rule needing no
+runtime facts, and nothing inside the namespace can get past it. The
+namespace holds only the overlay: its `eth0`, the workload's addresses
+and a default route via the host. The runtime's own networking is not
+used, so there are no published ports. There is no bridge, so even
+traffic between two workloads on one machine crosses the host's filter.
+
+A `process` workload is for what must share the host's network, such as
+a reverse proxy on a public address. A `rootless` workload is a rootless
+Podman container, whose pasta re-originates its connections as the
+user's own sockets. Their identity is weaker, because on the same machine
+it rests on the uid rather than the address. Both get their outgoing
+source from the per-user routing rule. pasta's `--outbound` cannot replace
+it, because it binds every IPv6 socket to one address and so cannot pick
+the public egress address for the internet.
+
+### Docker needs a holder
+
+Rootful Podman and containerd tools can join a namespace by path. For
+them a namespace that `apply up` creates would be enough: a bind mount
+with no process in it, which cannot crash, exists before any runtime
+starts and outlives container restarts.
+
+Docker can only join another container's namespace, and a container with
+`--network none` gets a new namespace on every restart. So a `docker`
+workload's namespace belongs to a holder container `wln-<name>-ns`, run
+with `--network none`, the pattern of a Kubernetes pause container or a
+Nomad group, and the app joins it with `--network container:`. Wiring the
+holder each time it starts, and restarting the app containers labelled
+with it so they join its new namespace, needs a watcher on Docker's event
+stream, which is planned. For a `docker` workload the compiler renders the
+anti-spoofing rule only.
+
+### The identity layer
+
+Linux accepts a packet for any local address on any interface, so a
+neighbour on the provider's segment could send straight to a workload's
+address and skip the transport. wlnet's entry rule is that traffic to the
+overlay enters only through the transport, from other machines' `/64`s,
+or from inside the machine. A strict reverse-path check sits in front as
+an extra layer. The kernel's `rp_filter` cannot do this job: it covers
+only IPv4 and checks sources, not destinations.
+
+Each workload's binding is one rule of its own.
+
+### Policy on both ends
+
+Policy is designed and not built. Because every workload has its own
+address, a flow compiles to the same address rule on both ends. The
+receiving machine enforces it on its own, so a compromised machine cannot
+widen its workloads' reach. Replies and ICMPv6 are to be always allowed,
+with a log-only mode for rollouts.
+
+### A generated script, not a daemon
+
+The ruleset stays text, rendered once and loaded with `nft -f`, which
+replaces the whole table in one kernel transaction. `apply` loads it on
+every run.
+
+The identity filter is loaded before links, addresses and routes, so no
+overlay address exists without it: if the filter does not load, the
+script stops there. systemd-networkd cannot express that ordering, which
+is one reason for a generated script.
+
+`apply up` flushes and replaces every object wlnet owns, and WireGuard
+peers are set with `wg setconf`. The script runs `ip`, `nft` and `wg` on
+the rendered files, so they stay what the kernel loads.
+
+Nothing watches routes and rules. A network manager that
+reconfigures a link it manages, such as systemd-networkd, may delete
+them, so configure it to leave foreign routes alone, or run `apply up`
+again after it acts.
+
+### Names are files, not DNS
+
+Names such as `db.wln` are compiled with everything else into a hosts
+fragment, and `apply` does not install it. The operator merges it into
+the host's `/etc/hosts`, and into containers' where they resolve overlay
+names.
+
+## Performance
+
+The identity layer adds work to every packet: a route lookup for the
+reverse-path check, set lookups for the entry rule, and anti-spoofing
+rules evaluated in order, one per workload, a cost that grows linearly
+with the workloads on a machine. Per-user routing rules add a check per
+route lookup. With WireGuard, encryption costs more than all of these.
+None of this is measured. Constant-time anti-spoofing with concatenated
+sets, and a fast path for established connections, are the candidate
+optimizations, to adopt only where measurements justify them.
+
+## Inputs, commands and files
+
+Loading is strict: an unknown key or an out-of-range value is refused
+with its line.
+
+### Declarations (`decl.yml`)
+
+| key | |
+|---|---|
+| `overlay.prefix` | required: a random ULA `/48`. Node *K* owns `<prefix>:K::/64` and is `<prefix>:K::1`. |
+| `overlay.domain` | the suffix of the names in the hosts file (`db.wln`) |
+| `transport.mode` | required: `wireguard` or `routed` |
+| `transport.mtu` | `0` (default) derives it from the underlay; else 1280 to 9000 |
+| `nodes.<name>.index` | required: 1 to 65535, unique |
+| `workloads.<name>.node` | required: the node it runs on |
+| `workloads.<name>.kind` | required: `docker`, `process` or `rootless` |
+| `workloads.<name>.user` | `process`, `rootless`: required, the socket owner |
+| `workloads.<name>.ports` | named TCP ports: `{ http: 8080 }` |
+| `workloads.<name>.public_egress` | `true`: a second address in the node's public `/64`, for egress |
+| `workloads.<name>.address` | pins the workload's address in its node's `/64` |
+| `flows` | a list of `{ from, to }`: `from` names workloads, `to` names `workload` (all its ports) or `workload:port`; validated, not enforced |
+
+Node and workload names share one namespace of `a-z0-9-`.
+
+### Facts (`facts.yml`)
+
+Per node, under `nodes:`, collected from each machine:
+`underlay` (where peers reach it),
+`interface`, `mtu`, in routed mode `underlay6` and
+`gateway6`, `users` (uid of each workload user), with public egress
+`public_prefix` and `public_gateway`,
+`wireguard_public_key` and `wireguard_port` (default 51820).
+
+### Commands
+
+```
+wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
+/etc/wlnet/apply up|down
+```
+
+`compile` runs anywhere; `apply` runs on its node as root.
+
+### Files and names on a machine
+
+`/etc/wlnet` holds the script `apply`, the ruleset `wlnet.nft`,
+`wireguard.conf`, the address, route and rule batches, the hosts
+fragment `hosts`,
+`provider-routes.txt` in routed mode, and `wireguard.key`, generated on
+the machine, which never leaves it. `compile` also writes
+`wlnet.service` for `/etc/systemd/system`, which runs it. The
+interfaces are `wln0`, `wlnwg` and the host veth ends `wlnv<8 hex
+digits>`. Routes and rules carry
+route protocol 47, a workload's per-user routing uses table and rule
+preference 4700+*n*, and the firewall is `table inet wlnet`.
+
+## Related projects
+
+No other project combines a compiled design without a control plane with
+per-workload identity across Docker, other container runtimes and plain
+processes. The closest relatives:
+
+- [Uncloud](https://uncloud.run) has almost the same transport, a
+  WireGuard interface and a subnet per machine, but spreads its
+  configuration through a distributed database at runtime, runs only
+  Docker and has no per-workload policy.
+- [innernet](https://github.com/tonarino/innernet) controls access by
+  address range, but per machine or person, from a server, with no
+  containers.
+- [Flannel](https://github.com/flannel-io/flannel) outside Kubernetes
+  needs etcd, and
+  [Docker's overlay networks](https://docs.docker.com/engine/network/drivers/overlay/)
+  need a swarm. Neither has policy.
+- Netmaker, NetBird, Tailscale and Nebula build WireGuard meshes with
+  access lists, managed by a control plane. Containers join through a
+  routing peer, so identity is per stack.
+- [Nomad](https://developer.hashicorp.com/nomad/docs/networking) keeps a
+  group's namespace in a placeholder container, as Kubernetes does for a
+  pod.
+
+wlnet takes Uncloud's address plan, with an IPv6 `/64` per machine
+instead of an IPv4 `/24`, innernet's address ranges as access-control
+primitives, the holder namespace of Kubernetes and Nomad, and Calico's
+point-to-point veths with a link-local next hop.
