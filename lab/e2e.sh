@@ -11,15 +11,12 @@
 
 set -euo pipefail
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-ROOT="$(cd "$HERE/.." && pwd)"
-LAB="$HERE/lab.sh"
-NODES=(n1 n2 n3)
+# shellcheck source=lab/lib.sh
+source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 
 FAILS=0
 pass() { printf '  ok    %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
-lab()  { "$LAB" "$@"; }
 as()   { local node="$1" uid="$2"; shift 2; lab exec "$node" -- setpriv --reuid "$uid" --regid "$uid" --clear-groups "$@"; }
 # nft named counter / kernel ICMPv6 statistic inside a node
 counter() { lab exec "$1" -- nft list counter inet wlnet "$2" | awk '/packets/ { print $2 }'; }
@@ -36,43 +33,10 @@ cleanup() {
 }
 
 run_transport() {
-  local mode="$1" n out decl="$TMP/decl-$1.yml" facts="$TMP/facts-$1.yml"
+  local mode="$1" n facts
   echo "== transport: $mode"
-
-  sed -E "s/^(  mode: )[a-z]+/\\1$mode/" "$ROOT/testdata/lab/decl.yml" >"$decl"
-  cp "$ROOT/testdata/lab/facts.yml" "$facts"
-  if [[ $mode == wireguard ]]; then
-    for n in "${NODES[@]}"; do
-      (umask 077; wg genkey >"$TMP/$n.key")
-      local pub; pub="$(wg pubkey <"$TMP/$n.key")"
-      awk -v node="  $n:" -v pub="$pub" '
-        $0 == node { inside = 1 }
-        inside && /wireguard_public_key:/ { sub(/:.*/, ": " pub); inside = 0 }
-        { print }' "$facts" >"$facts.tmp" && mv "$facts.tmp" "$facts"
-    done
-  fi
-
-  for n in "${NODES[@]}"; do
-    out="$TMP/$mode/$n"
-    if ! "$TMP/wlnet" compile -d "$decl" -f "$facts" -n "$n" -o "$out" >/dev/null 2>"$TMP/compile.err"; then
-      cat "$TMP/compile.err"; fail "compile $n"; return
-    fi
-    [[ $mode == wireguard ]] && install -m 600 "$TMP/$n.key" "$out/etc/wlnet/wireguard.key"
-  done
-
-  LAB_QUIET=1 lab up split >/dev/null 2>&1
-
-  for n in "${NODES[@]}"; do
-    out="$TMP/$mode/$n"
-    lab exec "$n" -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up ||
-      { fail "$n: apply up"; return; }
-  done
-  if [[ $mode == routed ]]; then
-    local dst via
-    cat "$TMP"/routed/*/etc/wlnet/provider-routes.txt 2>/dev/null | grep -v '^#' |
-      awk '{ print $1, $3 }' | sort -u |
-      while read -r dst via; do lab exec router -- ip -6 route replace "$dst" via "$via"; done
-  fi
+  overlay_lab_up "$mode" "$TMP" || { fail "lab setup ($mode)"; return; }
+  facts="$FACTS"
 
   local hosts="$TMP/$mode/n1/etc/wlnet/hosts"
   addr_of() { awk -v n="$1.wln" '$2 == n { print $1 }' "$hosts"; }
@@ -208,22 +172,10 @@ main() {
   for m in "${modes[@]}"; do
     [[ $m == routed || $m == wireguard ]] || { echo "e2e: unknown transport $m" >&2; exit 2; }
   done
-  for t in go wg ip ping nft setpriv; do
-    command -v "$t" >/dev/null || { echo "e2e: $t not installed" >&2; exit 2; }
-  done
-  grep -qE "^($(id -un)|$(id -u)):" /etc/subuid 2>/dev/null ||
-    { echo "e2e: needs a subordinate uid range for $(id -un) in /etc/subuid (workloads run as real users)" >&2; exit 2; }
-  if lab status >/dev/null 2>&1; then
-    echo "e2e: a lab is already running; lab.sh down first (e2e never reuses one)" >&2
-    exit 2
-  fi
-
-  # Not under /run: the lab mounts its own tmpfs there and would not see it.
-  TMP="$(mktemp -d "${E2E_TMP:-/tmp}/overlay-e2e.XXXXXX")"
-  [[ $TMP != /run/* ]] || { echo "e2e: E2E_TMP must not be under /run" >&2; exit 2; }
+  overlay_preflight 2> >(sed 's/^/e2e: /' >&2) || exit 2
+  TMP="$(overlay_tmpdir)" || exit 2
   trap cleanup EXIT
-
-  (cd "$ROOT" && go build -o "$TMP/wlnet" ./cmd/wlnet)
+  overlay_build "$TMP"
 
   for m in "${modes[@]}"; do
     lab down >/dev/null 2>&1 || true

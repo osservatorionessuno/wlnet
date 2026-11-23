@@ -159,7 +159,8 @@ or from inside the machine. A strict reverse-path check sits in front as
 an extra layer. The kernel's `rp_filter` cannot do this job: it covers
 only IPv4 and checks sources, not destinations.
 
-Each workload's binding is one rule of its own.
+Bindings live in concatenated nftables sets, so each check is one rule
+whatever the number of workloads.
 
 ### Policy on both ends
 
@@ -198,14 +199,16 @@ names.
 
 ## Performance
 
-The identity layer adds work to every packet: a route lookup for the
-reverse-path check, set lookups for the entry rule, and anti-spoofing
-rules evaluated in order, one per workload, a cost that grows linearly
-with the workloads on a machine. Per-user routing rules add a check per
-route lookup. With WireGuard, encryption costs more than all of these.
-None of this is measured. Constant-time anti-spoofing with concatenated
-sets, and a fast path for established connections, are the candidate
-optimizations, to adopt only where measurements justify them.
+In the lab, two machines on veth pairs on one CPU-bound laptop, the
+identity filter costs about 20 to 25 percent of throughput and of
+request/response rate against no filter. Adding 100 workloads per machine
+changes little, because bindings live in hashed sets. `lab/bench.sh`
+reproduces the measurements.
+
+There is no fast path for established connections. Skipping the
+reverse-path check after a connection's first packet gains 2 to 3 points
+in routed mode and nothing with WireGuard, and would let through a forged
+packet that matches an existing connection.
 
 ## Inputs, commands and files
 

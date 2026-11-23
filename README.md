@@ -33,15 +33,15 @@ Known limits:
 
 Planned next: namespaced workloads, created by `apply up` for runtimes
 that join a namespace by path and adopted from a holder container for
-Docker, then policy, a list of flows checked on both ends, a benchmark
-of the identity filter, and a choice of init integration (systemd,
-OpenRC or none) at compile time.
+Docker, then policy, a list of flows checked on both ends, and a choice
+of init integration (systemd, OpenRC or none) at compile time.
 
 ## Development
 
 ```
 go test ./...
 lab/e2e.sh      # every transport; KEEP=1 leaves the lab up
+lab/bench.sh    # what the identity filter costs
 ```
 
 The lab (`lab/lab.sh`) is a throwaway three-machine network of
@@ -50,7 +50,7 @@ for each transport and checks reachability and forged sources.
 
 The lab needs iproute2, util-linux, wireguard-tools, nftables, tcpdump,
 unprivileged user namespaces and, for `e2e.sh`, a subordinate uid and
-gid range for your user.
+gid range for your user. `bench.sh` also needs iperf3 and netperf.
 
 To compile the lab's declarations without a lab:
 
