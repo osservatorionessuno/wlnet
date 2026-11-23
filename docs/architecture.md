@@ -37,8 +37,8 @@ trustworthy sources may reach which destinations.
 The declarations live in git: the prefix, the transport, the machines,
 the workloads and the flows. Facts are what only the machines know:
 WireGuard public keys, the uids of workload users, the underlay addresses
-and interface. They are collected from each machine, and the private
-key never leaves it.
+and interface. `wlnet facts` prints a machine's part, and the private key
+never leaves the machine.
 
 `wlnet compile` turns declarations and facts into one machine's files: a
 plan (`plan.json`), an nftables table, a WireGuard peer list, route
@@ -47,16 +47,18 @@ so a diff of the compiled output is a review of the change. Copying the
 files to machines is the job of whatever deploy tool you already use.
 
 On each machine, `wlnet apply up` makes the kernel match the files.
-On machines with Docker holders, `wlnet watch` applies again when one
-starts.
+`wlnet watch` runs all the time and keeps it that way between deploys.
+`wlnet check` reports what `apply` cannot see and changes nothing.
 
 `wlnet.service` runs `apply up` at boot and on `systemctl reload wlnet`,
 and `apply down` when stopped. `wlnet-watch.service` runs `watch`. Both
 log to the journal, and `apply` takes a lock so they never apply at
-once. The firewall's counters (`spoof_drops`, `rpf_drops`, `entry_drops`
-and `policy_denied`) stay at 0 in normal running, apart from underlay
-noise in `entry_drops` and denied flows in `policy_denied`, which are
-also logged with the prefix `wlnet policy denied:`.
+once. `wlnet check` prints one line per finding, `ok` or `WARN`, and
+exits 1 on any `WARN`. The firewall's counters (`spoof_drops`,
+`rpf_drops`, `entry_drops` and `policy_denied`) stay at 0 in normal
+running, apart from underlay noise in `entry_drops` and denied flows in
+`policy_denied`, which are also logged with the prefix
+`wlnet policy denied:`.
 
 Everything wlnet creates is named `wln…`, tagged with route protocol 47,
 or lives in its own nftables table. It never touches anything else, and
@@ -179,12 +181,14 @@ addresses.
 The ruleset stays text, rendered once and loaded with `nft -f`, which
 replaces the whole table in one kernel transaction. `apply` reloads it
 every time, carrying counters over, because a flushed chain keeps the
-table but loses its rules. It records the number of rules it loaded.
+table but loses its rules. It records a digest of the table, set elements
+included, so drift is visible.
 
 The identity filter is loaded before links, namespaces, addresses and
-routes, so no overlay address exists without it: if the filter does not
-load, nothing else is applied. systemd-networkd cannot express that
-ordering, which is one reason for a separate applier.
+routes, so no overlay address exists without it. If the table in force is
+gone and a reload fails, `apply` withdraws the overlay addresses and
+routes rather than leave them unprotected. systemd-networkd cannot
+express that ordering, which is one reason for a separate applier.
 
 Re-applying leaves running workloads alone: addresses are synced rather
 than flushed, and WireGuard peers are updated with `wg syncconf`, which
@@ -193,16 +197,19 @@ rendered files stay what the kernel loads.
 
 ### The watcher
 
-`wlnet watch` follows Docker's events and re-applies when a holder
-starts, replaying events since just before each apply so none is missed.
-It backs off while Docker is unreachable.
+The likeliest way a machine loses its filter is routine maintenance: a
+stock `/etc/nftables.conf` starts with `flush ruleset`. `wlnet watch`
+follows nftables events. When the table's digest differs from what
+`apply` recorded, it re-applies at once. A tool that keeps undoing the
+table gets re-applies backed off up to a minute apart, and while they
+wait the overlay is withdrawn. The watcher also follows Docker's events,
+to wire a restarted holder.
 
 The watcher keeps no plan in memory: every apply reads it from disk.
-Stopping it only leaves a restarted holder unwired until the next
-`apply up`. Nothing watches routes and rules. A network manager that
-reconfigures a link it manages, such as systemd-networkd, may delete
-them, so configure it to leave foreign routes alone, or run `apply up`
-again after it acts.
+Stopping the watcher breaks nothing except drift repair. It does not
+watch routes and rules. A network manager that reconfigures a link it
+manages, such as systemd-networkd, may delete them, so configure it to
+leave foreign routes alone, or run `apply up` again after it acts.
 
 ### Host firewalls
 
@@ -217,7 +224,8 @@ input on the transport link (routed mode: the overlay prefix on the
 underlay interface), and forwarding between the transport link and
 `wlnv+`, both ways, and among `wlnv+`. Allowing them wholesale is safe,
 because the overlay's own filter checks identity and policy on the same
-paths.
+paths. `wlnet check` reports other firewall chains that can drop
+overlay traffic.
 
 ### Names are files, not DNS
 
@@ -277,8 +285,8 @@ Node and workload names share one namespace of `a-z0-9-`.
 
 ### Facts (`facts.yml`)
 
-Per node, under `nodes:`, collected from each machine:
-`underlay` (where peers reach it),
+Per node, under `nodes:`, merged from each machine's `wlnet facts`:
+`underlay` (where peers reach it, the public address behind 1:1 NAT),
 `interface`, `mtu`, `link_mtu`, in routed mode `underlay6` and
 `gateway6`, `users` (uid of each workload user),
 `wireguard_public_key` and `wireguard_port` (default 51820).
@@ -288,22 +296,25 @@ Per node, under `nodes:`, collected from each machine:
 ```
 wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
 wlnet hosts -d decl.yml [-json]
+wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]
 wlnet apply [-d DIR] [-state DIR] [-node NODE] up|down
 wlnet watch [-d DIR] [-state DIR]
+wlnet check [-d DIR] [-state DIR]
 ```
 
 `compile` and `hosts` run anywhere; the others run on a node as root.
 `-d` is the compiled files (default `/etc/wlnet`), `-state` apply's
-state and lock (default `/run/wlnet`).
+state and lock (default `/run/wlnet`). `facts -genkey` creates the
+private key if it is missing, and writes nothing else.
 
 ### Files and names on a machine
 
 `/etc/wlnet` holds `plan.json`, the ruleset `wlnet.nft`,
 `wireguard.conf`, the route batches, the hosts fragment `hosts`,
-`provider-routes.txt` in routed mode, and `wireguard.key`, generated on
-the machine, which never leaves it. `compile` also writes
-`wlnet.service` and `wlnet-watch.service` for `/etc/systemd/system`,
-which run the binary from `/usr/local/bin/wlnet`. Namespaces are at
+`provider-routes.txt` in routed mode, and `wireguard.key`, which never
+leaves the machine. `compile` also writes `wlnet.service` and
+`wlnet-watch.service` for `/etc/systemd/system`, which run the binary
+from `/usr/local/bin/wlnet`. Namespaces are at
 `/run/netns/wln-<node>.<workload>`. The interfaces are `wln0`, `wlnwg`
 and the host veth ends `wlnv<8 hex digits>`. Routes and rules carry
 route protocol 47, a `process` workload's routing uses table and rule

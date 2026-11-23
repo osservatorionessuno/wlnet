@@ -57,9 +57,7 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 	put("etc/wlnet/routes.batch", routesBatch(p, func(dev string) bool { return !adoptedLinks[dev] }), 0o644)
 	put("etc/wlnet/rules.batch", rulesBatch(p), 0o644)
 	put("etc/systemd/system/wlnet.service", unit(), 0o644)
-	if len(adopted(p)) > 0 {
-		put("etc/systemd/system/wlnet-watch.service", watchUnit(), 0o644)
-	}
+	put("etc/systemd/system/wlnet-watch.service", watchUnit(), 0o644)
 
 	if len(p.ProviderRoutes) > 0 {
 		var b strings.Builder
@@ -398,7 +396,7 @@ func watchUnit() *strings.Builder {
 	var b strings.Builder
 	b.WriteString(header)
 	b.WriteString(`[Unit]
-Description=wlnet: wire adopted network namespaces when their containers start
+Description=wlnet: re-apply when the overlay's table is lost or edited, or an adopted container starts
 After=wlnet.service docker.service
 Wants=wlnet.service
 

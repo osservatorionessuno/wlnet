@@ -8,11 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"os"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -37,8 +37,9 @@ const (
 	KindNetns Kind = "netns"
 )
 
-// NetnsRuntimes: runtimes whose containers' namespaces netns_from can adopt.
-var NetnsRuntimes = []string{"docker"}
+// NetnsRuntime is the runtime whose containers' namespaces netns_from
+// adopts.
+const NetnsRuntime = "docker"
 
 // Declarations describe the overlay, written by people.
 type Declarations struct {
@@ -205,7 +206,7 @@ func (s NodeSelector) Multi() bool { return s.multi }
 // Nodes returns the selected nodes among d's, sorted.
 func (s NodeSelector) Nodes(d *Declarations) []string {
 	if s.multi && len(s.names) == 1 && s.names[0] == "*" {
-		return SortedKeys(d.Nodes)
+		return slices.Sorted(maps.Keys(d.Nodes))
 	}
 	out := slices.Clone(s.names)
 	slices.Sort(out)
@@ -326,10 +327,10 @@ func (d *Declarations) Validate() error {
 	}
 
 	modes := map[string]PolicyMode{"policy.mode": d.Policy.Mode}
-	for _, n := range sortedKeys(d.Nodes) {
+	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
 		modes["nodes."+n+".policy"] = d.Nodes[n].Policy
 	}
-	for _, where := range sortedKeys(modes) {
+	for _, where := range slices.Sorted(maps.Keys(modes)) {
 		switch modes[where] {
 		case "", PolicyEnforce, PolicyLog, PolicyOff:
 		default:
@@ -367,7 +368,7 @@ func (d *Declarations) Validate() error {
 	}
 	const maxIndex = 1<<(NodeBits-PrefixBits) - 1
 	byIndex := map[int]string{}
-	for _, name := range sortedKeys(d.Nodes) {
+	for _, name := range slices.Sorted(maps.Keys(d.Nodes)) {
 		n := d.Nodes[name]
 		if !nameRE.MatchString(name) {
 			add("nodes.%s: invalid name (lowercase letters, digits, '-')", name)
@@ -381,7 +382,7 @@ func (d *Declarations) Validate() error {
 		byIndex[n.Index] = name
 	}
 
-	for _, name := range sortedKeys(d.Workloads) {
+	for _, name := range slices.Sorted(maps.Keys(d.Workloads)) {
 		w := d.Workloads[name]
 		where := "workloads." + name
 		if !nameRE.MatchString(name) {
@@ -427,8 +428,8 @@ func (d *Declarations) Validate() error {
 			switch {
 			case w.Kind != KindNetns:
 				add("%s.netns_from: only for kind netns", where)
-			case !slices.Contains(NetnsRuntimes, rt):
-				add("%s.netns_from: runtime %q, want one of %v (as runtime:container)", where, rt, NetnsRuntimes)
+			case rt != NetnsRuntime:
+				add("%s.netns_from: runtime %q, want %s (as %s:container)", where, rt, NetnsRuntime, NetnsRuntime)
 			case !containerRE.MatchString(c):
 				add("%s.netns_from: %q is not a container name", where, c)
 			}
@@ -485,15 +486,3 @@ func (d *Declarations) Validate() error {
 
 	return errors.Join(errs...)
 }
-
-func sortedKeys[V any](m map[string]V) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-// SortedKeys returns the map's keys in order (deterministic output everywhere).
-func SortedKeys[V any](m map[string]V) []string { return sortedKeys(m) }

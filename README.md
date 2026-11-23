@@ -3,9 +3,11 @@
 wlnet gives each workload on a few Linux machines its own IPv6 address,
 which nothing else can send from, and lets through only the connections
 you declare. It works for Docker, other runtimes that join a network
-namespace by path, and plain processes, with no daemon, control server,
-database or protocol between machines. The network is compiled from
-files kept in git, and each machine applies its own part.
+namespace by path, and plain processes, with no control server, database
+or protocol between machines. The network is compiled from files kept in
+git, and each machine applies its own part. A small watcher on each
+machine keeps its table as compiled; stopping it breaks nothing except
+drift repair.
 
 The overlay is IPv6 only, with a private prefix; workloads reach the
 internet as they already do. It runs over WireGuard or over plain
@@ -29,9 +31,10 @@ Known limits:
   guarantees than those with a namespace of their own.
 - Renaming a workload changes its address.
 
-Planned next: a command that prints a machine's facts, one that reports
-what `apply` cannot see, such as listeners and other firewalls, and a
-choice of init integration (systemd, OpenRC or none) at compile time.
+Planned next: letting `process` workloads serve other machines from
+listening sockets that root created, such as under systemd socket
+activation, and a choice of init integration (systemd, OpenRC or none)
+at compile time.
 
 ## Development
 
@@ -67,9 +70,11 @@ compiled systemd units expect it, the units in `/etc/systemd/system/`,
 and the other compiled files in `/etc/wlnet`:
 
 ```
-wlnet apply up      # filter, links, namespaces, addresses, routes
-wlnet apply down    # remove what the overlay owns
-wlnet watch         # with Docker holders: re-apply when one starts
+wlnet facts -d decl.yml -n n1 -genkey   # this machine's facts
+wlnet apply up                          # filter, links, namespaces, addresses, routes
+wlnet apply down                        # remove what the overlay owns
+wlnet watch                             # re-apply when the table is lost or edited
+wlnet check                             # what apply cannot see
 ```
 
 ## License

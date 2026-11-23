@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -50,7 +51,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
 	routed := d.Transport.Mode == decl.ModeRouted
-	for _, n := range decl.SortedKeys(d.Nodes) {
+	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
 		nf, ok := f.Nodes[n]
 		if !ok {
 			add("facts: node %s missing", n)
@@ -82,7 +83,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		if m := nf.LinkMTU; m != 0 && (m < minIPv6MTU || m > 65535) {
 			add("facts.nodes.%s.link_mtu: %d out of range", n, m)
 		}
-		for _, u := range decl.SortedKeys(nf.Users) {
+		for _, u := range slices.Sorted(maps.Keys(nf.Users)) {
 			// uid 0 is refused later, where a workload uses it.
 			if uid := nf.Users[u]; uid < 0 || uid > maxUID {
 				add("facts.nodes.%s.users.%s: uid %d out of range", n, u, uid)
@@ -91,9 +92,14 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		if routed && (!nf.Underlay6.IsValid() || !nf.Underlay6.Addr().Is6()) {
 			add("facts.nodes.%s.underlay6: routed mode needs an IPv6 address on the underlay "+
 				"(an IPv6 route cannot use an IPv4 next hop); use wireguard on IPv4-only underlays", n)
+		} else if routed && nf.Underlay6.Addr().IsLinkLocalUnicast() {
+			// Every link-local address is in fe80::/64, so the on-link test
+			// would take every peer for a neighbour.
+			add("facts.nodes.%s.underlay6: %s is link-local, which cannot tell whether two nodes "+
+				"share a segment; give the underlay a global or unique-local address", n, nf.Underlay6)
 		}
 	}
-	for _, n := range decl.SortedKeys(f.Nodes) {
+	for _, n := range slices.Sorted(maps.Keys(f.Nodes)) {
 		if _, ok := d.Nodes[n]; !ok {
 			add("facts.nodes.%s: not a declared node", n)
 		}
@@ -131,7 +137,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		// Routed traffic uses underlay6 and gateway6, so a private IPv4
 		// underlay proves nothing. A VPC with global IPv6 is declared
 		// private explicitly.
-		for _, n := range decl.SortedKeys(d.Nodes) {
+		for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
 			if d.Transport.Underlay == "private" {
 				break
 			}
@@ -147,7 +153,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		p.Warnings = append(p.Warnings, "transport routed: trust is \"underlay\": any host on "+
 			"the underlay network can send packets with any overlay source address")
 
-		for _, peer := range decl.SortedKeys(d.Nodes) {
+		for _, peer := range slices.Sorted(maps.Keys(d.Nodes)) {
 			if peer == node {
 				continue
 			}
@@ -155,7 +161,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			dst := subnets[peer]
 			if self.Underlay6.Contains(pf.Underlay6.Addr()) {
 				p.Routes = append(p.Routes, plan.Route{
-					Dst: dst, Via: pf.Underlay6.Addr(), Dev: self.Interface, Src: p.NodeAddress,
+					Dst: dst, Via: pf.Underlay6.Addr(), Dev: self.Interface, Src: p.NodeAddress, Node: peer,
 					Protocol: plan.RouteProtocol, Comment: peer + " (on-link)",
 				})
 				continue
@@ -168,7 +174,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 				continue
 			}
 			p.Routes = append(p.Routes, plan.Route{
-				Dst: dst, Via: self.Gateway6, Dev: self.Interface, Src: p.NodeAddress,
+				Dst: dst, Via: self.Gateway6, Dev: self.Interface, Src: p.NodeAddress, Node: peer,
 				Protocol: plan.RouteProtocol, Comment: peer + " (off-link, via underlay gateway)",
 			})
 			p.ProviderRoutes = append(p.ProviderRoutes, plan.Route{
@@ -180,19 +186,31 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	case decl.ModeWireGuard:
 		p.Trust = "authenticated"
 		overhead := wireGuardOverhead4
-		for _, n := range decl.SortedKeys(d.Nodes) {
+		for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
 			if a := f.Nodes[n].Underlay.Addr(); a.Is6() && !a.Is4In6() {
 				overhead = wireGuardOverhead6
 			}
 		}
-		p.MTU = orDefault(self.MTU, defaultUnderlayMTU) - overhead
+		// Use the smallest MTU across the mesh: a packet sent here must fit
+		// every peer's underlay, and inner MTUs must agree.
+		underlayMTU, linkMTU := 0, 0
+		for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
+			nf := f.Nodes[n]
+			if m := orDefault(nf.MTU, defaultUnderlayMTU); underlayMTU == 0 || m < underlayMTU {
+				underlayMTU = m
+			}
+			if m := orDefault(nf.LinkMTU, defaultLinkMTU); linkMTU == 0 || m < linkMTU {
+				linkMTU = m
+			}
+		}
+		p.MTU = underlayMTU - overhead
 		wg := &plan.WireGuard{
 			Link:           plan.WireGuardLink,
 			ListenPort:     orDefault(self.WireGuardPort, defaultWireGuardPort),
 			PrivateKeyFile: PrivateKeyFile,
 		}
 		if l := d.Transport.Link; l != "" {
-			p.MTU = orDefault(self.LinkMTU, defaultLinkMTU)
+			p.MTU = linkMTU
 			wg = &plan.WireGuard{Link: l, External: true}
 		} else {
 			p.Links = append(p.Links, plan.Link{Name: plan.WireGuardLink, Kind: "wireguard"})
@@ -203,7 +221,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		if !wg.External {
 			p.Links[len(p.Links)-1].MTU = p.MTU
 		}
-		for _, peer := range decl.SortedKeys(d.Nodes) {
+		for _, peer := range slices.Sorted(maps.Keys(d.Nodes)) {
 			if peer == node {
 				continue
 			}
@@ -220,7 +238,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			}
 			wg.Peers = append(wg.Peers, pe)
 			p.Routes = append(p.Routes, plan.Route{
-				Dst: subnets[peer], Dev: wg.Link, Src: p.NodeAddress,
+				Dst: subnets[peer], Dev: wg.Link, Src: p.NodeAddress, Node: peer,
 				Protocol: plan.RouteProtocol, Comment: peer,
 			})
 		}
@@ -241,8 +259,19 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			w.Link = fmt.Sprintf("%s%08x", plan.WorkloadLinkPrefix, iidOf(w.Address)>>32)
 			w.Netns = plan.NamespacePrefix + node + "." + w.Name
 			if other, dup := linkOwner[w.Link]; dup {
-				add("workloads %s and %s on %s would share link name %s; pin one of their addresses",
-					other, w.Name, node, w.Link)
+				// Only a single-node workload can pin its address. Renaming
+				// works for any, since the name decides the hashed address.
+				fix := "rename one of them"
+				var pinnable []string
+				for _, n := range []string{other, w.Name} {
+					if !d.Workloads[n].Node.Multi() {
+						pinnable = append(pinnable, n)
+					}
+				}
+				if len(pinnable) > 0 {
+					fix += ", or pin the address of " + strings.Join(pinnable, " or ")
+				}
+				add("workloads %s and %s on %s would share link name %s; %s", other, w.Name, node, w.Link, fix)
 			}
 			linkOwner[w.Link] = w.Name
 		default:
@@ -292,7 +321,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	} else {
 		id.TransportLink = p.WireGuard.Link
 	}
-	for _, peer := range decl.SortedKeys(d.Nodes) {
+	for _, peer := range slices.Sorted(maps.Keys(d.Nodes)) {
 		if peer != node {
 			id.PeerSubnets = append(id.PeerSubnets, subnets[peer])
 		}
@@ -344,7 +373,7 @@ func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Work
 
 	// Every instance of each workload. Only this node's carry uids and links.
 	instances := map[string][]plan.Workload{}
-	for _, n := range decl.SortedKeys(all) {
+	for _, n := range slices.Sorted(maps.Keys(all)) {
 		if n == node {
 			continue
 		}
@@ -373,7 +402,7 @@ func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Work
 				if portName != "" {
 					names = []string{portName}
 				} else {
-					names = decl.SortedKeys(d.Workloads[dstName].Ports)
+					names = slices.Sorted(maps.Keys(d.Workloads[dstName].Ports))
 				}
 				for _, src := range instances[srcName] {
 					for _, dst := range instances[dstName] {
@@ -453,10 +482,10 @@ func reservedIID(iid uint64) bool {
 func allocate(d *decl.Declarations, subnets map[string]netip.Prefix) (map[string][]plan.Workload, error) {
 	var errs []error
 	out := map[string][]plan.Workload{}
-	for _, node := range decl.SortedKeys(d.Nodes) {
+	for _, node := range slices.Sorted(maps.Keys(d.Nodes)) {
 		subnet := subnets[node]
 		used := map[netip.Addr]string{withIID(subnet, 1): "the node"}
-		for _, name := range decl.SortedKeys(d.Workloads) {
+		for _, name := range slices.Sorted(maps.Keys(d.Workloads)) {
 			w := d.Workloads[name]
 			if !w.Node.Has(d, node) {
 				continue

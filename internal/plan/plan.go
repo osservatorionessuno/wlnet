@@ -169,6 +169,8 @@ type Address struct {
 }
 
 type Route struct {
+	// Node is the peer whose /64 this is, on routes to other nodes.
+	Node     string `json:",omitempty"`
 	Dst      netip.Prefix
 	Via      netip.Addr // zero: directly on Dev
 	Dev      string     // empty with Via set: the interface holding Via's subnet

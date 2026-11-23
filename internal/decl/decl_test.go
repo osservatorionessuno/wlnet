@@ -167,7 +167,7 @@ func TestNetnsFrom(t *testing.T) {
 	const db = `db:  { node: b, kind: netns, netns_from: "docker:db-ns", ports: { sql: 5432 } }`
 	for repl, want := range map[string]string{
 		db: "",
-		`db:  { node: b, kind: netns, netns_from: "podman:db-ns", ports: { sql: 5432 } }`: `runtime "podman", want one of [docker]`,
+		`db:  { node: b, kind: netns, netns_from: "podman:db-ns", ports: { sql: 5432 } }`: `runtime "podman", want docker`,
 		`db:  { node: b, kind: netns, netns_from: "docker:", ports: { sql: 5432 } }`:      `"" is not a container name`,
 		`db:  { node: b, kind: netns, netns_from: "docker:a b", ports: { sql: 5432 } }`:   `"a b" is not a container name`,
 		`db:  { node: b, kind: process, user: x, netns_from: "docker:db-ns" }`:            "netns_from: only for kind netns",

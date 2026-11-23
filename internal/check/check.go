@@ -1,0 +1,390 @@
+// Package check verifies, on a node, what wlnet apply cannot see: that the
+// node is actually as the plan says, and that the operator's side is in
+// place: servers listening on their workload's address and port, owned by
+// its uid; Docker holders running and adopted; IPv6 forwarding; peers
+// reachable; no other firewall on the hooks the overlay uses. It reports
+// and changes nothing.
+package check
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/osservatorionessuno/wlnet/internal/apply"
+	"github.com/osservatorionessuno/wlnet/internal/decl"
+	"github.com/osservatorionessuno/wlnet/internal/plan"
+)
+
+// Finding is one check's result.
+type Finding struct {
+	OK     bool
+	Detail string
+}
+
+func (f Finding) String() string {
+	if f.OK {
+		return "ok    " + f.Detail
+	}
+	return "WARN  " + f.Detail
+}
+
+type checker struct {
+	a        *apply.Applier
+	p        *plan.Plan
+	findings []Finding
+}
+
+func (c *checker) ok(format string, args ...any) {
+	c.findings = append(c.findings, Finding{true, fmt.Sprintf(format, args...)})
+}
+
+func (c *checker) warn(format string, args ...any) {
+	c.findings = append(c.findings, Finding{false, fmt.Sprintf(format, args...)})
+}
+
+// Run checks the node against plan p, using a's paths and runner.
+func Run(a *apply.Applier, p *plan.Plan) []Finding {
+	c := &checker{a: a, p: p}
+	// Never look at an apply halfway: it would read as drift.
+	if unlock, err := a.Shared(); err == nil {
+		defer unlock()
+	} else {
+		c.warn("lock: %v: an apply may be in progress", err)
+	}
+	c.ruleset()
+	c.peers()
+	if len(p.Namespaces) > 0 {
+		c.forwarding()
+	}
+	c.holders()
+	c.listeners()
+	c.firewalls()
+	return c.findings
+}
+
+// ruleset checks that the table holds what apply loaded, set elements
+// included: one added element can change the policy without changing a
+// rule.
+func (c *checker) ruleset() {
+	got, err := c.a.Digest()
+	if err != nil {
+		c.warn("ruleset: table inet %s not loaded: run wlnet apply up", plan.Table)
+		return
+	}
+	want, err := os.ReadFile(filepath.Join(c.a.StateDir, "ruleset.sha256"))
+	switch {
+	case err != nil:
+		c.warn("ruleset: loaded, but not by wlnet apply up (no record): run it")
+	case got != strings.TrimSpace(string(want)):
+		c.warn("ruleset: the table differs from what apply loaded (rules or set elements changed): run wlnet apply up")
+	default:
+		c.ok("ruleset: as loaded by apply (rules and set elements)")
+	}
+}
+
+// peers pings every other node's address over the overlay (ICMPv6 always
+// passes policy), which also brings WireGuard sessions up.
+func (c *checker) peers() {
+	nodes := map[string]netip.Addr{}
+	for _, r := range c.p.Routes {
+		if r.Node != "" {
+			nodes[r.Node] = r.Dst.Addr().Next() // <subnet>::1
+		}
+	}
+	names := make([]string, 0, len(nodes))
+	for n := range nodes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		if _, err := c.a.Run.Run("ping", "-6", "-c1", "-W2", nodes[n].String()); err != nil {
+			c.warn("peer %s (%s): unreachable over the overlay", n, nodes[n])
+		} else {
+			c.ok("peer %s (%s): reachable", n, nodes[n])
+		}
+	}
+}
+
+func (c *checker) forwarding() {
+	b, err := os.ReadFile(filepath.Join(c.a.Proc, "sys/net/ipv6/conf/all/forwarding"))
+	if err != nil || strings.TrimSpace(string(b)) != "1" {
+		c.warn("IPv6 forwarding: off, but namespaced workloads need it (net.ipv6.conf.all.forwarding=1)")
+		return
+	}
+	c.ok("IPv6 forwarding: on")
+}
+
+func (c *checker) holders() {
+	for _, n := range c.p.Namespaces {
+		if n.Runtime == "" {
+			continue
+		}
+		out, err := c.a.Run.Run(n.Runtime, "inspect", "-f", "{{.State.Pid}}", n.Container)
+		pid := strings.TrimSpace(out)
+		switch {
+		case err != nil || pid == "" || pid == "0":
+			c.warn("%s: %s holder %s not running: %s is not on the overlay", n.Workload, n.Runtime, n.Container, n.Workload)
+		case apply.Inode(filepath.Join(c.a.NetnsDir, n.Name)) != apply.Inode(filepath.Join(c.a.Proc, pid, "ns/net")):
+			c.warn("%s: holder %s runs, but its namespace is not the adopted one: run wlnet apply up", n.Workload, n.Container)
+		default:
+			c.ok("%s: holder %s running and adopted", n.Workload, n.Container)
+		}
+	}
+}
+
+// socket is a listening socket from ss.
+type socket struct {
+	addr netip.Addr // invalid for ss's "*", an IPv6 wildcard that also takes IPv4
+	port int
+	uid  int // -1 if ss shows none, meaning root
+}
+
+// anyIPv6 reports whether s is bound to every IPv6 address ([::] or "*").
+// 0.0.0.0 takes no IPv6.
+func (s socket) anyIPv6() bool {
+	return !s.addr.IsValid() || (s.addr.Is6() && s.addr.IsUnspecified())
+}
+
+func (c *checker) sockets(ns, proto string) []socket {
+	args := []string{"-H", "-l", "-n", "-e", "-" + proto[:1]}
+	if ns != "" {
+		args = append([]string{"-N", ns}, args...)
+	}
+	out, err := c.a.Run.Run("ss", args...)
+	if err != nil {
+		return nil
+	}
+	var socks []socket
+	for _, line := range strings.Split(out, "\n") {
+		f := strings.Fields(line)
+		if len(f) < 4 {
+			continue
+		}
+		local := f[3]
+		i := strings.LastIndex(local, ":")
+		if i < 0 {
+			continue
+		}
+		port, err := strconv.Atoi(local[i+1:])
+		if err != nil {
+			continue
+		}
+		host := strings.Trim(strings.TrimSuffix(local[:i], "%lo"), "[]")
+		if j := strings.Index(host, "%"); j >= 0 {
+			host = host[:j]
+		}
+		s := socket{port: port, uid: -1}
+		if host != "*" {
+			if s.addr, err = netip.ParseAddr(host); err != nil {
+				continue
+			}
+		}
+		for _, x := range f[4:] {
+			if v, ok := strings.CutPrefix(x, "uid:"); ok {
+				s.uid, _ = strconv.Atoi(v)
+			}
+		}
+		socks = append(socks, s)
+	}
+	return socks
+}
+
+// listeners checks that every declared port of this node's workloads has
+// an IPv6 server and, for process workloads, that the workload's uid
+// created the socket. ss shows no uid for root-created sockets, as with
+// socket activation or a root master. Anti-spoofing matches the socket's
+// creator, so such a socket's SYN-ACKs and UDP replies leave as root and
+// are dropped (see "Known limits" in the threat model).
+func (c *checker) listeners() {
+	ns := map[string]string{}
+	for _, n := range c.p.Namespaces {
+		ns[n.Workload] = n.Name
+	}
+	cache := map[string][]socket{}
+	for _, w := range c.p.Workloads {
+		for _, pn := range slices.Sorted(maps.Keys(w.Ports)) {
+			port := w.Ports[pn]
+			key := ns[w.Name] + "/" + port.Proto
+			if _, ok := cache[key]; !ok {
+				cache[key] = c.sockets(ns[w.Name], port.Proto)
+			}
+			where := fmt.Sprintf("%s:%s (%s %d)", w.Host, pn, port.Proto, port.Port)
+			var serving []socket // on the workload's address, or an IPv6 wildcard
+			ipv4 := false
+			for _, s := range cache[key] {
+				switch {
+				case s.port != port.Port:
+				case s.addr == w.Address, s.anyIPv6():
+					serving = append(serving, s)
+				case s.addr.Is4():
+					ipv4 = true
+				}
+			}
+			if len(serving) == 0 {
+				if ipv4 {
+					c.warn("%s: listening on IPv4 only; the overlay is IPv6: listen on [%s] or [::]", where, w.Address)
+				} else {
+					c.warn("%s: nothing listening on %s or [::]", where, w.Address)
+				}
+				continue
+			}
+			if w.Kind != decl.KindProcess {
+				c.ok("%s: listening", where)
+				continue
+			}
+			problem := ""
+			for _, s := range serving {
+				switch {
+				case s.uid == w.UID:
+				case s.uid < 0 && port.Proto == "tcp":
+					problem = fmt.Sprintf("the socket was created by root (socket activation, a root master): "+
+						"its SYN-ACKs leave as root and are dropped, so other nodes cannot connect; "+
+						"create it as %s (uid %d)", w.User, w.UID)
+				case s.uid < 0:
+					problem = fmt.Sprintf("the socket was created by root: its replies leave as root and are dropped; "+
+						"create it as %s (uid %d), not through socket activation", w.User, w.UID)
+				default:
+					problem = fmt.Sprintf("a listener owned by uid %d, not %s's (uid %d): it answers for %s",
+						s.uid, w.User, w.UID, w.Name)
+				}
+			}
+			if problem != "" {
+				c.warn("%s: %s", where, problem)
+			} else {
+				c.ok("%s: listening", where)
+			}
+		}
+	}
+}
+
+const legacyNote = "iptables-legacy rules are not visible to this check"
+
+// firewalls notes other tables' filter chains that can drop overlay
+// traffic: in nftables, a drop in any base chain on the same hook is final
+// whatever the overlay's table accepts. Only inet and ip6 chains see
+// overlay packets; an ip chain blocking WireGuard's outer packets shows as
+// an unreachable peer instead. A chain counts if its policy drops or it, or
+// a chain it jumps to, drops or rejects.
+func (c *checker) firewalls() {
+	out, err := c.a.Run.Run("nft", "-j", "list", "ruleset")
+	if err != nil {
+		c.warn("other firewalls: cannot list the nftables ruleset: %v", err)
+		return
+	}
+	var doc struct {
+		Nftables []struct {
+			Chain *struct {
+				Family string `json:"family"`
+				Table  string `json:"table"`
+				Name   string `json:"name"`
+				Type   string `json:"type"`
+				Hook   string `json:"hook"`
+				Policy string `json:"policy"`
+			} `json:"chain"`
+			Rule *struct {
+				Family string `json:"family"`
+				Table  string `json:"table"`
+				Chain  string `json:"chain"`
+				Expr   any    `json:"expr"`
+			} `json:"rule"`
+		} `json:"nftables"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		c.warn("other firewalls: %v", err)
+		return
+	}
+	type key struct{ family, table, chain string }
+	drops := map[key]bool{}     // a rule of the chain drops or rejects
+	jumps := map[key][]string{} // chains its rules jump or go to
+	for _, e := range doc.Nftables {
+		if r := e.Rule; r != nil {
+			k := key{r.Family, r.Table, r.Chain}
+			walkVerdicts(r.Expr, func(verdict, target string) {
+				switch verdict {
+				case "drop", "reject":
+					drops[k] = true
+				case "jump", "goto":
+					jumps[k] = append(jumps[k], target)
+				}
+			})
+		}
+	}
+	var dropsAny func(k key, seen map[key]bool) bool
+	dropsAny = func(k key, seen map[key]bool) bool {
+		if seen[k] {
+			return false
+		}
+		seen[k] = true
+		if drops[k] {
+			return true
+		}
+		for _, t := range jumps[k] {
+			if dropsAny(key{k.family, k.table, t}, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	found := false
+	for _, e := range doc.Nftables {
+		ch := e.Chain
+		switch {
+		case ch == nil || ch.Hook == "" || ch.Type != "filter":
+			continue
+		case ch.Family == "inet" && ch.Table == plan.Table:
+			continue
+		case ch.Family != "inet" && ch.Family != "ip6":
+			continue
+		case ch.Hook != "input" && ch.Hook != "forward" && ch.Hook != "output" && ch.Hook != "prerouting":
+			continue
+		}
+		how := ""
+		switch {
+		case ch.Policy == "drop":
+			how = "policy drop"
+		case dropsAny(key{ch.Family, ch.Table, ch.Name}, map[key]bool{}):
+			how = "drop or reject rules"
+		default:
+			continue
+		}
+		found = true
+		c.warn("other firewall: %s %s chain %s on %s (%s) can drop what the overlay allows: make sure it "+
+			"accepts the overlay's traffic (design: Host firewalls); %s", ch.Family, ch.Table, ch.Name, ch.Hook, how, legacyNote)
+	}
+	if !found {
+		c.ok("other firewalls: no other IPv6 filter chain on the overlay's hooks drops traffic (%s)", legacyNote)
+	}
+}
+
+// walkVerdicts calls f for every verdict in a rule's expression tree,
+// including verdict map values.
+func walkVerdicts(v any, f func(verdict, target string)) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, e := range x {
+			switch k {
+			case "drop", "reject":
+				f(k, "")
+			case "jump", "goto":
+				if m, ok := e.(map[string]any); ok {
+					if t, ok := m["target"].(string); ok {
+						f(k, t)
+					}
+				}
+			}
+			walkVerdicts(e, f)
+		}
+	case []any:
+		for _, e := range x {
+			walkVerdicts(e, f)
+		}
+	}
+}

@@ -309,6 +309,15 @@ EOF
     fail "policy: ${wrong[*]}"
   fi
 
+  # wlnet check, with every server up: nothing to report on n1 and n3.
+  local out1 out3
+  if out1="$(node_check n1)" && out3="$(node_check n3)" &&
+     grep -q 'web:http (tcp 8080): listening' <<<"$out1" &&
+     grep -q 'cache:metrics (udp 9121): listening' <<<"$out3" && grep -q 'agent.n3:scrape (tcp 9100): listening' <<<"$out3"; then
+    pass "wlnet check: n1 and n3 healthy (ruleset, peers, listeners by owner, namespaces, no other firewall)"
+  else
+    fail "wlnet check on a healthy node: $(grep WARN <<<"$out1$out3" | tr '\n' ' ')"
+  fi
 
   # With n1's sender-side policy gone, n3 must still refuse on its own.
   lab exec n1 -- nft flush chain inet wlnet policy_out
@@ -340,11 +349,16 @@ EOF
   fi
   overlay_apply "$TMP" "$mode" n1 n3 >/dev/null
 
-  # Tampering: a flushed table keeps the table but loses every rule; apply
-  # up restores the filter, counters carried over.
+  # Tampering: a flushed table keeps the table but loses every rule. check
+  # reports it, and apply up restores the filter with the counters kept.
   local drops
   drops="$(counter n1 spoof_drops)"
   lab exec n1 -- nft flush table inet wlnet
+  if grep -q 'WARN  ruleset: the table differs from what apply loaded' <<<"$(node_check n1 || true)"; then
+    pass "wlnet check: a flushed table is reported"
+  else
+    fail "wlnet check missed a flushed table"
+  fi
   overlay_apply "$TMP" "$mode" n1 >/dev/null
   if [[ $(counter n1 spoof_drops) -ge $drops && $drops -gt 0 ]] &&
      ! as n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1 &&
@@ -354,7 +368,114 @@ EOF
     fail "flushed table: not restored (spoof_drops $drops -> $(counter n1 spoof_drops))"
   fi
 
+  # Tampering without touching a rule: one set element gives app's address
+  # to another uid. check reports it, and apply up removes it.
+  lab exec n1 -- nft add element inet wlnet addr_owner "{ $app . 1005 }"
+  if as n1 1005 ping -6 -c1 -W2 -I "$app" "$n2" >/dev/null 2>&1 &&
+     grep -q 'WARN  ruleset: the table differs from what apply loaded' <<<"$(node_check n1 || true)"; then
+    pass "wlnet check: a policy changed by one set element (no rule touched) is reported"
+  else
+    fail "wlnet check missed an added set element"
+  fi
+  overlay_apply "$TMP" "$mode" n1 >/dev/null
+  if ! as n1 1005 ping -6 -c1 -W2 -I "$app" "$n2" >/dev/null 2>&1 &&
+     grep -q 'ok    ruleset: as loaded by apply' <<<"$(node_check n1 || true)"; then
+    pass "added set element: apply up takes it back"
+  else
+    fail "added set element: still in effect after apply up"
+  fi
 
+  # A stock nftables.service restart runs "flush ruleset", deleting the
+  # overlay's table with everything else. The watcher puts it back, and also
+  # restores a table that was only flushed.
+  local wpid
+  lab exec n1 -- setsid sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$TMP/watch-n1.pid" \
+    "$TMP/wlnet" watch -d "$TMP/$mode/n1/etc/wlnet" -state "$TMP/state/n1" >"$TMP/watch-n1.log" 2>&1 &
+  wpid=$!
+  sleep 2
+  local how restored
+  for how in "flush ruleset" "flush table inet wlnet"; do
+    lab exec n1 -- nft "$how"
+    restored=no
+    for _ in $(seq 40); do
+      sleep 0.25
+      if grep -q 'ok    ruleset: as loaded by apply' <<<"$(node_check n1 || true)"; then restored=yes; break; fi
+    done
+    if [[ $restored == yes ]] && ! as n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1; then
+      pass "watch: after nft $how, the overlay's table is back within seconds (anti-spoofing working)"
+    else
+      fail "watch: after nft $how, table not restored; log: $(tr '\n' ' ' <"$TMP/watch-n1.log")"
+    fi
+  done
+  kill -- "-$(<"$TMP/watch-n1.pid")" 2>/dev/null || true
+  wait "$wpid" 2>/dev/null || true
+
+  # A ruleset that does not load fails closed. If the loaded table is intact
+  # (nft -f is atomic) nothing changes. If it is gone, the node leaves the
+  # overlay rather than stay on it unprotected, and rejoins once the filter
+  # loads again.
+  local broken="$TMP/broken-n1"
+  cp -r "$TMP/$mode/n1" "$broken"
+  echo "this is not nftables" >>"$broken/etc/wlnet/wlnet.nft"
+  if ! node_overlay "$TMP" n1 "$broken" apply up 2>"$TMP/broken.err" &&
+     grep -q 'the previous one, intact, stays in force' "$TMP/broken.err" &&
+     [[ -n $(lab exec n1 -- ip -6 addr show dev wln0 scope global) ]]; then
+    pass "a ruleset that does not load, table intact: the previous filter stays, nothing withdrawn"
+  else
+    fail "broken ruleset, intact table: $(cat "$TMP/broken.err")"
+  fi
+  lab exec n1 -- nft flush ruleset
+  if ! node_overlay "$TMP" n1 "$broken" apply up 2>"$TMP/broken.err" &&
+     grep -q 'withdrew this node from the overlay' "$TMP/broken.err" &&
+     [[ -z $(lab exec n1 -- ip -6 addr show dev wln0 scope global) ]] &&
+     [[ -z $(lab exec n1 -- ip -6 route show proto 47) ]] &&
+     ! lab exec n2 -- ping -6 -c1 -W1 "$web" >/dev/null 2>&1; then
+    pass "a ruleset that does not load, table gone: n1 leaves the overlay (fail closed), with the reason"
+  else
+    fail "broken ruleset, table gone: addresses $(lab exec n1 -- ip -6 -br addr show dev wln0); $(cat "$TMP/broken.err")"
+  fi
+  overlay_apply "$TMP" "$mode" n1 >/dev/null
+  if lab exec n2 -- ping -6 -c1 -W2 "$web" >/dev/null 2>&1 &&
+     grep -q 'ok    ruleset: as loaded by apply' <<<"$(node_check n1 || true)"; then
+    pass "fail closed: with a ruleset that loads, n1 rejoins"
+  else
+    fail "fail closed: n1 did not rejoin"
+  fi
+  rm -rf "$broken"
+
+  # Another firewall on a hook the overlay uses: reported if it can drop
+  # (here a rule for an unrelated port), not if it only accepts.
+  lab exec n2 -- nft -f - <<<$'table inet other {\n chain input { type filter hook input priority 0; policy accept; tcp dport 9 drop; }\n}\ntable inet quiet {\n chain input { type filter hook input priority 0; policy accept; accept; }\n}'
+  out1="$(node_check n2 || true)"
+  if grep -q 'WARN  other firewall: inet other chain input on input (drop or reject rules)' <<<"$out1" &&
+     ! grep -q 'inet quiet' <<<"$out1"; then
+    pass "wlnet check: another firewall that can drop is reported, an accept-only one is not"
+  else
+    fail "wlnet check, other firewalls: $(grep firewall <<<"$out1" | tr '\n' ' ')"
+  fi
+  lab exec n2 -- nft delete table inet other
+  lab exec n2 -- nft delete table inet quiet
+
+  # wlnet facts on n1 reports what the lab's facts declare.
+  local found want k
+  found="$(lab exec n1 -- "$TMP/wlnet" facts -d "$TMP/decl-$mode.yml" -n n1 \
+    -key "$TMP/$mode/n1/etc/wlnet/wireguard.key" 2>&1)"
+  want=(underlay interface underlay6 gateway6)
+  [[ $mode != routed ]] && want+=(wireguard_public_key)
+  wrong=()
+  for k in "${want[@]}"; do
+    [[ $mode == byo && $k == wireguard_public_key ]] && continue   # the link's key, checked below
+    grep -qF "    $k: $(awk -v k="$k:" '/^  n1:/ { f = 1 } f && $1 == k { print $2; exit }' "$facts")" <<<"$found" ||
+      wrong+=("$k")
+  done
+  if [[ $mode == byo ]] && ! grep -q "wireguard_public_key: $(lab exec n1 -- wg show wg0 public-key)" <<<"$found"; then
+    wrong+=(wireguard_public_key)
+  fi
+  if [[ ${#wrong[@]} -eq 0 ]]; then
+    pass "wlnet facts on n1 matches the lab's facts (${want[*]})"
+  else
+    fail "wlnet facts on n1: ${wrong[*]} differ:"$'\n'"$found"
+  fi
 
   local f
   for f in "$TMP"/l-*.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
@@ -387,10 +508,46 @@ try:
 except OSError:
     print("refused")
 '
+node_check() { node_overlay "$TMP" "$1" "$TMP/$mode/$1" check; }
+
+# ROOT_LISTEN_PY tcp|udp ADDR PORT UID: create the socket as root, then
+# serve as UID (tcp: accept one, answer pong; udp: answer once).
+ROOT_LISTEN_PY='
+import os, socket, sys
+proto, addr, port, uid = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((addr, port))
+if proto == "tcp":
+    s.listen(4)
+os.setgid(uid); os.setuid(uid); s.settimeout(10)
+try:
+    if proto == "tcp":
+        c, _ = s.accept(); c.settimeout(3); c.recv(64); c.sendall(b"pong")
+    else:
+        d, peer = s.recvfrom(64); s.sendto(d, peer)
+except OSError:
+    pass
+'
+# LISTEN4_PY PORT: listen on 0.0.0.0 only.
+LISTEN4_PY='
+import socket, sys
+s = socket.socket(socket.AF_INET); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(4); s.settimeout(10)
+try:
+    s.accept()
+except OSError:
+    pass
+'
+
 listener_checks() {
-  local got before imp
+  local got before imp out1 srv
   as_wl n1 1005 python3 -c "$IMPOSTOR_PY" "$app" 3000 & imp=$!
   wait_listen n1 1005 tcp 3000
+  if grep -q "WARN  app:http (tcp 3000): a listener owned by uid 1005, not app's" <<<"$(node_check n1 || true)"; then
+    pass "wlnet check: a listener on a workload's address owned by another uid is reported"
+  else
+    fail "wlnet check missed the impostor's listener"
+  fi
   got="$(as_wl n1 1001 python3 -c "$ASK_PY" "$app" 3000 "$web")"
   wait "$imp" 2>/dev/null || true
   if [[ $got == impostor ]]; then
@@ -408,6 +565,38 @@ listener_checks() {
     pass "another node's client never reaches an impostor on a workload's address (its replies dropped: spoof_drops)"
   else
     fail "cross-node impostor: client got '$got'"
+  fi
+
+  # Root creates the listening socket and the workload's uid serves (socket
+  # activation, a root master with workers). Anti-spoofing sees the socket's
+  # creator, so the SYN-ACK and every UDP reply leave as root and are
+  # dropped. A documented limit, which check reports.
+  local proto port want
+  for proto in tcp udp; do
+    port=6379 want="its SYN-ACKs leave as root and are dropped"
+    [[ $proto == udp ]] && port=9121 want="its replies leave as root and are dropped"
+    before="$(counter n3 spoof_drops)"
+    lab exec n3 -- python3 -c "$ROOT_LISTEN_PY" "$proto" "$cache" "$port" 1003 & srv=$!
+    wait_listen n3 1003 "$proto" "$port"
+    out1="$(node_check n3 || true)"
+    if as_wl n1 1002 python3 -c "$PROBE_PY" probe "$proto" "$cache" "$port" "$app"; then got=reached; else got=refused; fi
+    kill "$srv" 2>/dev/null || true; wait "$srv" 2>/dev/null || true
+    if [[ $got == refused && $(counter n3 spoof_drops) -gt $before ]] && grep -qF "$want" <<<"$out1"; then
+      pass "documented limit: a $proto socket root created for cache cannot serve another node (spoof_drops), and check says so"
+    else
+      fail "root-created $proto socket: client $got (did the documented limit change?); check: $(grep "($proto $port)" <<<"$out1")"
+    fi
+  done
+
+  # A server on 0.0.0.0 gets no IPv6 traffic, a common misconfiguration.
+  as_wl n1 1001 python3 -c "$LISTEN4_PY" 8080 & srv=$!
+  wait_listen n1 1001 tcp 8080
+  out1="$(node_check n1 || true)"
+  kill "$srv" 2>/dev/null || true; wait "$srv" 2>/dev/null || true
+  if grep -q 'WARN  web:http (tcp 8080): listening on IPv4 only; the overlay is IPv6' <<<"$out1"; then
+    pass "wlnet check: a server listening on IPv4 only is reported"
+  else
+    fail "wlnet check, IPv4-only server: $(grep web:http <<<"$out1")"
   fi
 }
 

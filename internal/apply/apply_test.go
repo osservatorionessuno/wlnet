@@ -10,6 +10,7 @@ import (
 
 	"github.com/osservatorionessuno/wlnet/internal/compile"
 	"github.com/osservatorionessuno/wlnet/internal/decl"
+	"github.com/osservatorionessuno/wlnet/internal/labtest"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
 	"github.com/osservatorionessuno/wlnet/internal/render"
 )
@@ -80,14 +81,7 @@ func (f *fake) ordered(t *testing.T, prefixes ...string) {
 // forwarding on, and returns an Applier on a fake runner.
 func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *plan.Plan, *fake, *bytes.Buffer) {
 	t.Helper()
-	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	d, f := labtest.Load(t)
 	if mut != nil {
 		mut(d)
 	}
@@ -112,6 +106,7 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	proc := filepath.Join(root, "proc")
 	writeFile(t, filepath.Join(proc, "sys/net/ipv6/conf/all/forwarding"), "1\n")
 	run := &fake{out: map[string]string{
+		"nft -j list tables":           `{"nftables": [{"metainfo": {}}]}`,
 		"nft -j list table inet wlnet": `{"nftables": [{"metainfo": {}}, {"table": {}}, {"rule": {}}, {"rule": {}}]}`,
 	}}
 	var log bytes.Buffer
@@ -184,8 +179,8 @@ func TestFilterAlwaysReloadedWithCounters(t *testing.T) {
 		!strings.Contains(string(loaded), "counter rpf_drops {}") {
 		t.Errorf("loaded ruleset:\n%s", loaded)
 	}
-	if n, _ := os.ReadFile(filepath.Join(a.StateDir, "rules")); string(n) != "2" {
-		t.Errorf("recorded rules: %q", n)
+	if d, _ := os.ReadFile(filepath.Join(a.StateDir, "ruleset.sha256")); len(d) != 64 {
+		t.Errorf("recorded digest: %q", d)
 	}
 	if a.Node() != "n1" {
 		t.Errorf("recorded node: %q", a.Node())
@@ -361,5 +356,135 @@ func TestPlanVersion(t *testing.T) {
 	writeFile(t, filepath.Join(a.Dir, "plan.json"), `{"Version": 99}`)
 	if _, err := a.Load(); err == nil || !strings.Contains(err.Error(), "format version 99") {
 		t.Fatalf("want a version refusal, got %v", err)
+	}
+}
+
+func TestDigest(t *testing.T) {
+	a, _, run, _ := setup(t, "n1", nil)
+	table := func(elems, packets string) string {
+		return `{"nftables": [{"metainfo": {"version": "1"}},
+			{"table": {"family": "inet", "name": "wlnet", "handle": 7}},
+			{"set": {"name": "flows", "handle": 3, "elem": [` + elems + `]}},
+			{"counter": {"name": "spoof_drops", "handle": 4, "packets": ` + packets + `, "bytes": 9}},
+			{"rule": {"chain": "spoof", "handle": 12, "expr": [{"drop": null}]}}]}`
+	}
+	digest := func(json string) string {
+		run.out["nft -j list table inet wlnet"] = json
+		d, err := a.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	base := digest(table(`"a", "b"`, "1"))
+	// What changes on its own, or means nothing, does not count.
+	if digest(table(`"b", "a"`, "500")) != base {
+		t.Error("element order and counter values must not change the digest")
+	}
+	if digest(strings.ReplaceAll(table(`"a", "b"`, "1"), `"handle": 12`, `"handle": 99`)) != base {
+		t.Error("handles must not change the digest")
+	}
+	// One more set element is a different policy.
+	if digest(table(`"a", "b", "c"`, "1")) == base {
+		t.Error("an added set element must change the digest")
+	}
+}
+
+func TestDrifted(t *testing.T) {
+	a, p, run, _ := setup(t, "n1", nil)
+	// With nothing applied yet there is no record and nothing to restore.
+	if a.drifted() {
+		t.Error("no record is not drift")
+	}
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	if a.drifted() {
+		t.Error("the table as apply loaded it is not drift")
+	}
+	// A table edited (one more set element) or gone is drift.
+	run.out["nft -j list table inet wlnet"] = `{"nftables": [{"table": {}}, {"rule": {}}, {"rule": {}}, {"rule": {}}]}`
+	if !a.drifted() {
+		t.Error("an edited table is drift")
+	}
+	run.fail = []string{"nft -j list table inet"}
+	if !a.drifted() {
+		t.Error("a deleted table is drift")
+	}
+}
+
+func TestFailClosed(t *testing.T) {
+	// The reload fails but the table in force is the one apply loaded,
+	// left intact by the atomic nft -f, so nothing is withdrawn.
+	a, p, run, _ := setup(t, "n2", nil)
+	run.fail = []string{"docker inspect"}
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.calls = nil
+	run.fail = []string{"docker inspect", "nft -f"}
+	err := a.Up(p)
+	if err == nil || !strings.Contains(err.Error(), "the previous one, intact, stays in force") {
+		t.Fatalf("intact table: %v", err)
+	}
+	run.lacks(t, "ip -6 addr flush dev wln0 scope global", "ip -6 route flush")
+
+	// The reload fails and the table is gone (a flushed ruleset), so the
+	// node leaves the overlay, keeping namespaces, and says so.
+	run.calls = nil
+	run.fail = []string{"docker inspect", "nft -f", "nft -j list table inet"}
+	run.out["ip netns list"] = "wln-n2.api\nwln-n1.keep\n"
+	err = a.Up(p)
+	if err == nil || !strings.Contains(err.Error(), "withdrew this node from the overlay") {
+		t.Fatalf("gone table: %v", err)
+	}
+	run.has(t, "ip -6 rule flush protocol 47", "ip -6 route flush table all proto 47",
+		"ip -6 addr flush dev wln0 scope global", "ip -n wln-n2.api link del wln0")
+	run.lacks(t, "ip netns del", "ip -n wln-n1.keep", "ip link del wln0", "ip link del wlnwg")
+
+	// A table edited by someone is treated the same.
+	run.calls = nil
+	run.fail = []string{"docker inspect", "nft -f"}
+	run.out["nft -j list table inet wlnet"] = `{"nftables": [{"table": {}}]}`
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "withdrew") {
+		t.Fatalf("altered table: %v", err)
+	}
+	run.has(t, "ip -6 addr flush dev wln0 scope global")
+}
+
+func TestNftJSON(t *testing.T) {
+	// Without JSON support, apply is refused before anything changes.
+	a, p, run, _ := setup(t, "n1", nil)
+	run.fail = []string{"nft -j list tables"}
+	err := a.Up(p)
+	if err == nil || !strings.Contains(err.Error(), "nft cannot list as JSON") {
+		t.Fatalf("want a JSON refusal, got %v", err)
+	}
+	if len(run.calls) != 1 {
+		t.Errorf("nothing may run after the refusal: %v", run.calls)
+	}
+
+	// When the table loads but the digest fails, the filter is in place,
+	// so it is not withdrawn or reported as a gone table.
+	a, p, run, _ = setup(t, "n1", nil)
+	run.fail = []string{"nft -j list table inet wlnet"}
+	err = a.Up(p)
+	if err == nil || !strings.Contains(err.Error(), "ruleset loaded, but not recorded") {
+		t.Fatalf("want loaded-but-unrecorded, got %v", err)
+	}
+	run.has(t, "nft -f")
+	run.lacks(t, "ip -6 addr flush dev wln0 scope global")
+
+	// When the load fails and the table in force cannot be checked, the
+	// overlay is withdrawn, saying the table could not be verified rather
+	// than that it is gone.
+	a, p, run, _ = setup(t, "n1", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.fail = []string{"nft -f", "nft -j list table inet wlnet"}
+	err = a.Up(p)
+	if err == nil || !strings.Contains(err.Error(), "cannot be verified") || !strings.Contains(err.Error(), "withdrew") {
+		t.Fatalf("want withdrawn as unverifiable, got %v", err)
 	}
 }

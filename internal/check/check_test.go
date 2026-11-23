@@ -1,0 +1,196 @@
+package check
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/osservatorionessuno/wlnet/internal/apply"
+	"github.com/osservatorionessuno/wlnet/internal/compile"
+	"github.com/osservatorionessuno/wlnet/internal/labtest"
+	"github.com/osservatorionessuno/wlnet/internal/render"
+)
+
+type fake struct {
+	out  map[string]string
+	fail []string
+}
+
+func (f *fake) Run(name string, args ...string) (string, error) {
+	c := name + " " + strings.Join(args, " ")
+	for _, p := range f.fail {
+		if strings.HasPrefix(c, p) {
+			return "", errors.New("failed")
+		}
+	}
+	return f.out[c], nil
+}
+
+// setup renders node's lab files, marks the ruleset as loaded, and returns
+// an Applier on a fake runner.
+func setup(t *testing.T, node string) (*apply.Applier, *fake) {
+	t.Helper()
+	d, f := labtest.Load(t)
+	p, err := compile.Compile(d, f, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := render.Files(p, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	write := func(path, data string) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, file := range files {
+		write(filepath.Join(root, path), string(file.Data))
+	}
+	write(filepath.Join(root, "proc/sys/net/ipv6/conf/all/forwarding"), "1\n")
+	run := &fake{out: map[string]string{
+		"nft -j list table inet wlnet": `{"nftables": [{"table": {}}, {"set": {"name": "flows", "elem": ["a"]}}, {"rule": {}}]}`,
+		"nft -j list ruleset": `{"nftables": [{"metainfo": {}},
+		{"chain": {"family": "inet", "table": "wlnet", "name": "entry", "type": "filter", "hook": "prerouting", "policy": "accept"}},
+		{"rule": {"family": "inet", "table": "wlnet", "chain": "entry", "expr": [{"drop": null}]}}]}`}}
+	a := &apply.Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
+		NetnsDir: filepath.Join(root, "run/netns"), Proc: filepath.Join(root, "proc"), Run: run}
+	// apply records the digest after loading.
+	digest, err := a.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(root, "run/wlnet/ruleset.sha256"), digest)
+	return a, run
+}
+
+func findings(t *testing.T, a *apply.Applier) string {
+	t.Helper()
+	p, err := a.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, f := range Run(a, p) {
+		lines = append(lines, f.String())
+	}
+	return strings.Join(lines, "\n")
+}
+
+func has(t *testing.T, out string, want ...string) {
+	t.Helper()
+	for _, w := range want {
+		if !strings.Contains(out, w) {
+			t.Errorf("missing %q in:\n%s", w, out)
+		}
+	}
+}
+
+func TestHealthyNode(t *testing.T) {
+	a, run := setup(t, "n1")
+	run.out["ss -H -l -n -e -t"] = "LISTEN 0 4096 [fdca:cf60:e073:1:16af:c4f0:db67:1349]:8080 [::]:* uid:1001 ino:1 sk:1\n" +
+		"LISTEN 0 4096 *:3000 *:* uid:1002 ino:2 sk:2\n"
+	out := findings(t, a)
+	has(t, out, "ok    ruleset: as loaded by apply",
+		"ok    peer n2 (fdca:cf60:e073:2::1): reachable", "ok    peer n3 (fdca:cf60:e073:3::1): reachable",
+		"ok    web:http (tcp 8080): listening", "ok    app:http (tcp 3000): listening",
+		"ok    other firewalls: no other IPv6 filter chain on the overlay's hooks drops traffic")
+	if strings.Contains(out, "WARN") {
+		t.Errorf("unexpected warnings:\n%s", out)
+	}
+}
+
+func TestProblems(t *testing.T) {
+	a, run := setup(t, "n1")
+	// app's address is served by another uid (an impostor), web's by none.
+	run.out["ss -H -l -n -e -t"] = "LISTEN 0 4096 [fdca:cf60:e073:1:1ca8:cc84:b384:9450]:3000 [::]:* uid:1005 ino:1 sk:1\n"
+	run.out["nft -j list ruleset"] = `{"nftables": [{"chain": {"family": "inet", "table": "filter", "name": "input", "type": "filter", "hook": "input", "policy": "drop"}}]}`
+	run.fail = []string{"ping -6 -c1 -W2 fdca:cf60:e073:3::1", "nft -j list table"}
+	out := findings(t, a)
+	has(t, out,
+		"WARN  ruleset: table inet wlnet not loaded",
+		"WARN  peer n3 (fdca:cf60:e073:3::1): unreachable",
+		"WARN  app:http (tcp 3000): a listener owned by uid 1005, not app's (uid 1002): it answers for app",
+		"WARN  web:http (tcp 8080): nothing listening",
+		"WARN  other firewall: inet filter chain input on input (policy drop)", "iptables-legacy rules are not visible")
+}
+
+func TestNamespacesAndHolders(t *testing.T) {
+	a, run := setup(t, "n2")
+	// Namespaced servers may have any owner, and ss runs in the namespace.
+	run.out["ss -N wln-n2.api -H -l -n -e -t"] = "LISTEN 0 4096 [::]:8000 [::]:* ino:1 sk:1\n"
+	run.fail = []string{"docker inspect"}
+	if err := os.WriteFile(filepath.Join(a.Proc, "sys/net/ipv6/conf/all/forwarding"), []byte("0\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := findings(t, a)
+	has(t, out, "ok    api:http (tcp 8000): listening",
+		"WARN  agent.n2:scrape (tcp 9100): nothing listening",
+		"WARN  IPv6 forwarding: off",
+		"WARN  db: docker holder wln-db-ns not running")
+}
+
+func TestTamperedTable(t *testing.T) {
+	// A flushed table, and a policy widened by one set element without
+	// touching a rule.
+	for _, table := range []string{
+		`{"nftables": [{"table": {}}, {"set": {"name": "flows", "elem": ["a"]}}]}`,
+		`{"nftables": [{"table": {}}, {"set": {"name": "flows", "elem": ["a", "attacker"]}}, {"rule": {}}]}`,
+	} {
+		a, run := setup(t, "n1")
+		run.out["nft -j list table inet wlnet"] = table
+		has(t, findings(t, a), "WARN  ruleset: the table differs from what apply loaded")
+	}
+}
+
+func TestFirewalls(t *testing.T) {
+	a, run := setup(t, "n1")
+	run.out["nft -j list ruleset"] = `{"nftables": [
+		{"chain": {"family": "inet", "table": "firewalld", "name": "filter_INPUT", "type": "filter", "hook": "input", "policy": "accept"}},
+		{"rule": {"family": "inet", "table": "firewalld", "chain": "filter_INPUT", "expr": [{"jump": {"target": "filter_INPUT_ZONES"}}]}},
+		{"chain": {"family": "inet", "table": "firewalld", "name": "filter_INPUT_ZONES"}},
+		{"rule": {"family": "inet", "table": "firewalld", "chain": "filter_INPUT_ZONES", "expr": [{"reject": {"type": "icmpx"}}]}},
+		{"chain": {"family": "ip6", "table": "filter", "name": "FORWARD", "type": "filter", "hook": "forward", "policy": "drop"}},
+		{"chain": {"family": "ip", "table": "filter", "name": "FORWARD", "type": "filter", "hook": "forward", "policy": "drop"}},
+		{"chain": {"family": "ip", "table": "nat", "name": "PREROUTING", "type": "nat", "hook": "prerouting", "policy": "accept"}},
+		{"chain": {"family": "ip6", "table": "nat", "name": "POSTROUTING", "type": "nat", "hook": "postrouting", "policy": "accept"}},
+		{"chain": {"family": "inet", "table": "quiet", "name": "input", "type": "filter", "hook": "input", "policy": "accept"}},
+		{"rule": {"family": "inet", "table": "quiet", "chain": "input", "expr": [{"accept": null}]}}]}`
+	out := findings(t, a)
+	// Drops reached through a jump, and a policy drop on IPv6: reported.
+	has(t, out, "WARN  other firewall: inet firewalld chain filter_INPUT on input (drop or reject rules)",
+		"WARN  other firewall: ip6 filter chain FORWARD on forward (policy drop)")
+	// IPv4-only, nat, and accept-only chains cannot drop overlay traffic.
+	for _, quiet := range []string{"ip filter", "nat", "quiet"} {
+		if strings.Contains(out, "other firewall: "+quiet) || strings.Contains(out, " "+quiet+" chain") {
+			t.Errorf("%q reported:\n%s", quiet, out)
+		}
+	}
+}
+
+func TestListenerKinds(t *testing.T) {
+	a, run := setup(t, "n1")
+	// web listens on IPv4 only. app's socket was created by root (socket
+	// activation), so its SYN-ACKs are dropped. cache's udp port is on n3,
+	// tested below.
+	run.out["ss -H -l -n -e -t"] = "LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* uid:1001 ino:1 sk:1\n" +
+		"LISTEN 0 4096 [fdca:cf60:e073:1:1ca8:cc84:b384:9450]:3000 [::]:* ino:2 sk:2\n"
+	out := findings(t, a)
+	has(t, out, "WARN  web:http (tcp 8080): listening on IPv4 only; the overlay is IPv6",
+		"WARN  app:http (tcp 3000): the socket was created by root (socket activation, a root master): "+
+			"its SYN-ACKs leave as root and are dropped, so other nodes cannot connect")
+
+	// A root-created UDP socket replies as root and is dropped.
+	a, run = setup(t, "n3")
+	run.out["ss -H -l -n -e -t"] = "LISTEN 0 4096 [::]:6379 [::]:* uid:1003 ino:1 sk:1\n"
+	run.out["ss -H -l -n -e -u"] = "UNCONN 0 0 [fdca:cf60:e073:3::cac:e]:9121 [::]:* ino:3 sk:3\n"
+	out = findings(t, a)
+	has(t, out, "ok    cache:redis (tcp 6379): listening",
+		"WARN  cache:metrics (udp 9121): the socket was created by root: its replies leave as root and are dropped")
+}

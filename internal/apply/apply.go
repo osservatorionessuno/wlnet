@@ -8,6 +8,8 @@ package apply
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,11 +20,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/osservatorionessuno/wlnet/internal/decl"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
 
@@ -42,21 +46,15 @@ const (
 	runtimeTimeout = 10 * time.Second
 )
 
-func (e Exec) Run(name string, args ...string) (string, error) {
-	return e.RunStdin("", name, args...)
-}
-
-// RunStdin is Run with stdin fed to the command.
-func (Exec) RunStdin(stdin, name string, args ...string) (string, error) {
+func (Exec) Run(name string, args ...string) (string, error) {
 	timeout := commandTimeout
-	if name == "docker" || name == "podman" {
+	if name == decl.NetnsRuntime {
 		timeout = runtimeTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var out, errb bytes.Buffer
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.Stdin = strings.NewReader(stdin)
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(errb.String())
@@ -109,7 +107,13 @@ func (a *Applier) Load() (*plan.Plan, error) {
 // may start one at the same time. The lock file lives in StateDir because
 // deploy tools replace the files in Dir by renaming, which would give two
 // appliers different files to lock.
-func (a *Applier) lock() (func(), error) {
+func (a *Applier) lock() (func(), error) { return a.flock(syscall.LOCK_EX) }
+
+// Shared takes the lock shared, for reading the node without seeing an
+// apply halfway.
+func (a *Applier) Shared() (func(), error) { return a.flock(syscall.LOCK_SH) }
+
+func (a *Applier) flock(how int) (func(), error) {
 	if err := os.MkdirAll(a.StateDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -117,7 +121,7 @@ func (a *Applier) lock() (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
 		_ = f.Close()
 		return nil, err
 	}
@@ -146,9 +150,15 @@ func (a *Applier) Up(p *plan.Plan) error {
 	if err := os.WriteFile(filepath.Join(a.StateDir, "node"), []byte(p.Node), 0o644); err != nil {
 		return err
 	}
+	if err := a.requireJSON(); err != nil {
+		return err
+	}
 	// The identity filter goes first, so no overlay address exists without it.
 	if err := a.loadFilter(); err != nil {
-		return err
+		if errors.Is(err, errUnrecorded) {
+			return err
+		}
+		return a.failClosed(p, err)
 	}
 	if err := a.dummy(); err != nil {
 		return err
@@ -187,14 +197,32 @@ func (a *Applier) Up(p *plan.Plan) error {
 	return nil
 }
 
+// errUnrecorded means the ruleset loaded but its digest was not recorded.
+var errUnrecorded = errors.New("ruleset loaded, but not recorded")
+
+// requireJSON checks that nft can list as JSON, which apply needs for
+// digests and counters, before anything changes.
+func (a *Applier) requireJSON() error {
+	out, err := a.Run.Run("nft", "-j", "list", "tables")
+	var doc struct {
+		Nftables []json.RawMessage `json:"nftables"`
+	}
+	if err == nil {
+		err = json.Unmarshal([]byte(out), &doc)
+	}
+	if err != nil {
+		return fmt.Errorf("nft cannot list as JSON (nft -j), which apply needs; nothing changed: %w", err)
+	}
+	return nil
+}
+
 // counterRE matches a named counter as rendered, without values.
 var counterRE = regexp.MustCompile(`(?m)^(\s*counter (\w+)) \{\}$`)
 
-// loadFilter replaces the table atomically (nft -f), every time: a table
-// whose rules were flushed still exists, and skipping the reload would
-// leave every overlay address up with no identity filter. The counters
-// would reset with the table, so their current values are carried into the
-// ruleset loaded. The number of rules loaded is kept for wlnet check.
+// loadFilter replaces the table atomically with nft -f every time, since a
+// table whose rules were flushed still exists. The counters' current values
+// are carried into the new ruleset. A digest of the loaded table is kept
+// for wlnet check.
 func (a *Applier) loadFilter() error {
 	b, err := os.ReadFile(filepath.Join(a.Dir, "wlnet.nft"))
 	if err != nil {
@@ -219,11 +247,49 @@ func (a *Applier) loadFilter() error {
 	if _, err := a.Run.Run("nft", "-f", loaded); err != nil {
 		return err
 	}
-	n, err := a.Rules()
+	digest, err := a.Digest()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", errUnrecorded, err)
 	}
-	return os.WriteFile(filepath.Join(a.StateDir, "rules"), []byte(strconv.Itoa(n)), 0o644)
+	return os.WriteFile(filepath.Join(a.StateDir, "ruleset.sha256"), []byte(digest), 0o644)
+}
+
+// failClosed handles a ruleset that did not load. nft -f is atomic, so the
+// previous table is still in force unless another tool removed or altered
+// it, or it cannot be verified. In that case the node withdraws from the
+// overlay until an apply loads the filter again.
+func (a *Applier) failClosed(p *plan.Plan, loadErr error) error {
+	want, _ := os.ReadFile(filepath.Join(a.StateDir, "ruleset.sha256"))
+	got, digestErr := a.Digest()
+	if digestErr == nil && len(want) > 0 && got == strings.TrimSpace(string(want)) {
+		return fmt.Errorf("ruleset not reloaded; the previous one, intact, stays in force: %w", loadErr)
+	}
+	state := "is gone or altered"
+	if _, err := a.Run.Run("nft", "list", "table", "inet", plan.Table); err == nil && digestErr != nil {
+		state = fmt.Sprintf("cannot be verified (%v)", digestErr)
+	}
+	a.withdraw(p.Node)
+	return fmt.Errorf("ruleset not loaded, and the table in force %s: "+
+		"withdrew this node from the overlay (addresses, namespace wiring, routes) rather than leave it "+
+		"unprotected; it rejoins at the next apply that loads the filter: %w", state, loadErr)
+}
+
+// withdraw removes node's overlay addresses, namespace wiring, routes and
+// rules, keeping links and namespace names so the workloads are wired again
+// once the filter is back.
+func (a *Applier) withdraw(node string) {
+	proto := strconv.Itoa(plan.RouteProtocol)
+	_ = a.ip("-6", "rule", "flush", "protocol", proto)
+	_ = a.ip("-6", "route", "flush", "table", "all", "proto", proto)
+	_ = a.ip("-6", "addr", "flush", "dev", plan.DummyLink, "scope", "global")
+	if out, err := a.Run.Run("ip", "netns", "list"); err == nil {
+		prefix := plan.NamespacePrefix + node + "."
+		for _, line := range strings.Split(out, "\n") {
+			if f := strings.Fields(line); len(f) > 0 && strings.HasPrefix(f[0], prefix) {
+				_ = a.ip("-n", f[0], "link", "del", plan.NamespaceLink)
+			}
+		}
+	}
 }
 
 // counters returns the table's named counters as packets and bytes, or nil
@@ -254,25 +320,57 @@ func (a *Applier) counters() map[string][2]uint64 {
 	return counts
 }
 
-// Rules counts the rules now in the table; an error if it is gone.
-func (a *Applier) Rules() (int, error) {
+// Digest hashes the table as the kernel holds it, including every set
+// element, ignoring handles, counter values and the order of set elements.
+func (a *Applier) Digest() (string, error) {
 	out, err := a.Run.Run("nft", "-j", "list", "table", "inet", plan.Table)
 	if err != nil {
-		return 0, err
+		return "", err
 	}
 	var doc struct {
-		Nftables []map[string]json.RawMessage `json:"nftables"`
+		Nftables []map[string]any `json:"nftables"`
 	}
 	if err := json.Unmarshal([]byte(out), &doc); err != nil {
-		return 0, fmt.Errorf("nft -j list table: %w", err)
+		return "", fmt.Errorf("nft -j list table: %w", err)
 	}
-	n := 0
-	for _, e := range doc.Nftables {
-		if _, ok := e["rule"]; ok {
-			n++
+	var objs []any
+	for _, o := range doc.Nftables {
+		if _, meta := o["metainfo"]; meta {
+			continue
+		}
+		if c, ok := o["counter"].(map[string]any); ok {
+			c["packets"], c["bytes"] = 0, 0
+		}
+		if set, ok := o["set"].(map[string]any); ok {
+			if elems, ok := set["elem"].([]any); ok {
+				sort.Slice(elems, func(i, j int) bool { return canonical(elems[i]) < canonical(elems[j]) })
+			}
+		}
+		objs = append(objs, dropHandles(o))
+	}
+	sum := sha256.Sum256([]byte(canonical(objs)))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func dropHandles(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		delete(x, "handle")
+		for k, e := range x {
+			x[k] = dropHandles(e)
+		}
+	case []any:
+		for i, e := range x {
+			x[i] = dropHandles(e)
 		}
 	}
-	return n, nil
+	return v
+}
+
+// canonical returns v as JSON; encoding/json sorts map keys.
+func canonical(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }
 
 // dummy sets up the dummy link that holds the global addresses of the node
@@ -546,7 +644,7 @@ func (a *Applier) Down(node string) error {
 	_ = a.ip("link", "del", plan.WireGuardLink)
 	_ = a.ip("link", "del", plan.DummyLink)
 	_, _ = a.Run.Run("nft", "delete", "table", "inet", plan.Table)
-	for _, f := range []string{"wlnet.nft", "rules", "node"} {
+	for _, f := range []string{"wlnet.nft", "ruleset.sha256", "node"} {
 		_ = os.Remove(filepath.Join(a.StateDir, f))
 	}
 	return nil

@@ -6,20 +6,13 @@ import (
 	"testing"
 
 	"github.com/osservatorionessuno/wlnet/internal/decl"
+	"github.com/osservatorionessuno/wlnet/internal/labtest"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
 
 func lab(t *testing.T) (*decl.Declarations, *decl.Facts) {
 	t.Helper()
-	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return d, f
+	return labtest.Load(t)
 }
 
 func mustCompile(t *testing.T, d *decl.Declarations, f *decl.Facts, node string) *plan.Plan {
@@ -194,6 +187,15 @@ func TestWireGuardMTU(t *testing.T) {
 	if p := mustCompile(t, d, f, "n1"); p.MTU != 1420 {
 		t.Fatalf("mtu %d", p.MTU)
 	}
+	// The smallest underlay in the mesh decides on every node, since n1
+	// sends packets that must fit n2's underlay too.
+	d, f = lab(t)
+	setFacts(f, "n2", func(nf *decl.NodeFacts) { nf.MTU = 1400 })
+	for _, n := range []string{"n1", "n2", "n3"} {
+		if p := mustCompile(t, d, f, n); p.MTU != 1400-60 {
+			t.Fatalf("%s: mtu %d, want %d (n2's underlay)", n, p.MTU, 1400-60)
+		}
+	}
 	// Below IPv6's minimum is refused.
 	d, f = lab(t)
 	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.MTU = 1300 })
@@ -238,6 +240,32 @@ func TestRoutedNeedsIPv6Underlay(t *testing.T) {
 	setFacts(f, "n2", func(nf *decl.NodeFacts) { nf.Underlay6 = netip.Prefix{} })
 	_, err := Compile(d, f, "n1")
 	wantErr(t, err, "n2.underlay6: routed mode needs an IPv6 address")
+}
+
+func TestLinkNameCollision(t *testing.T) {
+	// x is pinned onto an address whose link name (the IID's top 32 bits)
+	// is agent.n2's. agent runs on several nodes and cannot pin, so the
+	// error must not suggest pinning it.
+	d, f := lab(t)
+	ag := mustHosts(t, d)["agent.n2"].As16()
+	ag[15] ^= 1
+	d.Workloads["x"] = decl.Workload{Node: d.Workloads["api"].Node, Kind: decl.KindNetns, Address: netip.AddrFrom16(ag)}
+	_, err := Compile(d, f, "n2")
+	wantErr(t, err, "would share link name")
+	wantErr(t, err, "rename one of them, or pin the address of x")
+	if strings.Contains(err.Error(), "of agent") {
+		t.Errorf("suggests pinning a multi-node workload: %v", err)
+	}
+}
+
+func TestRoutedRefusesLinkLocalUnderlay(t *testing.T) {
+	// Two link-local addresses always look on-link, so a node on another
+	// segment would get a dead "via fe80::" route instead of its gateway.
+	d, f := lab(t)
+	d.Transport.Mode = decl.ModeRouted
+	setFacts(f, "n3", func(nf *decl.NodeFacts) { nf.Underlay6 = netip.MustParsePrefix("fe80::13/64") })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "n3.underlay6: fe80::13/64 is link-local")
 }
 
 func TestRoutedOffLinkNeedsGateway(t *testing.T) {
@@ -678,4 +706,20 @@ func TestFactsValidation(t *testing.T) {
 	mustCompile(t, d, f, "n1")
 	_, err := Compile(d, f, "n2")
 	wantErr(t, err, "n2.interface: missing (routed mode routes over it)")
+}
+
+func TestRoutesNameTheirPeer(t *testing.T) {
+	d, f := lab(t)
+	for _, mode := range []decl.Mode{decl.ModeWireGuard, decl.ModeRouted} {
+		d.Transport.Mode = mode
+		peers := map[string]netip.Prefix{}
+		for _, r := range mustCompile(t, d, f, "n1").Routes {
+			if r.Node != "" {
+				peers[r.Node] = r.Dst
+			}
+		}
+		if len(peers) != 2 || peers["n2"] != pfx("fdca:cf60:e073:2::/64") || peers["n3"] != pfx("fdca:cf60:e073:3::/64") {
+			t.Errorf("%s: %v", mode, peers)
+		}
+	}
 }

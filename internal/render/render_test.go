@@ -7,19 +7,13 @@ import (
 
 	"github.com/osservatorionessuno/wlnet/internal/compile"
 	"github.com/osservatorionessuno/wlnet/internal/decl"
+	"github.com/osservatorionessuno/wlnet/internal/labtest"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
 
 func renderLab(t *testing.T, mode decl.Mode, node string) map[string]File {
 	t.Helper()
-	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	d, f := labtest.Load(t)
 	d.Transport.Mode = mode
 	p, err := compile.Compile(d, f, node)
 	if err != nil {
@@ -30,6 +24,20 @@ func renderLab(t *testing.T, mode decl.Mode, node string) map[string]File {
 		t.Fatal(err)
 	}
 	files, err := Files(p, hosts, d.Overlay.Domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+// filesOf: node's files, without hosts.
+func filesOf(t *testing.T, d *decl.Declarations, f *decl.Facts, node string) map[string]File {
+	t.Helper()
+	p, err := compile.Compile(d, f, node)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := Files(p, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,10 +100,7 @@ func TestPlanAndUnits(t *testing.T) {
 	}
 	contains(t, files, "etc/systemd/system/wlnet.service",
 		"ExecStart=/usr/local/bin/wlnet apply up", "ExecStop=/usr/local/bin/wlnet apply down")
-	if _, ok := files["etc/systemd/system/wlnet-watch.service"]; ok {
-		t.Error("no watcher without adopted namespaces")
-	}
-	files = renderLab(t, decl.ModeWireGuard, "n2")
+	// On every node: it also restores a lost table, not only holders.
 	contains(t, files, "etc/systemd/system/wlnet-watch.service", "ExecStart=/usr/local/bin/wlnet watch")
 }
 
@@ -220,25 +225,8 @@ func TestPolicyChains(t *testing.T) {
 }
 
 func TestPolicyModes(t *testing.T) {
-	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	render := func() string {
-		p, err := compile.Compile(d, f, "n3")
-		if err != nil {
-			t.Fatal(err)
-		}
-		files, err := Files(p, nil, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(files["etc/wlnet/wlnet.nft"].Data)
-	}
+	d, f := labtest.Load(t)
+	render := func() string { return string(filesOf(t, d, f, "n3")["etc/wlnet/wlnet.nft"].Data) }
 	n := d.Nodes["n3"]
 	n.Policy = decl.PolicyLog
 	d.Nodes["n3"] = n
@@ -253,26 +241,9 @@ func TestPolicyModes(t *testing.T) {
 }
 
 func TestConntrackOnlyWhenNeeded(t *testing.T) {
-	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	d, f := labtest.Load(t)
 	d.Policy.Mode = decl.PolicyOff
-	nft := func(node string) string {
-		p, err := compile.Compile(d, f, node)
-		if err != nil {
-			t.Fatal(err)
-		}
-		files, err := Files(p, nil, "")
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(files["etc/wlnet/wlnet.nft"].Data)
-	}
+	nft := func(node string) string { return string(filesOf(t, d, f, node)["etc/wlnet/wlnet.nft"].Data) }
 	// Any ct match enables connection tracking for the whole namespace,
 	// so the identity filter must stay stateless.
 	for _, n := range []string{"n1", "n2", "n3"} {
@@ -283,23 +254,9 @@ func TestConntrackOnlyWhenNeeded(t *testing.T) {
 }
 
 func TestExternalWireGuardFiles(t *testing.T) {
-	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
+	d, f := labtest.Load(t)
 	d.Transport.Link = "wg0"
-	p, err := compile.Compile(d, f, "n1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	files, err := Files(p, nil, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	files := filesOf(t, d, f, "n1")
 	if _, ok := files["etc/wlnet/wireguard.conf"]; ok {
 		t.Error("no wireguard.conf: the link is managed elsewhere")
 	}
