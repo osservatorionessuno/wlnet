@@ -136,6 +136,13 @@ type NodeFacts struct {
 	// (e.g. a cloud provider's per-server /64). Needed only for workloads with
 	// public_egress.
 	PublicPrefix netip.Prefix `yaml:"public_prefix"`
+	// PublicGateway: the next hop for internet egress from public
+	// addresses, on Interface (e.g. fe80::1). Needed with public_egress.
+	PublicGateway netip.Addr `yaml:"public_gateway"`
+
+	// Users: numeric uid of each process/rootless workload user on this
+	// node. Anti-spoofing and per-user routing rules work on uids.
+	Users map[string]int `yaml:"users"`
 
 	WireGuardPublicKey string `yaml:"wireguard_public_key"`
 	WireGuardPort      int    `yaml:"wireguard_port"` // 0 = 51820

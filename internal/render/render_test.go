@@ -8,7 +8,7 @@ import (
 	"github.com/osservatorionessuno/wlnet/internal/decl"
 )
 
-func renderLab(t *testing.T, mode decl.Mode, node string) map[string]string {
+func renderLab(t *testing.T, mode decl.Mode, node string) map[string]File {
 	t.Helper()
 	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
 	if err != nil {
@@ -31,52 +31,97 @@ func renderLab(t *testing.T, mode decl.Mode, node string) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out := map[string]string{}
-	for k, v := range files {
-		out[k] = string(v)
-	}
-	return out
+	return files
 }
 
-func contains(t *testing.T, files map[string]string, path string, wants ...string) {
+func contains(t *testing.T, files map[string]File, path string, wants ...string) {
 	t.Helper()
-	body, ok := files[path]
+	f, ok := files[path]
 	if !ok {
-		t.Fatalf("missing %s; have %v", path, keys(files))
+		var have []string
+		for p := range files {
+			have = append(have, p)
+		}
+		t.Fatalf("missing %s; have %v", path, have)
 	}
 	for _, w := range wants {
-		if !strings.Contains(body, w) {
-			t.Errorf("%s: missing %q in:\n%s", path, w, body)
+		if !strings.Contains(string(f.Data), w) {
+			t.Errorf("%s: missing %q in:\n%s", path, w, f.Data)
 		}
 	}
 }
 
-func keys(m map[string]string) []string {
-	var k []string
-	for p := range m {
-		k = append(k, p)
+func lacks(t *testing.T, files map[string]File, path string, unwanted ...string) {
+	t.Helper()
+	for _, u := range unwanted {
+		if strings.Contains(string(files[path].Data), u) {
+			t.Errorf("%s: unexpected %q", path, u)
+		}
 	}
-	return k
+}
+
+const (
+	web  = "fdca:cf60:e073:1:16af:c4f0:db67:1349"
+	app  = "fdca:cf60:e073:1:1ca8:cc84:b384:9450"
+	webP = "2001:db8:1:1:16af:c4f0:db67:1349"
+)
+
+func TestModes(t *testing.T) {
+	files := renderLab(t, decl.ModeWireGuard, "n1")
+	for path, mode := range map[string]uint32{
+		"etc/wlnet/apply":                  0o755,
+		"etc/wlnet/wireguard.conf":         0o600,
+		"etc/wlnet/wlnet.nft":              0o644,
+		"etc/systemd/system/wlnet.service": 0o644,
+	} {
+		if files[path].Mode != mode {
+			t.Errorf("%s: mode %o, want %o", path, files[path].Mode, mode)
+		}
+	}
+}
+
+func TestApplyOrder(t *testing.T) {
+	files := renderLab(t, decl.ModeWireGuard, "n1")
+	script := string(files["etc/wlnet/apply"].Data)
+	// The identity filter must be loaded before any overlay address exists.
+	order := []string{
+		`nft -f "$D/wlnet.nft"`,
+		"ip link add wln0 type dummy",
+		"wg setconf wlnwg",
+		`ip -6 -batch "$D/addresses.batch"`,
+		"ip -6 route flush table all proto 47",
+		`ip -6 -batch "$D/routes.batch"`,
+		`ip -6 -batch "$D/rules.batch"`,
+	}
+	last := -1
+	for _, step := range order {
+		i := strings.Index(script, step)
+		if i < 0 {
+			t.Fatalf("apply: missing %q", step)
+		}
+		if i < last {
+			t.Fatalf("apply: %q out of order", step)
+		}
+		last = i
+	}
+	contains(t, files, "etc/systemd/system/wlnet.service",
+		"ExecStart=/etc/wlnet/apply up", "ExecStop=/etc/wlnet/apply down")
 }
 
 func TestWireGuardFiles(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n1")
-	contains(t, files, "etc/systemd/network/20-wlnwg.netdev",
-		"Kind=wireguard", "MTUBytes=1440", "ListenPort=51820",
-		"PublicKey=kjwM9lDFZg4C6jNLwSfd7z4pVk3Zdb6Or1pG3D9ichg=", "Endpoint=192.168.20.13:51820",
-		"AllowedIPs=fdca:cf60:e073:3::/64")
-	contains(t, files, "etc/systemd/network/10-wln0.network",
-		"Address=fdca:cf60:e073:1::1/128", "# workload app", "# workload web (public egress)",
-		"Address=2001:db8:1:1:", "IPv6AcceptRA=no")
+	contains(t, files, "etc/wlnet/wireguard.conf",
+		"ListenPort = 51820", "PublicKey = kjwM9lDFZg4C6jNLwSfd7z4pVk3Zdb6Or1pG3D9ichg=",
+		"Endpoint = 192.168.20.13:51820", "AllowedIPs = fdca:cf60:e073:3::/64")
+	lacks(t, files, "etc/wlnet/wireguard.conf", "PrivateKey")
+	contains(t, files, "etc/wlnet/apply", "ip link set wlnwg mtu 1440", `wg set wlnwg private-key "$D/wireguard.key"`)
+	contains(t, files, "etc/wlnet/addresses.batch",
+		"address add fdca:cf60:e073:1::1/128 dev wln0 nodad",
+		"# workload web (public egress)\naddress add "+webP+"/128 dev wln0 nodad")
 	contains(t, files, "etc/wlnet/routes.batch",
 		"route replace fdca:cf60:e073:3::/64 dev wlnwg src fdca:cf60:e073:1::1 proto 47")
-	contains(t, files, "etc/systemd/system/wlnet-routes.service",
-		"ExecStart=/usr/sbin/ip -6 -batch /etc/wlnet/routes.batch",
-		"ExecStop=/usr/sbin/ip -6 route flush proto 47")
 	contains(t, files, "etc/wlnet/hosts", "fdca:cf60:e073:3::cac:e\tcache.wln", "fdca:cf60:e073:3::1\tn3.wln")
-	if strings.Contains(files["etc/wlnet/hosts"], "2001:db8") {
-		t.Error("public egress addresses must not be in hosts")
-	}
+	lacks(t, files, "etc/wlnet/hosts", "2001:db8")
 	if _, ok := files["etc/wlnet/provider-routes.txt"]; ok {
 		t.Error("no provider routes expected in wireguard mode")
 	}
@@ -84,11 +129,62 @@ func TestWireGuardFiles(t *testing.T) {
 
 func TestRoutedFiles(t *testing.T) {
 	files := renderLab(t, decl.ModeRouted, "n1")
-	if _, ok := files["etc/systemd/network/20-wlnwg.netdev"]; ok {
-		t.Error("no wireguard device in routed mode")
+	if _, ok := files["etc/wlnet/wireguard.conf"]; ok {
+		t.Error("no wireguard config in routed mode")
 	}
+	contains(t, files, "etc/wlnet/apply", "ip link del wlnwg 2>/dev/null || true")
 	contains(t, files, "etc/wlnet/routes.batch",
 		"route replace fdca:cf60:e073:2::/64 via fd00:a::12 dev eth0 src fdca:cf60:e073:1::1 proto 47",
 		"route replace fdca:cf60:e073:3::/64 via fd00:a::1 dev eth0 src fdca:cf60:e073:1::1 proto 47")
 	contains(t, files, "etc/wlnet/provider-routes.txt", "fdca:cf60:e073:3::/64 via fd00:b::13")
+	// The underlay interface is the transport link in routed mode.
+	contains(t, files, "etc/wlnet/wlnet.nft",
+		`ip6 daddr fdca:cf60:e073::/48 iifname "eth0" ip6 saddr @peer_subnets accept`)
+}
+
+func TestIdentityFilter(t *testing.T) {
+	files := renderLab(t, decl.ModeWireGuard, "n1")
+	nft := "etc/wlnet/wlnet.nft"
+	contains(t, files, nft,
+		"table inet wlnet {}\ndelete table inet wlnet",
+		"elements = { fdca:cf60:e073:2::/64, fdca:cf60:e073:3::/64 }",
+		"elements = { "+webP+" }",
+		`ip6 saddr fdca:cf60:e073::/48 iifname != "lo" fib saddr . iif oif missing counter name "rpf_drops" drop`,
+		`ip6 daddr fdca:cf60:e073::/48 iifname "lo" accept`,
+		`ip6 daddr fdca:cf60:e073::/48 iifname "wlnwg" ip6 saddr @peer_subnets accept`,
+		`ip6 daddr fdca:cf60:e073::/48 counter name "entry_drops" drop`,
+		"ip6 daddr @public_addrs ct state established,related accept",
+		`oifname != "lo" ip6 saddr { `+web+", "+webP+` } meta skuid != 1001 counter name "spoof_drops" drop`,
+		`oifname != "lo" ip6 saddr `+app+` meta skuid != 1002 counter name "spoof_drops" drop`,
+	)
+	// The reverse-path check comes before any accept.
+	s := string(files[nft].Data)
+	if strings.Index(s, "fib saddr") > strings.Index(s, `iifname "lo" accept`) {
+		t.Error("reverse-path check must precede the accepts")
+	}
+	// No docker workload on n1: the veth set is declared but empty.
+	contains(t, files, nft, "set local_workload_links {\n\t\ttype ifname;\n\t}")
+}
+
+func TestDockerWorkloadLink(t *testing.T) {
+	files := renderLab(t, decl.ModeWireGuard, "n2")
+	contains(t, files, "etc/wlnet/wlnet.nft", `iifname "wlnw`, `counter name "spoof_drops" drop`)
+	// db's address lives in its namespace, not on wln0, and it gets no user rule.
+	lacks(t, files, "etc/wlnet/addresses.batch", "workload db")
+	lacks(t, files, "etc/wlnet/rules.batch", "uidrange")
+}
+
+func TestUserRules(t *testing.T) {
+	files := renderLab(t, decl.ModeWireGuard, "n1")
+	contains(t, files, "etc/wlnet/rules.batch",
+		"rule add uidrange 1001-1001 lookup 4700 pref 4700 protocol 47",
+		"rule add uidrange 1002-1002 lookup 4701 pref 4701 protocol 47")
+	contains(t, files, "etc/wlnet/routes.batch",
+		"route replace fdca:cf60:e073:3::/64 dev wlnwg src "+web+" table 4700 proto 47",
+		"route replace ::/0 via fe80::1 dev eth0 src "+webP+" table 4700 proto 47",
+		"route replace fdca:cf60:e073:3::/64 dev wlnwg src "+app+" table 4701 proto 47")
+	// app has no public egress: exactly one default route, web's.
+	if n := strings.Count(string(files["etc/wlnet/routes.batch"].Data), "route replace ::/0"); n != 1 {
+		t.Errorf("%d default routes, want 1 (web's)", n)
+	}
 }

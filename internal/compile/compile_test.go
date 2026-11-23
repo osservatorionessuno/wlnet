@@ -311,3 +311,75 @@ func TestFactsMustMatchNodes(t *testing.T) {
 	_, err = Compile(d, f, "n1")
 	wantErr(t, err, "ghost: not a declared node")
 }
+
+func TestIdentity(t *testing.T) {
+	d, f := lab(t)
+	p := mustCompile(t, d, f, "n1")
+	id := p.Identity
+	if id.OverlayPrefix != pfx("fdca:cf60:e073::/48") || id.TransportLink != plan.WireGuardLink {
+		t.Fatalf("identity: %+v", id)
+	}
+	if len(id.PeerSubnets) != 2 || id.PeerSubnets[0] != pfx("fdca:cf60:e073:2::/64") {
+		t.Fatalf("peer subnets: %v", id.PeerSubnets)
+	}
+	if len(id.UserSpoof) != 2 || len(id.LinkSpoof) != 0 || len(id.PublicAddrs) != 1 {
+		t.Fatalf("spoof: %+v", id)
+	}
+	for _, s := range id.UserSpoof {
+		if s.Workload == "web" && (s.UID != 1001 || len(s.Addrs) != 2) {
+			t.Fatalf("web: %+v", s) // ULA and public address
+		}
+	}
+	if len(p.UserRules) != 2 {
+		t.Fatalf("user rules: %+v", p.UserRules)
+	}
+	for _, u := range p.UserRules {
+		for _, r := range u.Routes {
+			if r.Table != u.Table || r.Protocol != plan.RouteProtocol {
+				t.Fatalf("%s route %+v", u.Workload, r)
+			}
+		}
+	}
+
+	// In routed mode the underlay interface is the transport link.
+	d.Transport.Mode = decl.ModeRouted
+	if p := mustCompile(t, d, f, "n1"); p.Identity.TransportLink != "eth0" {
+		t.Fatalf("routed transport link %q", p.Identity.TransportLink)
+	}
+
+	// Docker workloads: identified by their veth, no user rule.
+	p = mustCompile(t, d, f, "n2")
+	if len(p.Identity.LinkSpoof) != 1 || !strings.HasPrefix(p.Identity.LinkSpoof[0].Link, plan.WorkloadLinkPrefix) ||
+		len(p.Identity.LinkSpoof[0].Link) != len(plan.WorkloadLinkPrefix)+8 || len(p.UserRules) != 0 {
+		t.Fatalf("n2: %+v / %+v", p.Identity, p.UserRules)
+	}
+}
+
+func TestUsersFacts(t *testing.T) {
+	d, f := lab(t)
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { delete(nf.Users, "app") })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, `no uid for user "app"`)
+
+	d, f = lab(t)
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.Users["app"] = 0 })
+	_, err = Compile(d, f, "n1")
+	wantErr(t, err, "root cannot be a workload identity")
+
+	d, f = lab(t)
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.Users["app"] = 1001 })
+	_, err = Compile(d, f, "n1")
+	wantErr(t, err, "share uid 1001")
+
+	// Only this node's users matter, so n2 compiles without n1's.
+	d, f = lab(t)
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.Users = nil })
+	mustCompile(t, d, f, "n2")
+}
+
+func TestPublicGatewayFact(t *testing.T) {
+	d, f := lab(t)
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.PublicGateway = netip.Addr{} })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "n1.public_gateway: missing")
+}

@@ -195,6 +195,38 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	p.Addresses = append(p.Addresses, plan.Address{
 		Link: plan.DummyLink, Prefix: netip.PrefixFrom(p.NodeAddress, 128),
 	})
+	uidOwner := map[int]string{}
+	linkOwner := map[string]string{}
+	for i, w := range workloads[node] {
+		switch w.Kind {
+		case decl.KindDocker:
+			w.Link = fmt.Sprintf("%s%08x", plan.WorkloadLinkPrefix, iidOf(w.Address)>>32)
+			if other, dup := linkOwner[w.Link]; dup {
+				add("workloads %s and %s on %s would share link name %s; pin one of their addresses",
+					other, w.Name, node, w.Link)
+			}
+			linkOwner[w.Link] = w.Name
+		default:
+			uid, ok := self.Users[w.User]
+			switch {
+			case !ok:
+				add("facts.nodes.%s.users: no uid for user %q (workload %s)", node, w.User, w.Name)
+			case uid == 0:
+				// The kernel's own route lookups (forwarding, reverse-path
+				// checks) run as uid 0: a per-user rule for it would reroute
+				// everything, and root may use any address anyway.
+				add("workloads.%s: user %q is uid 0; root cannot be a workload identity", w.Name, w.User)
+				ok = false
+			}
+			w.UID = uid
+			if other, dup := uidOwner[uid]; dup && ok {
+				add("workloads %s and %s on %s share uid %d: each process/rootless workload needs "+
+					"its own user, its identity on the node", other, w.Name, node, uid)
+			}
+			uidOwner[uid] = w.Name
+		}
+		workloads[node][i] = w
+	}
 	for _, w := range workloads[node] {
 		p.Workloads = append(p.Workloads, w)
 		// process and rootless workloads: the node holds the addresses.
@@ -212,6 +244,50 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			})
 		}
 	}
+
+	id := plan.Identity{OverlayPrefix: d.Overlay.Prefix, TransportLink: plan.WireGuardLink}
+	if routed {
+		id.TransportLink = self.Interface
+	}
+	for _, peer := range decl.SortedKeys(d.Nodes) {
+		if peer != node {
+			id.PeerSubnets = append(id.PeerSubnets, subnets[peer])
+		}
+	}
+	needGateway := false
+	for i, w := range p.Workloads {
+		if w.PublicAddress.IsValid() {
+			id.PublicAddrs = append(id.PublicAddrs, w.PublicAddress)
+			needGateway = true
+		}
+		if w.Kind == decl.KindDocker {
+			id.LinkSpoof = append(id.LinkSpoof, plan.Spoof{Workload: w.Name, Link: w.Link, Addrs: w.Addrs()})
+			continue
+		}
+		id.UserSpoof = append(id.UserSpoof, plan.Spoof{Workload: w.Name, UID: w.UID, Addrs: w.Addrs()})
+
+		// Per-user table: the node's overlay routes, with this workload's
+		// ULA as source; with public egress, a default route sourced from its
+		// public address. Destinations on this node are local and never reach
+		// this table: same-node traffic is identified by socket owner instead.
+		rule := plan.UserRule{Workload: w.Name, User: w.User, UID: w.UID, Table: plan.UserTableBase + i}
+		for _, r := range p.Routes {
+			r.Src, r.Table = w.Address, rule.Table
+			rule.Routes = append(rule.Routes, r)
+		}
+		if w.PublicAddress.IsValid() && self.PublicGateway.IsValid() {
+			rule.Routes = append(rule.Routes, plan.Route{
+				Dst: netip.MustParsePrefix("::/0"), Via: self.PublicGateway, Dev: self.Interface,
+				Src: w.PublicAddress, Table: rule.Table, Protocol: plan.RouteProtocol,
+				Comment: w.Name + " internet egress",
+			})
+		}
+		p.UserRules = append(p.UserRules, rule)
+	}
+	if needGateway && !self.PublicGateway.IsValid() {
+		add("facts.nodes.%s.public_gateway: missing (needed by public_egress workloads)", node)
+	}
+	p.Identity = id
 
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)

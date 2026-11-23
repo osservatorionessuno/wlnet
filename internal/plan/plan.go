@@ -1,12 +1,9 @@
-// Package plan is one node's complete desired state, as typed data.
+// Package plan is one node's complete desired state. Applying it twice is a
+// no-op, and owned objects the plan does not list must not exist.
 //
-// A plan is a description of the end state, never a script or a diff:
-// applying it twice is a no-op, and objects the tool owns but the plan does
-// not list must not exist. Two appliers consume it: render (files, static
-// mode) and reconcile (netlink, agent mode). See docs/design.md.
-//
-// The field order of Plan is the apply order: transport, then addresses and
-// routes, then (later) anti-spoofing and policy. Removal goes in reverse.
+// Apply installs the identity filter first, since no overlay address may
+// exist without it, then links, addresses, routes and per-user rules.
+// Removal goes in reverse.
 package plan
 
 import (
@@ -31,7 +28,14 @@ const (
 const (
 	DummyLink     = LinkPrefix + "0"  // holds node and process/rootless workload addresses (ULA and public)
 	WireGuardLink = LinkPrefix + "wg" // wireguard transport
+	// WorkloadLinkPrefix + 8 hex digits of the workload's interface ID: the
+	// host side of a namespaced workload's veth.
+	WorkloadLinkPrefix = LinkPrefix + "w"
 )
+
+// UserTableBase is the first per-user routing table and rule ID on a
+// node; each workload adds its position on the node.
+const UserTableBase = 4700
 
 type Plan struct {
 	Node      string
@@ -59,9 +63,52 @@ type Plan struct {
 	// including docker, whose address lives inside the container).
 	Workloads []Workload
 
-	// 3. anti-spoofing, 4. policy: TODO (roadmap steps 4-8).
+	// 3. identity: the filter (loaded first) and the per-user routing
+	// rules that make unbound sockets pick their workload's addresses.
+	Identity  Identity
+	UserRules []UserRule
+
+	// 4. policy: TODO (roadmap step 8).
 
 	Warnings []string
+}
+
+// Identity is what makes overlay addresses trustworthy on this node:
+// nothing reaches them except through the transport, and nothing leaves the
+// node with a workload's address except that workload.
+type Identity struct {
+	OverlayPrefix netip.Prefix
+	// TransportLink is the only non-local interface overlay traffic may
+	// arrive on: wlnwg, or the underlay interface in routed mode.
+	TransportLink string
+	// PeerSubnets are the other nodes' /64s, the only sources accepted from
+	// the transport.
+	PeerSubnets []netip.Prefix
+	// PublicAddrs: this node's public egress addresses: replies only.
+	PublicAddrs []netip.Addr
+	// UserSpoof: process/rootless workloads; their addresses may leave the
+	// node only from sockets of their uid.
+	UserSpoof []Spoof
+	// LinkSpoof lists namespaced workloads, whose veth may send only their
+	// addresses.
+	LinkSpoof []Spoof
+}
+
+type Spoof struct {
+	Workload string
+	UID      int    // UserSpoof
+	Link     string // LinkSpoof
+	Addrs    []netip.Addr
+}
+
+// UserRule is `ip -6 rule add uidrange UID-UID lookup Table pref Table
+// protocol 47`, with Routes in Table carrying the workload's source.
+type UserRule struct {
+	Workload string
+	User     string
+	UID      int
+	Table    int
+	Routes   []Route
 }
 
 type Link struct {
@@ -81,6 +128,7 @@ type Route struct {
 	Via      netip.Addr // zero: directly on Dev
 	Dev      string     // empty with Via set: the interface holding Via's subnet
 	Src      netip.Addr // preferred source; keeps replies inside AllowedIPs
+	Table    int        // 0: main
 	Protocol int
 	Comment  string
 }
@@ -108,5 +156,15 @@ type Workload struct {
 	// workload has no public_egress).
 	PublicAddress netip.Addr
 	User          string // process, rootless
+	UID           int    // process, rootless (fact)
+	Link          string // docker: host side of its veth
 	Ports         map[string]int
+}
+
+// Addrs: the workload's addresses (ULA, and public if any).
+func (w Workload) Addrs() []netip.Addr {
+	if w.PublicAddress.IsValid() {
+		return []netip.Addr{w.Address, w.PublicAddress}
+	}
+	return []netip.Addr{w.Address}
 }

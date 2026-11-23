@@ -1,74 +1,29 @@
 #!/usr/bin/env bash
-# End-to-end check: compile the lab declarations for every node, apply the
-# rendered output inside a fresh lab, and check the overlay works. Rootless,
-# like the lab itself.
+# End-to-end checks: compile testdata/lab for every node, apply it with
+# wlnet in a fresh lab, and check transport, identity layer, namespaced
+# workloads and policy.
 #
 # Usage: lab/e2e.sh [routed|wireguard ...]     (default: both)
 #   KEEP=1 lab/e2e.sh wireguard                 leave the lab up afterwards
 #
-# For each transport:
-#   1. build bin/wlnet, start a fresh lab (split topology);
-#   2. compile testdata/lab for n1..n3 (wireguard: with freshly generated keys);
-#   3. apply each node's files the way networkd + wlnet-routes.service
-#      would: wln0 and its addresses, wlnwg and its peers, routes.batch;
-#      routed: also put every node's provider-routes.txt on the lab router;
-#   4. check: every overlay address placed on a node answers from every node;
-#      every route is proto 47 with the node's overlay source; wireguard:
-#      every peer has a handshake, and the computed MTU is exact (the largest
-#      unfragmented ping passes, one byte more is refused).
-#
-# Exit status: 0 if every check passed.
+# Needs a subordinate uid/gid range (/etc/subuid, /etc/subgid): workloads run
+# as real non-root users. Exit status 0 if every check passed.
 
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
-SELF="$HERE/$(basename "$0")"
 LAB="$HERE/lab.sh"
 NODES=(n1 n2 n3)
-
-# --- runs inside a lab node (re-invoked through lab.sh exec) -------------------
-
-# Stand-in for systemd-networkd: wln0 and the addresses of 10-wln0.network.
-in_apply_dummy() {
-  local out="$1"
-  ip link add wln0 type dummy
-  ip link set wln0 up
-  sed -n 's/^Address=//p' "$out/etc/systemd/network/10-wln0.network" |
-    while read -r a; do ip -6 addr add "$a" dev wln0; done
-}
-
-# Stand-in for systemd-networkd: wlnwg from 20-wlnwg.netdev.
-in_apply_wireguard() {
-  local out="$1" key="$2" nd="$1/etc/systemd/network/20-wlnwg.netdev"
-  ip link add wlnwg type wireguard
-  ip link set wlnwg mtu "$(sed -n 's/^MTUBytes=//p' "$nd")"
-  wg set wlnwg private-key "$key" listen-port "$(sed -n 's/^ListenPort=//p' "$nd")"
-  # Keys end in '=': take everything after the first '='.
-  awk '/^PublicKey=/  { k = substr($0, length("PublicKey=") + 1) }
-       /^Endpoint=/   { e = substr($0, length("Endpoint=") + 1) }
-       /^AllowedIPs=/ { print k, e, substr($0, length("AllowedIPs=") + 1) }' "$nd" |
-    while read -r k e a; do wg set wlnwg peer "$k" endpoint "$e" allowed-ips "$a"; done
-  ip link set wlnwg up
-}
-
-# Stand-in for wlnet-routes.service.
-in_apply_routes() {
-  ip -6 route flush proto 47
-  ip -6 -batch "$1/etc/wlnet/routes.batch"
-}
-
-case "${1:-}" in
-  __in) shift; fn="$1"; shift; "in_$fn" "$@"; exit ;;
-esac
-
-# --- driver --------------------------------------------------------------------
 
 FAILS=0
 pass() { printf '  ok    %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
 lab()  { "$LAB" "$@"; }
-in_node() { local node="$1"; shift; lab exec "$node" -- bash "$SELF" __in "$@"; }
+as()   { local node="$1" uid="$2"; shift 2; lab exec "$node" -- setpriv --reuid "$uid" --regid "$uid" --clear-groups "$@"; }
+# nft named counter / kernel ICMPv6 statistic inside a node
+counter() { lab exec "$1" -- nft list counter inet wlnet "$2" | awk '/packets/ { print $2 }'; }
+inechos() { lab exec "$1" -- awk '$1 == "Icmp6InEchos" { print $2 }' /proc/net/snmp6; }
 
 TMP=""
 cleanup() {
@@ -99,40 +54,38 @@ run_transport() {
 
   for n in "${NODES[@]}"; do
     out="$TMP/$mode/$n"
-    "$TMP/wlnet" compile -d "$decl" -f "$facts" -n "$n" -o "$out" 2>/dev/null >/dev/null ||
-      { "$TMP/wlnet" compile -d "$decl" -f "$facts" -n "$n" -o "$out"; fail "compile $n"; return; }
+    if ! "$TMP/wlnet" compile -d "$decl" -f "$facts" -n "$n" -o "$out" >/dev/null 2>"$TMP/compile.err"; then
+      cat "$TMP/compile.err"; fail "compile $n"; return
+    fi
+    [[ $mode == wireguard ]] && install -m 600 "$TMP/$n.key" "$out/etc/wlnet/wireguard.key"
   done
 
   LAB_QUIET=1 lab up split >/dev/null 2>&1
 
   for n in "${NODES[@]}"; do
     out="$TMP/$mode/$n"
-    in_node "$n" apply_dummy "$out" || { fail "$n: apply wln0"; return; }
-    if [[ $mode == wireguard ]]; then
-      in_node "$n" apply_wireguard "$out" "$TMP/$n.key" || { fail "$n: apply wlnwg"; return; }
-    fi
-    in_node "$n" apply_routes "$out" || { fail "$n: apply routes"; return; }
+    lab exec "$n" -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up ||
+      { fail "$n: apply up"; return; }
   done
   if [[ $mode == routed ]]; then
-    # The "VPC route table": what every node says its underlay must carry.
     local dst via
     cat "$TMP"/routed/*/etc/wlnet/provider-routes.txt 2>/dev/null | grep -v '^#' |
       awk '{ print $1, $3 }' | sort -u |
       while read -r dst via; do lab exec router -- ip -6 route replace "$dst" via "$via"; done
   fi
 
-  # Every overlay address actually placed on a node (wln0, public egress
-  # addresses excluded), named from the hosts fragment.
+  local hosts="$TMP/$mode/n1/etc/wlnet/hosts"
+  addr_of() { awk -v n="$1.wln" '$2 == n { print $1 }' "$hosts"; }
+
   local -A name_of=()
   local addr name
-  while read -r addr name; do name_of[$addr]="$name"; done \
-    < <(grep -v '^#' "$TMP/$mode/n1/etc/wlnet/hosts")
+  while read -r addr name; do name_of[$addr]="$name"; done < <(grep -v '^#' "$hosts")
   local targets=()
   for n in "${NODES[@]}"; do
     while read -r addr; do
       addr="${addr%/128}"
       [[ -n ${name_of[$addr]:-} ]] && targets+=("$addr")
-    done < <(sed -n 's/^Address=//p' "$TMP/$mode/$n/etc/systemd/network/10-wln0.network")
+    done < <(awk '/^address add/ { print $3 }' "$TMP/$mode/$n/etc/wlnet/addresses.batch")
   done
 
   local src t bad
@@ -147,7 +100,7 @@ run_transport() {
 
   for n in "${NODES[@]}"; do
     local node_addr routes
-    node_addr="$(awk -v n="$n.wln" '$2 == n { print $1 }' "$TMP/$mode/n1/etc/wlnet/hosts")"
+    node_addr="$(addr_of "$n")"
     routes="$(lab exec "$n" -- ip -6 route show proto 47)"
     if [[ $(grep -c . <<<"$routes") -eq $(( ${#NODES[@]} - 1 )) ]] &&
        ! grep -qv "src $node_addr" <<<"$routes"; then
@@ -165,11 +118,10 @@ run_transport() {
         fail "$n: peer without handshake"
       fi
     done
-
     local mtu payload far
-    mtu="$(sed -n 's/^MTUBytes=//p' "$TMP/wireguard/n1/etc/systemd/network/20-wlnwg.netdev")"
+    mtu="$(lab exec n1 -- cat /sys/class/net/wlnwg/mtu)"
     payload=$(( mtu - 40 - 8 ))   # IPv6 header, ICMPv6 header
-    far="$(awk '$2 == "n3.wln" { print $1 }' "$TMP/wireguard/n1/etc/wlnet/hosts")"
+    far="$(addr_of n3)"
     if lab exec n1 -- ping -6 -c1 -W2 -M do -s "$payload" "$far" >/dev/null 2>&1 &&
        ! lab exec n1 -- ping -6 -c1 -W2 -M do -s $(( payload + 1 )) "$far" >/dev/null 2>&1; then
       pass "MTU $mtu exact: $payload-byte ping passes, $(( payload + 1 )) refused"
@@ -177,18 +129,90 @@ run_transport() {
       fail "MTU $mtu not exact on n1 -> n3"
     fi
   fi
+
+  # web (uid 1001) and app (uid 1002) run on n1, see testdata/lab/facts.yml.
+  local web app n2 got before after
+  web="$(addr_of web)"; app="$(addr_of app)"; n2="$(addr_of n2)"
+
+  got="$(lab exec n1 -- ip -6 route get "$n2" uid 1001 | grep -o 'src [^ ]*' | cut -d' ' -f2)"
+  if [[ $got == "$web" ]] && as n1 1001 ping -6 -c1 -W2 "$n2" >/dev/null 2>&1; then
+    pass "web's user, unbound: leaves with web's address and gets replies"
+  else
+    fail "web's user, unbound: source $got (want $web)"
+  fi
+
+  if as n1 1001 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1; then
+    pass "web's user may use web's address"
+  else
+    fail "web's user cannot use web's address"
+  fi
+
+  before="$(counter n1 spoof_drops)"
+  if ! as n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1 &&
+     [[ $(counter n1 spoof_drops) -gt $before ]]; then
+    pass "app's user using web's address: dropped (spoof_drops)"
+  else
+    fail "app's user could use web's address"
+  fi
+
+  if as n1 1002 ping -6 -c1 -W2 -I "$web" "$app" >/dev/null 2>&1; then
+    pass "same-node traffic exempt from address anti-spoofing"
+  else
+    fail "same-node traffic dropped"
+  fi
+
+  # Forged packets straight to n1's underlay interface, from the lab router
+  # standing in for a neighbour on the provider network.
+  local n1u6 n1sub n2sub
+  n1u6="$(awk -F': ' '/^  n1:/ { f = 1 } f && /underlay6:/ { sub(/\/.*/, "", $2); print $2; exit }' "$facts")"
+  n1sub="${web%:*:*:*:*}"; n2sub="${n2%::1}"
+  lab exec router -- ip -6 route replace "$n1sub::/64" via "$n1u6"
+  forge() {   # forge <source> : one echo request to n1's address; prints delivered|dropped
+    lab exec router -- ip -6 addr add "$1/128" dev lo nodad 2>/dev/null || true
+    local e0 e1; e0="$(inechos n1)"
+    lab exec router -- ping -6 -c1 -W1 -I "$1" "$(addr_of n1)" >/dev/null 2>&1 || true
+    e1="$(inechos n1)"
+    [[ $e1 -gt $e0 ]] && echo delivered || echo dropped
+  }
+  if [[ $mode == wireguard ]]; then
+    [[ $(forge "$n2sub::f00") == dropped ]] &&
+      pass "forged source of n2's /64 via eth0: dropped" ||
+      fail "forged source of n2's /64 via eth0: delivered"
+  else
+    [[ $(forge "$n1sub::f00") == dropped ]] &&
+      pass "forged source of n1's own /64 via eth0: dropped" ||
+      fail "forged source of n1's own /64 via eth0: delivered"
+    [[ $(forge "$n2sub::f00") == delivered ]] &&
+      pass "forged source of n2's /64 via eth0: delivered (routed mode's documented limit)" ||
+      fail "forged source of n2's /64 via eth0: unexpectedly dropped (did the limit change?)"
+  fi
+
+  # A new connection to web's public egress address.
+  local pub
+  pub="$(awk '/^# workload web \(public egress\)/ { getline; print $3 }' "$TMP/$mode/n1/etc/wlnet/addresses.batch")"
+  pub="${pub%/128}"
+  lab exec router -- ip -6 route replace "${pub%:*:*:*:*}::/64" via "$n1u6"
+  before="$(counter n1 public_drops)"; local e0; e0="$(inechos n1)"
+  lab exec router -- ping -6 -c1 -W1 "$pub" >/dev/null 2>&1 || true
+  if [[ $(counter n1 public_drops) -gt $before && $(inechos n1) -eq $e0 ]]; then
+    pass "new connection to web's public address: dropped (public_drops)"
+  else
+    fail "new connection to web's public address: not dropped"
+  fi
 }
 
 main() {
   local modes=("$@")
   [[ ${#modes[@]} -gt 0 ]] || modes=(routed wireguard)
-  local m
+  local m t
   for m in "${modes[@]}"; do
     [[ $m == routed || $m == wireguard ]] || { echo "e2e: unknown transport $m" >&2; exit 2; }
   done
-  for t in go wg ip ping; do
+  for t in go wg ip ping nft setpriv; do
     command -v "$t" >/dev/null || { echo "e2e: $t not installed" >&2; exit 2; }
   done
+  grep -qE "^($(id -un)|$(id -u)):" /etc/subuid 2>/dev/null ||
+    { echo "e2e: needs a subordinate uid range for $(id -un) in /etc/subuid (workloads run as real users)" >&2; exit 2; }
   if lab status >/dev/null 2>&1; then
     echo "e2e: a lab is already running; lab.sh down first (e2e never reuses one)" >&2
     exit 2

@@ -109,6 +109,10 @@ inner_setup() {
   ip link add segB type bridge && ip link set segB up
   ip addr add 192.168.20.1/24 dev segB && ip addr add fd00:b::1/64 dev segB
 
+  # Highest gid mapped into the lab (0 without a subordinate range).
+  local maxgid
+  maxgid="$(awk '{ m = $1 + $3 - 1 } m > x { x = m } END { print x + 0 }' /proc/self/gid_map)"
+
   local node seg addr gw addr6 gw6
   for node in "${NODES[@]}"; do
     read -r seg addr gw addr6 gw6 <<<"$(node_net "$topo" "$node")"
@@ -124,11 +128,22 @@ inner_setup() {
     ip -n "$node" -6 route add default via "$gw6"
     ip netns exec "$node" sysctl -qw net.ipv4.ip_forward=1
     ip netns exec "$node" sysctl -qw net.ipv6.conf.all.forwarding=1
+    # Unprivileged ping for workload users.
+    ip netns exec "$node" sysctl -qw net.ipv4.ping_group_range="0 $maxgid"
   done
   set +x
 }
 
-# --- commands ---------------------------------------------------------------
+# start:count of the user's first subordinate range, capped to 65535 ids
+# (mapped to inner ids 1..count).
+subid_range() {
+  local line start count
+  line="$(grep -E "^($(id -un)|$(id -u)):" "$1" 2>/dev/null | head -1)" || return 1
+  [[ -n $line ]] || return 1
+  IFS=: read -r _ start count <<<"$line"
+  (( count > 65535 )) && count=65535
+  echo "$start:$count"
+}
 
 cmd_up() {
   local topo="${1:-split}"
@@ -137,10 +152,16 @@ cmd_up() {
   command -v nsenter >/dev/null || die "nsenter missing (util-linux)"
   mkdir -p "$STATE_DIR"
 
-  # The holder: a process that owns the namespaces and keeps them alive.
-  # A private tmpfs on /run gives `ip netns` its /run/netns without touching
-  # the host's /run.
-  setsid unshare -rnm --propagation private \
+  # The holder process keeps the namespaces alive. A private tmpfs on /run
+  # gives `ip netns` its own /run/netns. With a subordinate uid range, uids
+  # 1..65535 are mapped too; without one, only uid 0 exists.
+  local maps=()
+  if subid="$(subid_range /etc/subuid)" && subgid="$(subid_range /etc/subgid)"; then
+    maps=(--map-users="1:${subid%:*}:${subid#*:}" --map-groups="1:${subgid%:*}:${subgid#*:}")
+  else
+    info "no /etc/subuid range for $(id -un): only uid 0 in the lab"
+  fi
+  setsid unshare -rnm --propagation private "${maps[@]}" \
     sh -c 'mount -t tmpfs tmpfs /run && mkdir /run/netns && exec sleep infinity' \
     </dev/null >/dev/null 2>&1 &
   echo $! >"$PID_FILE"

@@ -1,6 +1,7 @@
 # Facts for the lab's split topology: n1 and n2 share segA, n3 is on segB
 # behind the lab router. Keys are throwaway test values; the public prefix is
-# from the documentation range (2001:db8::/32).
+# from the documentation range (2001:db8::/32). The uids exist in the lab
+# when your user has a subordinate uid range (see lab/lab.sh).
 nodes:
   n1:
     underlay: 192.168.10.11/24
@@ -8,6 +9,8 @@ nodes:
     underlay6: fd00:a::11/64
     gateway6: fd00:a::1
     public_prefix: 2001:db8:1:1::/64
+    public_gateway: fe80::1
+    users: { www-data: 1001, app: 1002 }
     wireguard_public_key: ujmn/PaiguP4uE+DHiqnkk8C6jGNdQlNyrzecVii5kI=
   n2:
     underlay: 192.168.10.12/24
@@ -20,4 +23,5 @@ nodes:
     interface: eth0
     underlay6: fd00:b::13/64
     gateway6: fd00:b::1
+    users: { cache: 1003 }
     wireguard_public_key: kjwM9lDFZg4C6jNLwSfd7z4pVk3Zdb6Or1pG3D9ichg=

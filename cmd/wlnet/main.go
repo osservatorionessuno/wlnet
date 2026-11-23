@@ -95,7 +95,7 @@ func cmdCompile(args []string) error {
 
 	if *outDir == "" {
 		for _, path := range paths {
-			fmt.Printf("==> /%s <==\n%s\n", path, files[path])
+			fmt.Printf("==> /%s (%04o) <==\n%s\n", path, files[path].Mode, files[path].Data)
 		}
 		return nil
 	}
@@ -104,7 +104,12 @@ func cmdCompile(args []string) error {
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(dst, files[path], 0o644); err != nil {
+		f := files[path]
+		if err := os.WriteFile(dst, f.Data, os.FileMode(f.Mode)); err != nil {
+			return err
+		}
+		// WriteFile keeps an existing file's mode.
+		if err := os.Chmod(dst, os.FileMode(f.Mode)); err != nil {
 			return err
 		}
 		fmt.Fprintln(os.Stderr, "wrote", dst)
