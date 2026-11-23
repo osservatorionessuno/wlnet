@@ -28,10 +28,12 @@ const (
 const (
 	DummyLink     = LinkPrefix + "0"  // holds node and process/rootless workload addresses (ULA and public)
 	WireGuardLink = LinkPrefix + "wg" // wireguard transport
-	// WorkloadLinkPrefix + 8 hex digits of the workload's interface ID: the
-	// host side of a namespaced workload's veth. No other owned link may
-	// start with it, so "wlnv*" matches workload veths and nothing else
-	// (an "wlnw" prefix once matched the WireGuard link "wlnwg" too).
+	// NamespacePrefix starts "<node>.<workload>" namespace names. The node
+	// in the name lets apply remove only this node's stale namespaces.
+	NamespacePrefix = LinkPrefix + "-"
+	// WorkloadLinkPrefix and 8 hex digits of the interface ID name a
+	// namespaced workload's host-side veth. No other owned link may start
+	// with it.
 	WorkloadLinkPrefix = LinkPrefix + "v"
 )
 
@@ -61,16 +63,14 @@ type Plan struct {
 	// not install them.
 	ProviderRoutes []Route
 
-	// Workloads on this node with their allocated addresses (all kinds,
-	// including docker, whose address lives inside the container).
 	Workloads []Workload
+	// Namespaces the overlay creates and wires (kind namespace).
+	Namespaces []Namespace
 
-	// 3. identity: the filter (loaded first) and the per-user routing
-	// rules that make unbound sockets pick their workload's addresses.
 	Identity  Identity
 	UserRules []UserRule
 
-	// 4. policy: TODO (roadmap step 8).
+	// 4. policy: TODO (roadmap step 6).
 
 	Warnings []string
 }
@@ -94,6 +94,17 @@ type Identity struct {
 	// LinkSpoof lists namespaced workloads, whose veth may send only their
 	// addresses.
 	LinkSpoof []Spoof
+}
+
+// Namespace is /run/netns/Name with a veth pair: Link on the host side
+// holds fe80::1 and the route to Addr, and the inside holds Addr and a
+// default route via fe80::1.
+type Namespace struct {
+	Name     string
+	Workload string
+	Link     string
+	MTU      int
+	Addrs    []netip.Addr
 }
 
 type Spoof struct {
@@ -159,7 +170,8 @@ type Workload struct {
 	PublicAddress netip.Addr
 	User          string // process, rootless
 	UID           int    // process, rootless (fact)
-	Link          string // docker: host side of its veth
+	Link          string // docker, namespace: host side of its veth
+	Netns         string // namespace: /run/netns/<Netns>
 	Ports         map[string]int
 }
 

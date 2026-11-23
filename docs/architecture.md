@@ -6,8 +6,8 @@ Every key, command and name is [listed below](#inputs-commands-and-files).
 ## Goals and non-goals
 
 wlnet is a private IPv6 network for a handful of Linux machines running a
-fixed set of workloads: rootful Docker containers, rootless Podman
-containers and plain processes. Every workload has
+fixed set of workloads: Docker containers, other containers in network
+namespaces, rootless Podman containers and plain processes. Every workload has
 its own address, and that address is its identity, the base for policy
 between workloads. The machine side is a
 generated POSIX shell script that needs only `ip`, `nft` and `wg`, with
@@ -22,8 +22,8 @@ no sidecars. It is not meant for workloads that churn every minute.
 ```
  policy      which workloads may reach which ports        (flows)
  identity    a source address is the workload it claims   (anti-spoofing)
- attachment  how a workload gets its address              (docker | process |
-                                                          rootless)
+ attachment  how a workload gets its address              (docker | namespace |
+                                                          process | rootless)
  transport   machine to machine                           (wireguard | routed)
 ```
 
@@ -109,13 +109,13 @@ the machines are the only hosts, and the compiler warns about it.
 
 ### Two attachment tiers
 
-| | `docker` | `process`, `rootless` |
+| | `namespace`, `docker` | `process`, `rootless` |
 |---|---|---|
 | identity rests on | the host end of the veth | the uid that created the socket |
 | outgoing source | source selection inside the namespace | a per-user routing rule |
 | traffic | forwarded | local; `rootless` through pasta |
 
-A `docker` workload's identity is the interface its packets arrive on,
+A namespaced workload's identity is the interface its packets arrive on,
 which the compiler names. Anti-spoofing is a static rule needing no
 runtime facts, and nothing inside the namespace can get past it. The
 namespace holds only the overlay: its `eth0`, the workload's addresses
@@ -134,10 +134,11 @@ the public egress address for the internet.
 
 ### Docker needs a holder
 
-Rootful Podman and containerd tools can join a namespace by path. For
-them a namespace that `apply up` creates would be enough: a bind mount
-with no process in it, which cannot crash, exists before any runtime
-starts and outlives container restarts.
+Rootful Podman, containerd tools and `ip netns exec` can join a namespace
+by path. For them (`kind: namespace`), `apply up` creates the
+namespace and wires it. It is a bind mount with no process in it, so it
+cannot crash, exists before any runtime starts and outlives container
+restarts.
 
 Docker can only join another container's namespace, and a container with
 `--network none` gets a new namespace on every restart. So a `docker`
@@ -176,14 +177,15 @@ The ruleset stays text, rendered once and loaded with `nft -f`, which
 replaces the whole table in one kernel transaction. `apply` loads it on
 every run.
 
-The identity filter is loaded before links, addresses and routes, so no
-overlay address exists without it: if the filter does not load, the
-script stops there. systemd-networkd cannot express that ordering, which
-is one reason for a generated script.
+The identity filter is loaded before links, namespaces, addresses and
+routes, so no overlay address exists without it: if the filter does not
+load, the script stops there. systemd-networkd cannot express that
+ordering, which is one reason for a generated script.
 
-`apply up` flushes and replaces every object wlnet owns, and WireGuard
-peers are set with `wg setconf`. The script runs `ip`, `nft` and `wg` on
-the rendered files, so they stay what the kernel loads.
+Re-applying leaves running workloads alone: addresses are synced rather
+than flushed, and WireGuard peers are set with `wg setconf`. The script
+runs `ip`, `nft` and `wg` on the rendered files, so they stay what the
+kernel loads.
 
 Nothing watches routes and rules. A network manager that
 reconfigures a link it manages, such as systemd-networkd, may delete
@@ -225,7 +227,7 @@ with its line.
 | `transport.mtu` | `0` (default) derives it from the underlay; else 1280 to 9000 |
 | `nodes.<name>.index` | required: 1 to 65535, unique |
 | `workloads.<name>.node` | required: the node it runs on |
-| `workloads.<name>.kind` | required: `docker`, `process` or `rootless` |
+| `workloads.<name>.kind` | required: `docker`, `namespace`, `process` or `rootless` |
 | `workloads.<name>.user` | `process`, `rootless`: required, the socket owner |
 | `workloads.<name>.ports` | named TCP ports: `{ http: 8080 }` |
 | `workloads.<name>.public_egress` | `true`: a second address in the node's public `/64`, for egress |
@@ -255,13 +257,12 @@ wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
 ### Files and names on a machine
 
 `/etc/wlnet` holds the script `apply`, the ruleset `wlnet.nft`,
-`wireguard.conf`, the address, route and rule batches, the hosts
-fragment `hosts`,
+`wireguard.conf`, the route batches, the hosts fragment `hosts`,
 `provider-routes.txt` in routed mode, and `wireguard.key`, generated on
 the machine, which never leaves it. `compile` also writes
-`wlnet.service` for `/etc/systemd/system`, which runs it. The
-interfaces are `wln0`, `wlnwg` and the host veth ends `wlnv<8 hex
-digits>`. Routes and rules carry
+`wlnet.service` for `/etc/systemd/system`, which runs it. Namespaces are
+at `/run/netns/wln-<node>.<workload>`. The interfaces are `wln0`, `wlnwg`
+and the host veth ends `wlnv<8 hex digits>`. Routes and rules carry
 route protocol 47, a workload's per-user routing uses table and rule
 preference 4700+*n*, and the firewall is `table inet wlnet`.
 

@@ -31,7 +31,10 @@ type Kind string
 const (
 	KindProcess  Kind = "process"  // plain process, address on wln0, bound to a user
 	KindRootless Kind = "rootless" // rootless podman via pasta, address on wln0, bound to a user
-	KindDocker   Kind = "docker"   // rootful docker in an overlay-wired holder namespace, address inside it
+	KindDocker   Kind = "docker"   // rootful docker in a holder container's namespace, wired by the watcher (not yet)
+	// KindNamespace: apply creates /run/netns/wln-<node>.<workload>; the
+	// workload joins it by path (podman --network ns:…, ip netns exec).
+	KindNamespace Kind = "namespace"
 )
 
 // Declarations describe the overlay, written by people.
@@ -250,12 +253,12 @@ func (d *Declarations) Validate() error {
 			if w.User == "" {
 				add("%s: kind %s needs user (the identity its address is bound to)", where, w.Kind)
 			}
-		case KindDocker:
+		case KindDocker, KindNamespace:
 			if w.User != "" {
-				add("%s: user does not apply to kind docker (identity is its veth)", where)
+				add("%s: user does not apply to kind %s (identity is its veth)", where, w.Kind)
 			}
 		default:
-			add("%s: kind %q, want process, rootless or docker", where, w.Kind)
+			add("%s: kind %q, want process, rootless, namespace or docker", where, w.Kind)
 		}
 		for p, port := range w.Ports {
 			if !nameRE.MatchString(p) {

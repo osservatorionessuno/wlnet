@@ -199,8 +199,11 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	linkOwner := map[string]string{}
 	for i, w := range workloads[node] {
 		switch w.Kind {
-		case decl.KindDocker:
+		case decl.KindDocker, decl.KindNamespace:
 			w.Link = fmt.Sprintf("%s%08x", plan.WorkloadLinkPrefix, iidOf(w.Address)>>32)
+			if w.Kind == decl.KindNamespace {
+				w.Netns = plan.NamespacePrefix + node + "." + w.Name
+			}
 			if other, dup := linkOwner[w.Link]; dup {
 				add("workloads %s and %s on %s would share link name %s; pin one of their addresses",
 					other, w.Name, node, w.Link)
@@ -229,9 +232,22 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	}
 	for _, w := range workloads[node] {
 		p.Workloads = append(p.Workloads, w)
-		// process and rootless workloads: the node holds the addresses.
-		// docker: they live inside the workload's namespace.
-		if w.Kind == decl.KindDocker {
+		switch w.Kind {
+		case decl.KindNamespace:
+			// Without src the host could pick another workload's address on
+			// wln0, which anti-spoofing would drop.
+			p.Namespaces = append(p.Namespaces, plan.Namespace{
+				Name: w.Netns, Workload: w.Name, Link: w.Link, MTU: p.MTU, Addrs: w.Addrs(),
+			})
+			for _, a := range w.Addrs() {
+				p.Routes = append(p.Routes, plan.Route{
+					Dst: netip.PrefixFrom(a, 128), Dev: w.Link, Src: p.NodeAddress,
+					Protocol: plan.RouteProtocol, Comment: w.Name + " (namespace)",
+				})
+			}
+			continue
+		case decl.KindDocker:
+			// Wired by the Docker watcher, not by apply.
 			continue
 		}
 		p.Addresses = append(p.Addresses, plan.Address{
@@ -260,16 +276,15 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			id.PublicAddrs = append(id.PublicAddrs, w.PublicAddress)
 			needGateway = true
 		}
-		if w.Kind == decl.KindDocker {
+		if w.Kind == decl.KindDocker || w.Kind == decl.KindNamespace {
 			id.LinkSpoof = append(id.LinkSpoof, plan.Spoof{Workload: w.Name, Link: w.Link, Addrs: w.Addrs()})
 			continue
 		}
 		id.UserSpoof = append(id.UserSpoof, plan.Spoof{Workload: w.Name, UID: w.UID, Addrs: w.Addrs()})
 
-		// Per-user table: the node's overlay routes, with this workload's
-		// ULA as source; with public egress, a default route sourced from its
-		// public address. Destinations on this node are local and never reach
-		// this table: same-node traffic is identified by socket owner instead.
+		// The table holds the node's overlay routes with this workload's
+		// source. Addresses on wln0 are local and never reach it; same-node
+		// traffic is identified by socket owner instead.
 		rule := plan.UserRule{Workload: w.Name, User: w.User, UID: w.UID, Table: plan.UserTableBase + i}
 		for _, r := range p.Routes {
 			r.Src, r.Table = w.Address, rule.Table

@@ -69,7 +69,9 @@ in_node() {
     in_lab "$@"
   else
     valid_node "$node"
-    in_lab ip netns exec "$node" "$@"
+    # nsenter, not `ip netns exec`: its throwaway mount namespace would hide
+    # namespaces the node creates. /sys is not remounted: inspect with ip.
+    in_lab nsenter --net="/run/netns/$node" -- "$@"
   fi
 }
 

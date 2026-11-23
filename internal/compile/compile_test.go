@@ -347,9 +347,10 @@ func TestIdentity(t *testing.T) {
 		t.Fatalf("routed transport link %q", p.Identity.TransportLink)
 	}
 
-	// Docker workloads: identified by their veth, no user rule.
+	// Namespaced workloads (db: docker, api: namespace): identified by their
+	// veth, no user rule.
 	p = mustCompile(t, d, f, "n2")
-	if len(p.Identity.LinkSpoof) != 1 || !strings.HasPrefix(p.Identity.LinkSpoof[0].Link, plan.WorkloadLinkPrefix) ||
+	if len(p.Identity.LinkSpoof) != 2 || !strings.HasPrefix(p.Identity.LinkSpoof[0].Link, plan.WorkloadLinkPrefix) ||
 		len(p.Identity.LinkSpoof[0].Link) != len(plan.WorkloadLinkPrefix)+8 || len(p.UserRules) != 0 {
 		t.Fatalf("n2: %+v / %+v", p.Identity, p.UserRules)
 	}
@@ -391,4 +392,59 @@ func TestWorkloadLinkPrefixIsUnique(t *testing.T) {
 			t.Fatalf("link %s starts with the workload veth prefix %s", l, plan.WorkloadLinkPrefix)
 		}
 	}
+}
+
+func TestNamespaceKind(t *testing.T) {
+	d, f := lab(t)
+	p := mustCompile(t, d, f, "n2")
+	if len(p.Namespaces) != 1 {
+		t.Fatalf("namespaces: %+v", p.Namespaces)
+	}
+	ns := p.Namespaces[0]
+	if ns.Name != "wln-n2.api" || !strings.HasPrefix(ns.Link, plan.WorkloadLinkPrefix) ||
+		ns.MTU != p.MTU || len(ns.Addrs) != 1 {
+		t.Fatalf("namespace: %+v", ns)
+	}
+	// Host route to the namespace, sourced from the node's own address.
+	found := false
+	for _, r := range p.Routes {
+		if r.Dst == netip.PrefixFrom(ns.Addrs[0], 128) && r.Dev == ns.Link && r.Src == p.NodeAddress {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no host route to %s: %+v", ns.Addrs[0], p.Routes)
+	}
+	// It is identified by its veth, and its address is not on wln0.
+	if len(p.Identity.LinkSpoof) != 2 { // db and api
+		t.Fatalf("link spoof: %+v", p.Identity.LinkSpoof)
+	}
+	for _, a := range p.Addresses {
+		if a.Workload == "api" {
+			t.Fatal("namespace workload address on the dummy link")
+		}
+	}
+
+	// A user's table on a node with a namespaced workload routes to it with
+	// the user's workload as source.
+	d.Workloads["api"] = decl.Workload{Node: "n1", Kind: decl.KindNamespace, Ports: map[string]int{"http": 8000}}
+	p = mustCompile(t, d, f, "n1")
+	api := mustHosts(t, d, f)["api"]
+	for _, u := range p.UserRules {
+		ok := false
+		for _, r := range u.Routes {
+			if r.Dst == netip.PrefixFrom(api, 128) && r.Src != p.NodeAddress {
+				ok = true
+			}
+		}
+		if !ok {
+			t.Fatalf("table %d (%s): no route to api with the workload's source", u.Table, u.Workload)
+		}
+	}
+
+	// No user for namespaced workloads.
+	d, f = lab(t)
+	d.Workloads["api"] = decl.Workload{Node: "n2", Kind: decl.KindNamespace, User: "x", Ports: map[string]int{"http": 8000}}
+	_, err := Compile(d, f, "n2")
+	wantErr(t, err, "user does not apply to kind namespace")
 }

@@ -44,12 +44,11 @@ run_transport() {
   local -A name_of=()
   local addr name
   while read -r addr name; do name_of[$addr]="$name"; done < <(grep -v '^#' "$hosts")
-  local targets=()
-  for n in "${NODES[@]}"; do
-    while read -r addr; do
-      addr="${addr%/128}"
-      [[ -n ${name_of[$addr]:-} ]] && targets+=("$addr")
-    done < <(awk '/^address add/ { print $3 }' "$TMP/$mode/$n/etc/wlnet/addresses.batch")
+  # Docker workloads are skipped: the lab runs no watcher to wire them.
+  local targets=() skip
+  skip=" $(awk '/kind: docker/ { sub(":", "", $1); print $1 }' "$ROOT/testdata/lab/decl.yml" | tr '\n' ' ') "
+  for addr in "${!name_of[@]}"; do
+    [[ $skip == *" ${name_of[$addr]%.wln} "* ]] || targets+=("$addr")
   done
 
   local src t bad
@@ -66,9 +65,10 @@ run_transport() {
     local node_addr routes
     node_addr="$(addr_of "$n")"
     routes="$(lab exec "$n" -- ip -6 route show proto 47)"
-    if [[ $(grep -c . <<<"$routes") -eq $(( ${#NODES[@]} - 1 )) ]] &&
+    # One per other node's /64, plus one per namespaced workload's address.
+    if [[ $(grep -c '/64 ' <<<"$routes") -eq $(( ${#NODES[@]} - 1 )) ]] &&
        ! grep -qv "src $node_addr" <<<"$routes"; then
-      pass "$n: $(( ${#NODES[@]} - 1 )) overlay routes, proto 47, src $node_addr"
+      pass "$n: $(( ${#NODES[@]} - 1 )) routes to other nodes, all proto 47 with src $node_addr"
     else
       fail "$n routes:"$'\n'"$routes"
     fi
@@ -83,7 +83,7 @@ run_transport() {
       fi
     done
     local mtu payload far
-    mtu="$(lab exec n1 -- cat /sys/class/net/wlnwg/mtu)"
+    mtu="$(lab exec n1 -- ip -o link show wlnwg | grep -o 'mtu [0-9]*' | cut -d' ' -f2)"
     payload=$(( mtu - 40 - 8 ))   # IPv6 header, ICMPv6 header
     far="$(addr_of n3)"
     if lab exec n1 -- ping -6 -c1 -W2 -M do -s "$payload" "$far" >/dev/null 2>&1 &&
@@ -151,10 +151,8 @@ run_transport() {
       fail "forged source of n2's /64 via eth0: unexpectedly dropped (did the limit change?)"
   fi
 
-  # A new connection to web's public egress address.
   local pub
-  pub="$(awk '/^# workload web \(public egress\)/ { getline; print $3 }' "$TMP/$mode/n1/etc/wlnet/addresses.batch")"
-  pub="${pub%/128}"
+  pub="$(awk '/set public_addrs/ { f = 1 } f && /elements/ { print $4; exit }' "$TMP/$mode/n1/etc/wlnet/wlnet.nft")"
   lab exec router -- ip -6 route replace "${pub%:*:*:*:*}::/64" via "$n1u6"
   before="$(counter n1 public_drops)"; local e0; e0="$(inechos n1)"
   lab exec router -- ping -6 -c1 -W1 "$pub" >/dev/null 2>&1 || true
@@ -163,6 +161,66 @@ run_transport() {
   else
     fail "new connection to web's public address: not dropped"
   fi
+
+  local api ns="wln-n2.api" n1a got
+  api="$(addr_of api)"; n1a="$(addr_of n1)"
+  inns() { lab exec n2 -- ip netns exec "$ns" "$@"; }
+
+  got="$(inns ip -6 route get "$n1a" | grep -o 'src [^ ]*' | cut -d' ' -f2)"
+  if [[ $got == "$api" ]] && inns ping -6 -c1 -W2 "$n1a" >/dev/null 2>&1; then
+    pass "api's namespace: unbound traffic leaves with api's address and gets replies"
+  else
+    fail "api's namespace: source $got (want $api), or no reply"
+  fi
+
+  before="$(counter n2 spoof_drops)"
+  inns ip -6 addr add "${api%:*:*:*:*}::bad/128" dev eth0 nodad
+  if ! inns ping -6 -c1 -W2 -I "${api%:*:*:*:*}::bad" "$n1a" >/dev/null 2>&1 &&
+     [[ $(counter n2 spoof_drops) -gt $before ]]; then
+    pass "api's veth: a foreign source address is dropped (spoof_drops)"
+  else
+    fail "api's veth: a foreign source address got through"
+  fi
+
+  # Re-applying must leave running workloads alone: addresses are synced (the
+  # foreign one above goes, api's stays), not flushed and re-added. The ping
+  # uses api's address explicitly: the foreign one is still there when it
+  # starts, and packets the kernel sends from it are rightly dropped.
+  local out="$TMP/$mode/n2" log="$TMP/reapply-ping.log"
+  lab exec n2 -- ip netns exec "$ns" ping -6 -c 30 -i 0.05 -W1 -I "$api" "$n1a" >"$log" 2>&1 &
+  local pinger=$!
+  sleep 0.3
+  lab exec n2 -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up
+  wait "$pinger" || true
+  if grep -q ' 0% packet loss' "$log" &&
+     [[ $(inns ip -6 -o addr show dev eth0 scope global | awk '{ print $4 }' | tr '\n' ' ') == "$api/128 " ]]; then
+    pass "re-applying during traffic: no packet lost; foreign address removed, api's kept"
+  else
+    fail "re-applying during traffic: $(grep -o '[0-9.]*% packet loss' "$log"); addresses: $(inns ip -6 -o addr show dev eth0 scope global | awk '{ print $4 }' | tr '\n' ' ')"
+  fi
+
+  # The lab's nodes share /run/netns, so this also checks that another node's
+  # namespaces are left alone.
+  lab exec n2 -- ip netns add wln-n2.gone
+  lab exec n2 -- ip netns add wln-n1.keep
+  lab exec n2 -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up
+  if ! lab exec n2 -- test -e /run/netns/wln-n2.gone &&
+     lab exec n2 -- test -e /run/netns/wln-n1.keep && lab exec n2 -- test -e "/run/netns/$ns"; then
+    pass "stale namespace of n2 removed; another node's and the planned one kept"
+  else
+    fail "stale namespace handling"
+  fi
+  lab exec n2 -- ip netns del wln-n1.keep
+
+  lab exec n2 -- sysctl -qw net.ipv6.conf.all.forwarding=0
+  if ! lab exec n2 -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up 2>"$TMP/fwd.err" &&
+     grep -q 'need IPv6 forwarding' "$TMP/fwd.err" &&
+     [[ $(lab exec n2 -- cat /proc/sys/net/ipv6/conf/all/forwarding) == 0 ]]; then
+    pass "IPv6 forwarding off: apply refuses with the reason and leaves the setting alone"
+  else
+    fail "IPv6 forwarding off: apply did not refuse cleanly"
+  fi
+  lab exec n2 -- sysctl -qw net.ipv6.conf.all.forwarding=1
 }
 
 main() {

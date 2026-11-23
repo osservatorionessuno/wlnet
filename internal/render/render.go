@@ -39,7 +39,6 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 	if p.WireGuard != nil {
 		put("etc/wlnet/wireguard.conf", wireguardConf(p.WireGuard), 0o600)
 	}
-	put("etc/wlnet/addresses.batch", addressesBatch(p), 0o644)
 	put("etc/wlnet/routes.batch", routesBatch(p), 0o644)
 	put("etc/wlnet/rules.batch", rulesBatch(p), 0o644)
 	put("etc/wlnet/apply", applyScript(p), 0o755)
@@ -211,20 +210,6 @@ func wireguardConf(wg *plan.WireGuard) *strings.Builder {
 	return &b
 }
 
-func addressesBatch(p *plan.Plan) *strings.Builder {
-	var b strings.Builder
-	b.WriteString(header)
-	b.WriteString("# `ip -6 -batch`, after the identity filter is loaded.\n")
-	for _, a := range p.Addresses {
-		who := "node"
-		if a.Workload != "" {
-			who = "workload " + a.Workload
-		}
-		fmt.Fprintf(&b, "# %s\naddress add %s dev %s nodad\n", who, a.Prefix, a.Link)
-	}
-	return &b
-}
-
 func routeLine(b *strings.Builder, r plan.Route) {
 	fmt.Fprintf(b, "# %s\nroute replace %s", r.Comment, r.Dst)
 	if r.Via.IsValid() {
@@ -276,22 +261,43 @@ func applyScript(p *plan.Plan) *strings.Builder {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString(header)
-	fmt.Fprintf(&b, `# Applies node %[1]s's plan: identity filter first, then links,
-# addresses, routes and per-user rules. "up" is idempotent and replaces
-# everything owned (links wln*, routes/rules protocol %[2]d, table inet
-# overlay); "down" removes it in reverse. WLNET_ROOT prefixes /etc/wlnet
-# (tests).
+	var nsNames []string
+	for _, n := range p.Namespaces {
+		nsNames = append(nsNames, n.Name)
+	}
+	fmt.Fprintf(&b, `# Applies node %[1]s's plan. "up" is idempotent: everything owned (links
+# wln*, namespaces %[4]s%[1]s.*, routes and rules protocol %[2]d, table inet
+# overlay) ends up as planned, without disturbing running workloads. "down"
+# removes it all. WLNET_ROOT prefixes /etc/wlnet (tests).
 set -eu
 D="${WLNET_ROOT:-}/etc/wlnet"
+NAMESPACES="%[3]s"
+
+# sync_addrs NETNS DEV ADDR...: DEV (in network namespace NETNS, or the host
+# for "-") ends up with exactly ADDR... as global addresses: extra ones are
+# removed, missing ones added, the rest untouched.
+sync_addrs() {
+	ns=$1 dev=$2
+	shift 2
+	if [ "$ns" = - ]; then nsip() { ip "$@"; }; else nsip() { ip -n "$ns" "$@"; }; fi
+	for have in $(nsip -6 -o addr show dev "$dev" scope global | awk '{ print $4 }'); do
+		keep=no
+		for want in "$@"; do [ "$have" = "$want" ] && keep=yes; done
+		[ "$keep" = yes ] || nsip -6 addr del "$have" dev "$dev"
+	done
+	for want in "$@"; do nsip -6 addr replace "$want" dev "$dev" nodad; done
+}
 
 up() {
 	# Identity filter first: if it fails, no unprotected overlay address exists.
 	nft -f "$D/wlnet.nft"
 
-	# 2. links
-	ip link show %[3]s >/dev/null 2>&1 || ip link add %[3]s type dummy
-	ip link set %[3]s up
-`, p.Node, plan.RouteProtocol, plan.DummyLink)
+	# Links. The dummy holds global addresses only.
+	ip link show %[5]s >/dev/null 2>&1 || ip link add %[5]s type dummy
+	ip link set %[5]s addrgenmode none
+	ip link set %[5]s up
+	ip -6 addr flush dev %[5]s scope link
+`, p.Node, plan.RouteProtocol, strings.Join(nsNames, " "), plan.NamespacePrefix, plan.DummyLink)
 	if p.WireGuard != nil {
 		fmt.Fprintf(&b, `	ip link show %[1]s >/dev/null 2>&1 || ip link add %[1]s type wireguard
 	ip link set %[1]s mtu %[2]d
@@ -302,12 +308,50 @@ up() {
 	} else {
 		fmt.Fprintf(&b, "\tip link del %s 2>/dev/null || true\n", plan.WireGuardLink)
 	}
-	fmt.Fprintf(&b, `
-	# 3. addresses (the dummy holds exactly the plan's: no link-local either)
-	ip -6 addr flush dev %[1]s
-	ip -6 -batch "$D/addresses.batch"
 
-	# 4. routes and per-user rules
+	b.WriteString("\n\t# Namespaced workloads\n")
+	if len(p.Namespaces) > 0 {
+		b.WriteString(`	# IPv6 forwarding is host-wide (it can stop router-advertisement
+	# learning on the underlay): checked, never set.
+	if [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding)" != 1 ]; then
+		echo "apply: namespaced workloads need IPv6 forwarding: set net.ipv6.conf.all.forwarding=1" >&2
+		echo "apply: (and accept_ra=2 on the underlay interface if it relies on router advertisements)" >&2
+		exit 1
+	fi
+`)
+	}
+	for _, n := range p.Namespaces {
+		var as []string
+		for _, a := range n.Addrs {
+			as = append(as, a.String()+"/128")
+		}
+		fmt.Fprintf(&b, `	# %[1]s
+	[ -e /run/netns/%[2]s ] || ip netns add %[2]s
+	ip link show %[3]s >/dev/null 2>&1 || ip link add %[3]s type veth peer name eth0 netns %[2]s
+	ip link set %[3]s mtu %[4]d up
+	ip -6 addr replace fe80::1/64 dev %[3]s nodad
+	ip -n %[2]s link set lo up
+	ip -n %[2]s link set eth0 mtu %[4]d up
+	sync_addrs %[2]s eth0 %[5]s
+	ip -n %[2]s -6 route replace default via fe80::1 dev eth0
+`, n.Workload, n.Name, n.Link, n.MTU, strings.Join(as, " "))
+	}
+	fmt.Fprintf(&b, `	# this node's namespaces that are no longer planned
+	for ns in $(ip netns list | awk '{ print $1 }'); do
+		case "$ns" in %[1]s%[2]s.*) ;; *) continue ;; esac
+		case " $NAMESPACES " in *" $ns "*) ;; *) ip netns del "$ns" ;; esac
+	done
+`, plan.NamespacePrefix, p.Node)
+
+	var addrs []string
+	for _, a := range p.Addresses {
+		addrs = append(addrs, a.Prefix.String())
+	}
+	fmt.Fprintf(&b, `
+	# Addresses of the node and its process/rootless workloads
+	sync_addrs - %[1]s %[3]s
+
+	# Routes and per-user rules
 	ip -6 rule flush protocol %[2]d
 	ip -6 route flush table all proto %[2]d
 	ip -6 -batch "$D/routes.batch"
@@ -317,7 +361,10 @@ up() {
 down() {
 	ip -6 rule flush protocol %[2]d || true
 	ip -6 route flush table all proto %[2]d || true
-	ip link del %[3]s 2>/dev/null || true
+	for ns in $(ip netns list | awk '{ print $1 }'); do
+		case "$ns" in %[5]s%[6]s.*) ip netns del "$ns" || true ;; esac
+	done
+	ip link del %[4]s 2>/dev/null || true
 	ip link del %[1]s 2>/dev/null || true
 	nft delete table inet wlnet 2>/dev/null || true
 }
@@ -327,7 +374,7 @@ case "${1:-}" in
 	down) down ;;
 	*) echo "usage: $0 up|down" >&2; exit 2 ;;
 esac
-`, plan.DummyLink, plan.RouteProtocol, plan.WireGuardLink)
+`, plan.DummyLink, plan.RouteProtocol, strings.Join(addrs, " "), plan.WireGuardLink, plan.NamespacePrefix, p.Node)
 	return &b
 }
 

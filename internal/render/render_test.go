@@ -88,7 +88,7 @@ func TestApplyOrder(t *testing.T) {
 		`nft -f "$D/wlnet.nft"`,
 		"ip link add wln0 type dummy",
 		"wg setconf wlnwg",
-		`ip -6 -batch "$D/addresses.batch"`,
+		"sync_addrs - wln0 ",
 		"ip -6 route flush table all proto 47",
 		`ip -6 -batch "$D/routes.batch"`,
 		`ip -6 -batch "$D/rules.batch"`,
@@ -115,9 +115,8 @@ func TestWireGuardFiles(t *testing.T) {
 		"Endpoint = 192.168.20.13:51820", "AllowedIPs = fdca:cf60:e073:3::/64")
 	lacks(t, files, "etc/wlnet/wireguard.conf", "PrivateKey")
 	contains(t, files, "etc/wlnet/apply", "ip link set wlnwg mtu 1440", `wg set wlnwg private-key "$D/wireguard.key"`)
-	contains(t, files, "etc/wlnet/addresses.batch",
-		"address add fdca:cf60:e073:1::1/128 dev wln0 nodad",
-		"# workload web (public egress)\naddress add "+webP+"/128 dev wln0 nodad")
+	contains(t, files, "etc/wlnet/apply",
+		"sync_addrs - wln0 fdca:cf60:e073:1::1/128 ", webP+"/128")
 	contains(t, files, "etc/wlnet/routes.batch",
 		"route replace fdca:cf60:e073:3::/64 dev wlnwg src fdca:cf60:e073:1::1 proto 47")
 	contains(t, files, "etc/wlnet/hosts", "fdca:cf60:e073:3::cac:e\tcache.wln", "fdca:cf60:e073:3::1\tn3.wln")
@@ -180,9 +179,43 @@ func TestIdentityFilter(t *testing.T) {
 func TestDockerWorkloadLink(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n2")
 	contains(t, files, "etc/wlnet/wlnet.nft", `"wlnv`, `" . fdca:cf60:e073:2:`, `comment "db"`)
-	// db's address lives in its namespace, not on wln0, and it gets no user rule.
-	lacks(t, files, "etc/wlnet/addresses.batch", "workload db")
+	// db's address lives in its holder's namespace (wired by the watcher, not
+	// apply): not on wln0, no route yet, no user rule.
+	contains(t, files, "etc/wlnet/apply", "sync_addrs - wln0 fdca:cf60:e073:2::1/128\n")
+	lacks(t, files, "etc/wlnet/routes.batch", "# db")
 	lacks(t, files, "etc/wlnet/rules.batch", "uidrange")
+}
+
+func TestNamespaceWorkload(t *testing.T) {
+	files := renderLab(t, decl.ModeWireGuard, "n2")
+	apply := string(files["etc/wlnet/apply"].Data)
+	for _, want := range []string{
+		`NAMESPACES="wln-n2.api"`,
+		"[ -e /run/netns/wln-n2.api ] || ip netns add wln-n2.api",
+		"type veth peer name eth0 netns wln-n2.api",
+		"ip link set wlnv",
+		"ip -6 addr replace fe80::1/64 dev wlnv",
+		"sync_addrs wln-n2.api eth0 fdca:cf60:e073:2:",
+		"ip -n wln-n2.api -6 route replace default via fe80::1 dev eth0",
+		"net.ipv6.conf.all.forwarding",
+		"wln-n2.*) ;;",
+	} {
+		if !strings.Contains(apply, want) {
+			t.Errorf("apply: missing %q", want)
+		}
+	}
+	// Namespaces are wired after the filter and before routes reference their veths.
+	if !(strings.Index(apply, "nft -f") < strings.Index(apply, "ip netns add") &&
+		strings.Index(apply, "ip netns add") < strings.Index(apply, `ip -6 -batch "$D/routes.batch"`)) {
+		t.Error("apply: namespaces out of order")
+	}
+	contains(t, files, "etc/wlnet/routes.batch", "# api (namespace)\nroute replace fdca:cf60:e073:2:",
+		"/128 dev wlnv", "src fdca:cf60:e073:2::1 proto 47")
+	contains(t, files, "etc/wlnet/wlnet.nft", `comment "api"`)
+
+	// A node without namespaced workloads has no forwarding requirement.
+	files = renderLab(t, decl.ModeWireGuard, "n1")
+	lacks(t, files, "etc/wlnet/apply", "net.ipv6.conf.all.forwarding", "ip netns add")
 }
 
 func TestUserRules(t *testing.T) {
