@@ -3,6 +3,7 @@
 #
 # Usage: lab/bench.sh [routed|wireguard ...]       (default: both)
 #   DUR=5 REPS=3 lab/bench.sh                       seconds per run, runs per cell (median)
+#   BENCH_MD=bench.md lab/bench.sh                  also write the results as a Markdown table
 #
 # web (uid 1001, n1) talks to a declared `bench` workload (uid 3000, n2), so
 # every packet takes the whole path. Variants, all rendered by wlnet:
@@ -106,6 +107,8 @@ tps, lat = sys.argv[2].strip().split(",")
 print(f"{gbps:.2f} {cpu:.0f} {float(tps):.0f} {float(lat):.1f} {float(sys.argv[3]):.0f}")' "$json" "$rr" "$crr"
 }
 
+md() { if [[ -n ${BENCH_MD:-} ]]; then echo "$*" >>"$BENCH_MD"; fi; }
+
 pct() { awk -v a="$1" -v b="$2" 'BEGIN { printf "%+.1f%%", (a - b) / b * 100 }'; }
 median() { sort -n | awk '{ v[NR] = $1 } END { print v[int((NR + 1) / 2)] }'; }
 
@@ -133,6 +136,7 @@ bench_transport() {
     for _ in $(seq 1 "$REPS"); do runs+=("$(measure)"); done
     if printf '%s\n' "${runs[@]}" | grep -q STALL; then
       printf '%-10s %-9s %s\n' "$MODE" "$v" "STALL: traffic stopped (the variant drops legitimate packets)"
+      md "| $MODE | $v | STALL: traffic stopped | | | | | | | |"
       continue
     fi
     gbps="$(printf '%s\n' "${runs[@]}" | awk '{ print $1 }' | median)"
@@ -143,6 +147,7 @@ bench_transport() {
     [[ -n $base_gbps ]] || { base_gbps="$gbps"; base_tps="$tps"; base_crr="$crr"; }
     printf '%-10s %-9s %8s %7s  %6s%%  %9s %7s  %6s  %8s %7s\n' "$MODE" "$v" "$gbps" \
       "$(pct "$gbps" "$base_gbps")" "$cpu" "$tps" "$(pct "$tps" "$base_tps")" "$lat" "$crr" "$(pct "$crr" "$base_crr")"
+    md "| $MODE | $v | $gbps | $(pct "$gbps" "$base_gbps") | $cpu% | $tps | $(pct "$tps" "$base_tps") | $lat | $crr | $(pct "$crr" "$base_crr") |"
   done
 
   stop_servers
@@ -162,6 +167,16 @@ main() {
   overlay_build "$TMP"
 
   echo "DUR=${DUR}s REPS=$REPS (median); client: web's user on n1 -> bench on n2; lab numbers are relative"
+  if [[ -n ${BENCH_MD:-} ]]; then
+    {
+      echo "### Bench: cost of the identity layer and policy"
+      echo
+      echo "DUR=${DUR}s, REPS=$REPS (median). Lab numbers are relative: compare variants, not machines."
+      echo
+      echo "| transport | variant | Gbit/s | vs none | tx cpu | RR/s | vs none | lat µs | CRR/s | vs none |"
+      echo "|---|---|---|---|---|---|---|---|---|---|"
+    } >"$BENCH_MD"
+  fi
   printf '%-10s %-9s %8s %7s  %7s  %9s %7s  %6s  %8s %7s\n' transport variant "Gbit/s" "vs none" "tx cpu" \
     "RR/s" "vs none" "lat µs" "CRR/s" "vs none"
   for m in "${modes[@]}"; do bench_transport "$m"; done

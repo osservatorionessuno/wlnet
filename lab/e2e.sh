@@ -6,6 +6,8 @@
 # Usage: lab/e2e.sh [routed|wireguard|byo ...]  (default: all three; byo is
 #   wireguard over an existing link, wg0, set up as an operator would)
 #   KEEP=1 lab/e2e.sh wireguard                 leave the lab up afterwards
+#   E2E_JUNIT=e2e.xml lab/e2e.sh                also write a JUnit report (a suite
+#                                               per transport, a case per check)
 #
 # Needs a subordinate uid/gid range (/etc/subuid, /etc/subgid), or root:
 # workloads run as real non-root users. As root with a Docker daemon, db's
@@ -19,9 +21,40 @@ set -euo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 
 FAILS=0
-pass() { printf '  ok    %s\n' "$*"; }
-fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
-skip() { printf '  skip  %s\n' "$*"; }
+SUITE=""
+RESULTS=()   # suite<TAB>status<TAB>text, for the JUnit report
+pass() { printf '  ok    %s\n' "$*"; RESULTS+=("$SUITE"$'\t'ok$'\t'"$*"); }
+fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); RESULTS+=("$SUITE"$'\t'fail$'\t'"$*"); }
+skip() { printf '  skip  %s\n' "$*"; RESULTS+=("$SUITE"$'\t'skip$'\t'"$*"); }
+
+# junit <file>: the results as JUnit XML. A failed check's text (which
+# carries the details) is both its name and its failure message.
+junit() {
+  python3 - "$1" "${RESULTS[@]}" <<'EOF'
+import sys
+from xml.sax.saxutils import escape, quoteattr
+out, rows = sys.argv[1], [r.split("\t", 2) for r in sys.argv[2:]]
+suites = {}
+for suite, status, text in rows:
+    suites.setdefault(suite, []).append((status, text))
+with open(out, "w") as f:
+    f.write('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="e2e">\n')
+    for suite, cases in suites.items():
+        fails = sum(s == "fail" for s, _ in cases)
+        skips = sum(s == "skip" for s, _ in cases)
+        f.write(f'  <testsuite name={quoteattr(suite)} tests="{len(cases)}" failures="{fails}" skipped="{skips}">\n')
+        for status, text in cases:
+            name = quoteattr(text.split("\n", 1)[0][:200])
+            f.write(f'    <testcase classname={quoteattr("e2e." + suite)} name={name}>')
+            if status == "fail":
+                f.write(f'<failure message={name}>{escape(text)}</failure>')
+            elif status == "skip":
+                f.write('<skipped/>')
+            f.write('</testcase>\n')
+        f.write('  </testsuite>\n')
+    f.write('</testsuites>\n')
+EOF
+}
 as()   { local node="$1" uid="$2"; shift 2; lab exec "$node" -- setpriv --reuid "$uid" --regid "$uid" --clear-groups "$@"; }
 # nft named counter / kernel ICMPv6 statistic inside a node
 counter() { lab exec "$1" -- nft list counter inet wlnet "$2" | awk '/packets/ { print $2 }'; }
@@ -40,6 +73,7 @@ cleanup() {
 
 run_transport() {
   local mode="$1" n facts
+  SUITE="$mode"
   echo "== transport: $mode"
   overlay_lab_up "$mode" "$TMP" || { fail "lab setup ($mode)"; return; }
   facts="$FACTS"
@@ -434,6 +468,7 @@ main() {
     run_transport "$m"
   done
 
+  if [[ -n ${E2E_JUNIT:-} ]]; then junit "$E2E_JUNIT"; fi
   echo
   if [[ $FAILS -eq 0 ]]; then echo "e2e: all checks passed"
   else echo "e2e: $FAILS check(s) failed"; exit 1; fi

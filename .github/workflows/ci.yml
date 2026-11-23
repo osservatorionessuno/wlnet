@@ -1,0 +1,39 @@
+# Lint and unit tests. The logic lives in the Makefile; e2e and bench need
+# root and network namespaces, so they run locally (make e2e, make bench).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    container: golangci/golangci-lint:v2.15.0
+    steps:
+      - uses: actions/checkout@v7
+      - run: apt-get update -qq && apt-get install -y -qq shellcheck >/dev/null
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - run: make check
+
+  unit:
+    runs-on: ubuntu-latest
+    container: golang:1.27
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: /go/pkg/mod
+          key: go-${{ hashFiles('go.sum') }}
+      - run: go install gotest.tools/gotestsum@v1.13.0
+      - run: make test
+      - run: tail -1 reports/coverage.txt >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: reports
+          path: reports/
