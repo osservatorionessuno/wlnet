@@ -69,10 +69,10 @@ func TestWireGuardFiles(t *testing.T) {
 		"Address=fdca:cf60:e073:1::1/128", "# workload app", "# workload web (public egress)",
 		"Address=2001:db8:1:1:", "IPv6AcceptRA=no")
 	contains(t, files, "etc/wlnet/routes.batch",
-		"route replace fdca:cf60:e073:3::/64 dev wlnwg src fdca:cf60:e073:1::1 proto 77")
+		"route replace fdca:cf60:e073:3::/64 dev wlnwg src fdca:cf60:e073:1::1 proto 47")
 	contains(t, files, "etc/systemd/system/wlnet-routes.service",
 		"ExecStart=/usr/sbin/ip -6 -batch /etc/wlnet/routes.batch",
-		"ExecStop=/usr/sbin/ip -6 route flush proto 77")
+		"ExecStop=/usr/sbin/ip -6 route flush proto 47")
 	contains(t, files, "etc/wlnet/hosts", "fdca:cf60:e073:3::cac:e\tcache.wln", "fdca:cf60:e073:3::1\tn3.wln")
 	if strings.Contains(files["etc/wlnet/hosts"], "2001:db8") {
 		t.Error("public egress addresses must not be in hosts")
@@ -88,7 +88,7 @@ func TestRoutedFiles(t *testing.T) {
 		t.Error("no wireguard device in routed mode")
 	}
 	contains(t, files, "etc/wlnet/routes.batch",
-		"route replace fdca:cf60:e073:2::/64 via fd00:a::12 dev eth0 src fdca:cf60:e073:1::1 proto 77",
-		"route replace fdca:cf60:e073:3::/64 via fd00:a::1 dev eth0 src fdca:cf60:e073:1::1 proto 77")
+		"route replace fdca:cf60:e073:2::/64 via fd00:a::12 dev eth0 src fdca:cf60:e073:1::1 proto 47",
+		"route replace fdca:cf60:e073:3::/64 via fd00:a::1 dev eth0 src fdca:cf60:e073:1::1 proto 47")
 	contains(t, files, "etc/wlnet/provider-routes.txt", "fdca:cf60:e073:3::/64 via fd00:b::13")
 }

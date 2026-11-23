@@ -20,10 +20,10 @@ import (
 const (
 	// LinkPrefix starts every interface wlnet owns.
 	LinkPrefix = "wln"
-	// RouteProtocol tags every route the tool owns (ip route ... proto 77),
-	// the way BIRD and FRR mark theirs. Register a name for it in
-	// /etc/iproute2/rt_protos.d/wlnet.conf: "77 wlnet".
-	RouteProtocol = 77
+	// RouteProtocol tags every route and rule wlnet owns. It is unused in
+	// the kernel's RTPROT_* list and iproute2's rt_protos, and unrelated to
+	// IP protocol 47 (GRE).
+	RouteProtocol = 47
 	// Table is the single inet nftables table wlnet owns.
 	Table = "wlnet"
 )

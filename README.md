@@ -18,20 +18,19 @@ Experimental: formats and commands may change.
 
 ```
 go test ./...
-lab/lab.sh up       # n1 and n2 on one segment, n3 on another
-lab/lab.sh check    # ping matrix over the underlay
-lab/lab.sh shell n1
-lab/lab.sh down
+lab/e2e.sh      # every transport; KEEP=1 leaves the lab up
 ```
 
 The lab (`lab/lab.sh`) is a throwaway three-machine network of
-namespaces, run without root. `lab/lab.sh doctor` checks the tools and
-the kernel's link types.
+namespaces, run without root. `lab/e2e.sh` applies `testdata/lab` there
+for each transport, as networkd would, and checks that every overlay
+address answers from every machine, the routes, the WireGuard handshakes
+and the MTU.
 
 The lab needs iproute2, util-linux, wireguard-tools, nftables, tcpdump
 and unprivileged user namespaces.
 
-To compile the lab's declarations:
+To compile the lab's declarations without a lab:
 
 ```
 go build -o bin/wlnet ./cmd/wlnet
@@ -42,7 +41,7 @@ On a machine, the compiled files go to the paths under `/etc` they are
 written to: systemd-networkd files for `wln0` and `wlnwg` in
 `/etc/systemd/network/`, and `wlnet-routes.service`, which loads
 `/etc/wlnet/routes.batch` once networkd is up. Every route it adds
-carries protocol 77, so stopping the unit flushes exactly them.
+carries route protocol 47, so stopping the unit flushes exactly them.
 
 ## License
 

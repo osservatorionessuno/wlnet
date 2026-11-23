@@ -5,7 +5,7 @@
 // routed-mode routes leave through the underlay interface, whose .network file
 // belongs to someone else. So every route is installed by one oneshot unit from
 // an `ip -6 -batch` file, tagged with the overlay route protocol, which is also
-// how the unit removes exactly its own routes (`ip -6 route flush proto 77`).
+// how the unit removes exactly its own routes (`ip -6 route flush proto 47`).
 //
 // Paths in the result are relative to the target root ("/").
 package render
