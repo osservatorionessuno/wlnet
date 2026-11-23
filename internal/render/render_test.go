@@ -325,3 +325,41 @@ func TestConntrackOnlyWhenNeeded(t *testing.T) {
 		t.Error("n1 has public egress: replies-only rule expected")
 	}
 }
+
+func TestExternalWireGuardFiles(t *testing.T) {
+	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Transport.Link = "wg0"
+	p, err := compile.Compile(d, f, "n1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := Files(p, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := files["etc/wlnet/wireguard.conf"]; ok {
+		t.Error("no wireguard.conf: the link is managed elsewhere")
+	}
+	contains(t, files, "etc/wlnet/apply",
+		"ip link del wlnwg 2>/dev/null || true",
+		`ip link show wg0 >/dev/null 2>&1 || { echo "apply: transport link wg0 does not exist" >&2; exit 1; }`,
+		"wg show wg0 allowed-ips",
+		`-v a="fdca:cf60:e073:3::/64"`,
+		"lacks overlay AllowedIPs")
+	// Read-only towards the external link.
+	lacks(t, files, "etc/wlnet/apply", "wg syncconf", "wg set", "ip link add wg0", "ip link del wg0")
+	// The check runs before any overlay address exists.
+	apply := string(files["etc/wlnet/apply"].Data)
+	if strings.Index(apply, "wg show wg0") > strings.Index(apply, "sync_addrs - wln0") {
+		t.Error("verification must precede the addresses")
+	}
+	contains(t, files, "etc/wlnet/routes.batch", "dev wg0 src fdca:cf60:e073:1::1 proto 47")
+	contains(t, files, "etc/wlnet/wlnet.nft", `iifname "wg0" ip6 saddr @peer_subnets accept`)
+}

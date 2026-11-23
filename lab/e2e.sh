@@ -3,7 +3,8 @@
 # wlnet in a fresh lab, and check transport, identity layer, namespaced
 # workloads and policy.
 #
-# Usage: lab/e2e.sh [routed|wireguard ...]     (default: both)
+# Usage: lab/e2e.sh [routed|wireguard|byo ...]  (default: all three; byo is
+#   wireguard over an existing link, wg0, set up as an operator would)
 #   KEEP=1 lab/e2e.sh wireguard                 leave the lab up afterwards
 #
 # Needs a subordinate uid/gid range (/etc/subuid, /etc/subgid): workloads run
@@ -74,16 +75,17 @@ run_transport() {
     fi
   done
 
-  if [[ $mode == wireguard ]]; then
+  local tl=wlnwg; [[ $mode == byo ]] && tl=wg0
+  if [[ $mode != routed ]]; then
     for n in "${NODES[@]}"; do
-      if lab exec "$n" -- wg show wlnwg latest-handshakes | awk '$2 == 0 { z = 1 } END { exit z }'; then
+      if lab exec "$n" -- wg show "$tl" latest-handshakes | awk '$2 == 0 { z = 1 } END { exit z }'; then
         pass "$n: handshake with every peer"
       else
         fail "$n: peer without handshake"
       fi
     done
     local mtu payload far
-    mtu="$(lab exec n1 -- ip -o link show wlnwg | grep -o 'mtu [0-9]*' | cut -d' ' -f2)"
+    mtu="$(lab exec n1 -- ip -o link show "$tl" | grep -o 'mtu [0-9]*' | cut -d' ' -f2)"
     payload=$(( mtu - 40 - 8 ))   # IPv6 header, ICMPv6 header
     far="$(addr_of n3)"
     if lab exec n1 -- ping -6 -c1 -W2 -M do -s "$payload" "$far" >/dev/null 2>&1 &&
@@ -138,7 +140,7 @@ run_transport() {
     e1="$(inechos n1)"
     [[ $e1 -gt $e0 ]] && echo delivered || echo dropped
   }
-  if [[ $mode == wireguard ]]; then
+  if [[ $mode != routed ]]; then
     [[ $(forge "$n2sub::f00") == dropped ]] &&
       pass "forged source of n2's /64 via eth0: dropped" ||
       fail "forged source of n2's /64 via eth0: delivered"
@@ -293,14 +295,46 @@ EOF
 
   local f
   for f in "$TMP"/l-*.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
+
+  if [[ $mode == byo ]]; then byo_checks; fi
+}
+
+# byo: the link belongs to the operator, and wlnet only verifies it.
+byo_checks() {
+  local out1="$TMP/byo/n1" out3="$TMP/byo/n3" pub3 err
+  if lab exec n1 -- ping -c1 -W2 10.99.0.12 >/dev/null 2>&1; then
+    pass "byo: the operator's own traffic on wg0 still flows"
+  else
+    fail "byo: the operator's IPv4 mesh on wg0 is broken"
+  fi
+
+  pub3="$(wg pubkey <"$TMP/n3.key")"
+  lab exec n1 -- wg set wg0 peer "$pub3" allowed-ips 10.99.0.13/32
+  if ! lab exec n1 -- env WLNET_ROOT="$out1" "$out1/etc/wlnet/apply" up 2>"$TMP/byo.err" &&
+     grep -q 'wg0 lacks overlay AllowedIPs.*n3:fdca:cf60:e073:3::/64' "$TMP/byo.err"; then
+    pass "byo: a peer without its node's /64 makes apply refuse, naming it"
+  else
+    fail "byo: missing AllowedIPs not caught: $(cat "$TMP/byo.err")"
+  fi
+  lab exec n1 -- wg set wg0 peer "$pub3" allowed-ips 10.99.0.13/32,fdca:cf60:e073:3::/64
+  lab exec n1 -- env WLNET_ROOT="$out1" "$out1/etc/wlnet/apply" up
+
+  lab exec n3 -- env WLNET_ROOT="$out3" "$out3/etc/wlnet/apply" down
+  if lab exec n3 -- wg show wg0 peers | grep -q . &&
+     lab exec n3 -- ping -c1 -W2 10.99.0.11 >/dev/null 2>&1 &&
+     ! lab exec n3 -- nft list table inet wlnet >/dev/null 2>&1; then
+    pass "byo: apply down removes the overlay and leaves wg0 and its peers"
+  else
+    fail "byo: apply down touched wg0"
+  fi
 }
 
 main() {
   local modes=("$@")
-  [[ ${#modes[@]} -gt 0 ]] || modes=(routed wireguard)
+  [[ ${#modes[@]} -gt 0 ]] || modes=(routed wireguard byo)
   local m t
   for m in "${modes[@]}"; do
-    [[ $m == routed || $m == wireguard ]] || { echo "e2e: unknown transport $m" >&2; exit 2; }
+    [[ $m == routed || $m == wireguard || $m == byo ]] || { echo "e2e: unknown transport $m" >&2; exit 2; }
   done
   overlay_preflight 2> >(sed 's/^/e2e: /' >&2) || exit 2
   TMP="$(overlay_tmpdir)" || exit 2

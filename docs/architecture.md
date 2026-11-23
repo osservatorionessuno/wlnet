@@ -111,6 +111,12 @@ set to its `/64`, "this source came from that machine" is a cryptographic
 fact. Routed mode has no equivalent, so it is for a private network where
 the machines are the only hosts, and the compiler warns about it.
 
+wlnet can use a WireGuard link managed by another tool. It then only
+reads the link, because `wg syncconf` on a shared device would delete
+peers wlnet does not know about. `apply` refuses to start until each
+peer's AllowedIPs carries its `/64`. A hub relaying for others vouches
+for them and could forge their addresses.
+
 ### Two attachment tiers
 
 | | `namespace`, `docker` | `process`, `rootless` |
@@ -239,6 +245,7 @@ with its line.
 | `overlay.domain` | the suffix of the names in the hosts file (`db.wln`) |
 | `transport.mode` | required: `wireguard` or `routed` |
 | `transport.mtu` | `0` (default) derives it from the underlay; else 1280 to 9000 |
+| `transport.link` | wireguard: an existing WireGuard interface to use instead of `wlnwg` |
 | `policy.mode` | `enforce` (default), `log` or `off` |
 | `nodes.<name>.index` | required: 1 to 65535, unique |
 | `nodes.<name>.policy` | overrides `policy.mode` on this node |
@@ -256,7 +263,7 @@ Node and workload names share one namespace of `a-z0-9-`.
 
 Per node, under `nodes:`, collected from each machine:
 `underlay` (where peers reach it),
-`interface`, `mtu`, in routed mode `underlay6` and
+`interface`, `mtu`, `link_mtu`, in routed mode `underlay6` and
 `gateway6`, `users` (uid of each workload user), with public egress
 `public_prefix` and `public_gateway`,
 `wireguard_public_key` and `wireguard_port` (default 51820).

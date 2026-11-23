@@ -170,7 +170,10 @@ type Route struct {
 }
 
 type WireGuard struct {
-	Link           string
+	Link string
+	// External means Link is managed elsewhere: wlnet only checks that
+	// each peer's AllowedIPs carry the peer's /64.
+	External       bool
 	ListenPort     int
 	PrivateKeyFile string
 	Peers          []Peer

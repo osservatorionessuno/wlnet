@@ -128,3 +128,22 @@ func TestPortsAndPolicy(t *testing.T) {
 		t.Fatalf("want node mode error, got %v", err)
 	}
 }
+
+func TestTransportLink(t *testing.T) {
+	for link, want := range map[string]string{
+		"wg0":   "",
+		"wlnwg": "starts with wln",
+		"a/b":   "not a valid interface name",
+	} {
+		_, err := load(t, strings.Replace(valid, "transport: { mode: wireguard }",
+			"transport: { mode: wireguard, link: "+link+" }", 1))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("link %q: want %q, got %v", link, want, err)
+		}
+	}
+	_, err := load(t, strings.Replace(valid, "transport: { mode: wireguard }",
+		"transport: { mode: routed, link: wg0 }", 1))
+	if err == nil || !strings.Contains(err.Error(), "only with mode wireguard") {
+		t.Errorf("routed with link: got %v", err)
+	}
+}

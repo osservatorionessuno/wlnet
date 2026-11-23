@@ -65,6 +65,10 @@ const (
 type Transport struct {
 	Mode Mode `yaml:"mode"`
 	MTU  int  `yaml:"mtu"` // 0 = auto: underlay MTU minus transport overhead
+	// Link (wireguard only) names an existing WireGuard device managed
+	// elsewhere. The overlay routes over it but never configures it, so the
+	// operator adds each node's /64 to that node's peer AllowedIPs.
+	Link string `yaml:"link"`
 }
 
 type Node struct {
@@ -176,6 +180,8 @@ type NodeFacts struct {
 	// Interface carries the underlay, e.g. eth0.
 	Interface string `yaml:"interface"`
 	MTU       int    `yaml:"mtu"` // underlay MTU; 0 = 1500
+	// LinkMTU is transport.link's MTU on this node; 0 = 1420, as wg-quick.
+	LinkMTU int `yaml:"link_mtu"`
 
 	// Routed mode only. An IPv6 route needs an IPv6 next hop, so the underlay
 	// segment must carry IPv6 (a link-local address is enough between nodes on
@@ -274,6 +280,16 @@ func (d *Declarations) Validate() error {
 	case ModeRouted, ModeWireGuard:
 	default:
 		add("transport.mode: %q, want %q or %q", d.Transport.Mode, ModeRouted, ModeWireGuard)
+	}
+	if l := d.Transport.Link; l != "" {
+		switch {
+		case d.Transport.Mode != ModeWireGuard:
+			add("transport.link: only with mode wireguard")
+		case strings.HasPrefix(l, "wln"):
+			add("transport.link: %q starts with wln, the prefix of links the overlay owns and removes", l)
+		case len(l) > 15 || strings.ContainsAny(l, " /"):
+			add("transport.link: %q is not a valid interface name", l)
+		}
 	}
 	if d.Transport.MTU != 0 && (d.Transport.MTU < 1280 || d.Transport.MTU > 9000) {
 		add("transport.mtu: %d out of range (1280, the IPv6 minimum, to 9000; or 0 for auto)", d.Transport.MTU)

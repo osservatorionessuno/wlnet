@@ -36,18 +36,24 @@ overlay_tmpdir() {
 # overlay_build <tmp>: build <tmp>/wlnet.
 overlay_build() { (cd "$ROOT" && go build -o "$1/wlnet" ./cmd/wlnet); }
 
-# overlay_lab_up <mode> <tmp>: compile testdata/lab in <mode> (wireguard: with
-# fresh keys) into <tmp>/<mode>/<node>, start a fresh lab and run each node's
-# apply script; routed: put every node's provider routes on the lab router.
-# Sets FACTS to the facts file used.
+# overlay_lab_up <mode> <tmp>: compile testdata/lab in <mode> (routed,
+# wireguard, or byo: wireguard over an existing link) into <tmp>/<mode>/<node>,
+# start a fresh lab and apply on each node. wireguard and byo get fresh
+# keys, byo first sets up wg0 as an operator would, and routed puts every
+# node's provider routes on the lab router. Sets FACTS.
 overlay_lab_up() {
   local mode="$1" tmp="$2" n out pub dst via
   local decl="$tmp/decl-$mode.yml"
   FACTS="$tmp/facts-$mode.yml"
 
-  sed -E "/^transport:/,/^$/ s/^(  mode: )[a-z]+/\\1$mode/" "$ROOT/testdata/lab/decl.yml" >"$decl"
+  if [[ $mode == byo ]]; then
+    sed -E "/^transport:/,/^$/ s/^(  mode: )[a-z]+(.*)$/\\1wireguard\\2\\n  link: wg0/" \
+      "$ROOT/testdata/lab/decl.yml" >"$decl"
+  else
+    sed -E "/^transport:/,/^$/ s/^(  mode: )[a-z]+/\\1$mode/" "$ROOT/testdata/lab/decl.yml" >"$decl"
+  fi
   cp "$ROOT/testdata/lab/facts.yml" "$FACTS"
-  if [[ $mode == wireguard ]]; then
+  if [[ $mode != routed ]]; then
     for n in "${NODES[@]}"; do
       (umask 077; wg genkey >"$tmp/$n.key")
       pub="$(wg pubkey <"$tmp/$n.key")"
@@ -63,12 +69,35 @@ overlay_lab_up() {
   lab down >/dev/null 2>&1 || true
   LAB_QUIET=1 lab up split >/dev/null 2>&1
 
+  if [[ $mode == byo ]]; then byo_link_up "$tmp" "$mode" || return 1; fi
   overlay_apply "$tmp" "$mode" "${NODES[@]}" || return 1
   if [[ $mode == routed ]]; then
     cat "$tmp"/routed/*/etc/wlnet/provider-routes.txt 2>/dev/null | grep -v '^#' |
       awk '{ print $1, $3 }' | sort -u |
       while read -r dst via; do lab exec router -- ip -6 route replace "$dst" via "$via"; done
   fi
+}
+
+# byo_link_up <tmp> <mode>: the operator's own WireGuard mesh on wg0. Node
+# nK is 10.99.0.1K, and each peer's AllowedIPs also carry its overlay /64,
+# as an operator adopting the overlay would add them.
+byo_link_up() {
+  local tmp="$1" mode="$2" n m k j sub underlay pub
+  for n in "${NODES[@]}"; do
+    k="${n#n}"
+    lab exec "$n" -- sh -c "ip link add wg0 type wireguard &&
+      wg set wg0 private-key $tmp/$n.key listen-port 51820 &&
+      ip addr add 10.99.0.1$k/24 dev wg0 && ip link set wg0 mtu 1420 up" || return 1
+    for m in "${NODES[@]}"; do
+      [[ $m == "$n" ]] && continue
+      j="${m#n}"
+      pub="$(wg pubkey <"$tmp/$m.key")"
+      sub="$(overlay_addr "$tmp" "$mode" "$m")"; sub="${sub%::1}::/64"
+      underlay="$(awk -v node="  $m:" '$0 == node { f = 1 } f && /underlay:/ { sub(/\/.*/, "", $2); print $2; exit }' "$FACTS")"
+      lab exec "$n" -- wg set wg0 peer "$pub" endpoint "$underlay:51820" \
+        allowed-ips "10.99.0.1$j/32,$sub" || return 1
+    done
+  done
 }
 
 # overlay_compile <tmp> <mode> <decl> <facts> <out-tag> <node...>: compile into

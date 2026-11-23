@@ -37,7 +37,7 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 	}
 
 	put("etc/wlnet/wlnet.nft", nftables(p), 0o644)
-	if p.WireGuard != nil {
+	if p.WireGuard != nil && !p.WireGuard.External {
 		put("etc/wlnet/wireguard.conf", wireguardConf(p.WireGuard), 0o600)
 	}
 	put("etc/wlnet/routes.batch", routesBatch(p), 0o644)
@@ -388,7 +388,29 @@ up() {
 	ip link set %[5]s up
 	ip -6 addr flush dev %[5]s scope link
 `, p.Node, plan.RouteProtocol, strings.Join(nsNames, " "), plan.NamespacePrefix, plan.DummyLink)
-	if p.WireGuard != nil {
+	switch {
+	case p.WireGuard != nil && p.WireGuard.External:
+		fmt.Fprintf(&b, "\tip link del %s 2>/dev/null || true\n", plan.WireGuardLink)
+		fmt.Fprintf(&b, `	# Transport: %[1]s, managed outside the overlay and never changed here.
+	# Each peer's AllowedIPs must carry its node's /64, or its traffic would be
+	# dropped or routed to the wrong peer.
+	ip link show %[1]s >/dev/null 2>&1 || { echo "apply: transport link %[1]s does not exist" >&2; exit 1; }
+	allowed=$(wg show %[1]s allowed-ips)
+	missing=""
+`, p.WireGuard.Link)
+		for _, peer := range p.WireGuard.Peers {
+			for _, a := range peer.AllowedIPs {
+				fmt.Fprintf(&b, "\techo \"$allowed\" | awk -v k=%q -v a=%q '$1 == k { for (i = 2; i <= NF; i++) if ($i == a) f = 1 } END { exit !f }' ||\n"+
+					"\t\tmissing=\"$missing %s:%s\"\n", peer.PublicKey, a.String(), peer.Node, a)
+			}
+		}
+		fmt.Fprintf(&b, `	if [ -n "$missing" ]; then
+		echo "apply: %[1]s lacks overlay AllowedIPs (node:prefix):$missing" >&2
+		echo "apply: add them to those peers in the configuration that manages %[1]s" >&2
+		exit 1
+	fi
+`, p.WireGuard.Link)
+	case p.WireGuard != nil:
 		fmt.Fprintf(&b, `	ip link show %[1]s >/dev/null 2>&1 || ip link add %[1]s type wireguard
 	ip link set %[1]s mtu %[2]d
 	# syncconf, not setconf: setconf drops peers' sessions, cutting traffic
@@ -397,7 +419,7 @@ up() {
 	wg set %[1]s private-key "$D/wireguard.key"
 	ip link set %[1]s up
 `, plan.WireGuardLink, p.MTU)
-	} else {
+	default:
 		fmt.Fprintf(&b, "\tip link del %s 2>/dev/null || true\n", plan.WireGuardLink)
 	}
 

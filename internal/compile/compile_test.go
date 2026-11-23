@@ -559,3 +559,43 @@ func TestRootlessUserRule(t *testing.T) {
 		t.Fatalf("rootless app with public egress: rules %v", got)
 	}
 }
+
+func TestExternalWireGuardLink(t *testing.T) {
+	d, f := lab(t)
+	d.Transport.Link = "wg0"
+	// The external link knows its own endpoints: no underlay fact needed.
+	setFacts(f, "n2", func(nf *decl.NodeFacts) { nf.Underlay = netip.Prefix{} })
+	p := mustCompile(t, d, f, "n1")
+
+	if p.WireGuard == nil || !p.WireGuard.External || p.WireGuard.Link != "wg0" {
+		t.Fatalf("wireguard: %+v", p.WireGuard)
+	}
+	for _, l := range p.Links {
+		if l.Name == plan.WireGuardLink {
+			t.Fatal("no wlnet-owned WireGuard device with an external link")
+		}
+	}
+	if p.Identity.TransportLink != "wg0" || p.MTU != 1420 {
+		t.Fatalf("transport link %q, mtu %d", p.Identity.TransportLink, p.MTU)
+	}
+	for _, r := range p.Routes {
+		if r.Dst.Bits() == 64 && r.Dev != "wg0" {
+			t.Fatalf("route %+v", r)
+		}
+	}
+	// Each peer must carry its node's /64, which apply verifies.
+	n3 := p.WireGuard.Peers[1]
+	if n3.Node != "n3" || n3.PublicKey != f.Nodes["n3"].WireGuardPublicKey ||
+		len(n3.AllowedIPs) != 1 || n3.AllowedIPs[0] != pfx("fdca:cf60:e073:3::/64") {
+		t.Fatalf("peer n3: %+v", n3)
+	}
+
+	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.LinkMTU = 1380 })
+	if p := mustCompile(t, d, f, "n1"); p.MTU != 1380 {
+		t.Fatalf("link_mtu: %d", p.MTU)
+	}
+	// Peer keys are still required, since they identify the peers to verify.
+	setFacts(f, "n3", func(nf *decl.NodeFacts) { nf.WireGuardPublicKey = "" })
+	_, err := Compile(d, f, "n1")
+	wantErr(t, err, "n3.wireguard_public_key: missing")
+}

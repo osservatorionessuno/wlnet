@@ -24,6 +24,7 @@ import (
 const (
 	defaultUnderlayMTU   = 1500
 	defaultWireGuardPort = 51820
+	defaultLinkMTU       = 1420 // wg-quick's default, for an external link
 	// WireGuard overhead is the outer IP header, UDP (8) and WireGuard's
 	// header and tag (32).
 	wireGuardOverhead4 = 20 + 8 + 32
@@ -55,7 +56,8 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			add("facts: node %s missing", n)
 			continue
 		}
-		if !nf.Underlay.IsValid() {
+		// An external WireGuard link knows its own endpoints.
+		if !nf.Underlay.IsValid() && (routed || d.Transport.Link == "") {
 			add("facts.nodes.%s.underlay: missing or invalid", n)
 		}
 		if nf.Interface == "" {
@@ -160,30 +162,41 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			}
 		}
 		p.MTU = orDefault(self.MTU, defaultUnderlayMTU) - overhead
-		if d.Transport.MTU != 0 {
-			p.MTU = d.Transport.MTU
-		}
-		p.Links = append(p.Links, plan.Link{Name: plan.WireGuardLink, Kind: "wireguard", MTU: p.MTU})
 		wg := &plan.WireGuard{
 			Link:           plan.WireGuardLink,
 			ListenPort:     orDefault(self.WireGuardPort, defaultWireGuardPort),
 			PrivateKeyFile: PrivateKeyFile,
+		}
+		if l := d.Transport.Link; l != "" {
+			p.MTU = orDefault(self.LinkMTU, defaultLinkMTU)
+			wg = &plan.WireGuard{Link: l, External: true}
+		} else {
+			p.Links = append(p.Links, plan.Link{Name: plan.WireGuardLink, Kind: "wireguard"})
+		}
+		if d.Transport.MTU != 0 {
+			p.MTU = d.Transport.MTU
+		}
+		if !wg.External {
+			p.Links[len(p.Links)-1].MTU = p.MTU
 		}
 		for _, peer := range decl.SortedKeys(d.Nodes) {
 			if peer == node {
 				continue
 			}
 			pf := f.Nodes[peer]
-			wg.Peers = append(wg.Peers, plan.Peer{
+			pe := plan.Peer{
 				Node:      peer,
 				PublicKey: pf.WireGuardPublicKey,
-				Endpoint: netip.AddrPortFrom(pf.Underlay.Addr(),
-					uint16(orDefault(pf.WireGuardPort, defaultWireGuardPort))),
 				// Cryptokey routing: the peer may only send from its /64.
 				AllowedIPs: []netip.Prefix{subnets[peer]},
-			})
+			}
+			if !wg.External {
+				pe.Endpoint = netip.AddrPortFrom(pf.Underlay.Addr(),
+					uint16(orDefault(pf.WireGuardPort, defaultWireGuardPort)))
+			}
+			wg.Peers = append(wg.Peers, pe)
 			p.Routes = append(p.Routes, plan.Route{
-				Dst: subnets[peer], Dev: plan.WireGuardLink, Src: p.NodeAddress,
+				Dst: subnets[peer], Dev: wg.Link, Src: p.NodeAddress,
 				Protocol: plan.RouteProtocol, Comment: peer,
 			})
 		}
@@ -262,9 +275,11 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		}
 	}
 
-	id := plan.Identity{OverlayPrefix: d.Overlay.Prefix, TransportLink: plan.WireGuardLink}
+	id := plan.Identity{OverlayPrefix: d.Overlay.Prefix}
 	if routed {
 		id.TransportLink = self.Interface
+	} else {
+		id.TransportLink = p.WireGuard.Link
 	}
 	for _, peer := range decl.SortedKeys(d.Nodes) {
 		if peer != node {
