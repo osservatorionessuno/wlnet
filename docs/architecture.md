@@ -6,8 +6,8 @@ Every key, command and name is [listed below](#inputs-commands-and-files).
 ## Goals and non-goals
 
 wlnet is a private IPv6 network for a handful of Linux machines running a
-fixed set of workloads: Docker containers, other containers in network
-namespaces, rootless Podman containers and plain processes. Every workload has
+fixed set of workloads: Docker containers, services and containers in
+network namespaces, and plain processes. Every workload has
 its own address, that address is its identity, and policy is a list of
 flows between workloads, checked on both ends. The machine side is a
 generated POSIX shell script that needs only `ip`, `nft` and `wg`, with
@@ -15,7 +15,8 @@ no dependency on a particular service manager.
 
 It is a compiler, not a control plane. Nodes never talk to each other
 about the network, and there is no scheduler, no L7 policy, no mTLS and
-no sidecars. It is not meant for workloads that churn every minute.
+no sidecars. It is not meant for workloads that churn every minute, and
+it does not start or restart them.
 
 ## Four layers
 
@@ -115,7 +116,7 @@ the machines are the only hosts, and the compiler warns about it.
 | | `namespace`, `docker` | `process`, `rootless` |
 |---|---|---|
 | identity rests on | the host end of the veth | the uid that created the socket |
-| outgoing source | source selection inside the namespace | a per-user routing rule |
+| outgoing source | source selection inside the namespace | a per-user routing rule, or pasta's `--outbound` |
 | traffic | forwarded | local; `rootless` through pasta |
 
 A namespaced workload's identity is the interface its packets arrive on,
@@ -130,15 +131,14 @@ A `process` workload is for what must share the host's network, such as
 a reverse proxy on a public address. A `rootless` workload is a rootless
 Podman container, whose pasta re-originates its connections as the
 user's own sockets. Their identity is weaker, because on the same machine
-it rests on the uid rather than the address. Both get their outgoing
-source from the per-user routing rule. pasta's `--outbound` cannot replace
-it, because it binds every IPv6 socket to one address and so cannot pick
-the public egress address for the internet.
+it rests on the uid rather than the address. A `rootless` workload gets
+its source from pasta's `--outbound`, with no routing rule, unless it
+also has a public egress address, which one bound source cannot cover.
 
 ### Docker needs a holder
 
-Rootful Podman, containerd tools and `ip netns exec` can join a namespace
-by path. For them (`kind: namespace`), `apply up` creates the
+Podman, containerd tools and systemd (`NetworkNamespacePath=`) can join a
+namespace by path. For them (`kind: namespace`), `apply up` creates the
 namespace and wires it. It is a bind mount with no process in it, so it
 cannot crash, exists before any runtime starts and outlives container
 restarts.
@@ -148,9 +148,8 @@ Docker can only join another container's namespace, and a container with
 workload's namespace belongs to a holder container `wln-<name>-ns`, run
 with `--network none`, the pattern of a Kubernetes pause container or a
 Nomad group, and the app joins it with `--network container:`. Wiring the
-holder each time it starts, and restarting the app containers labelled
-with it so they join its new namespace, needs a watcher on Docker's event
-stream, which is planned. For a `docker` workload the compiler renders the
+holder each time it starts needs a watcher on Docker's event stream,
+which is planned. For a `docker` workload the compiler renders the
 anti-spoofing rule only.
 
 ### The identity layer
@@ -212,15 +211,20 @@ names.
 ## Performance
 
 In the lab, two machines on veth pairs on one CPU-bound laptop, the
-identity filter costs about 20 to 25 percent of throughput and of
-request/response rate against no filter. Adding 100 workloads per machine
-changes little, because bindings live in hashed sets. `lab/bench.sh`
-reproduces the measurements.
+identity layer and policy cost about 20 to 30 percent of throughput
+against no filter, and about 35 percent of new connections per second in
+routed mode. Adding 100 workloads and flows per machine changes little,
+because bindings and flows live in hashed sets. Connection tracking is
+the largest single cost, so only policy and public egress addresses turn
+it on. Per-user routing
+rules are the one cost that grows linearly. `lab/bench.sh` reproduces the
+measurements.
 
-There is no fast path for established connections. Skipping the
-reverse-path check after a connection's first packet gains 2 to 3 points
-in routed mode and nothing with WireGuard, and would let through a forged
-packet that matches an existing connection.
+There is no nftables flowtable. In routed mode it makes forwarded
+traffic faster than no filter at all, but with WireGuard it costs about
+14 more points of throughput. It helps only namespaced workloads, must
+list every veth, including those created after the ruleset loads, and
+its offloaded packets bypass wlnet's counters and chains.
 
 ## Inputs, commands and files
 
