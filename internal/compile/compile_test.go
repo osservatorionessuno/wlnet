@@ -383,3 +383,12 @@ func TestPublicGatewayFact(t *testing.T) {
 	_, err := Compile(d, f, "n1")
 	wantErr(t, err, "n1.public_gateway: missing")
 }
+
+// A wildcard on the workload veth prefix must never match another owned link.
+func TestWorkloadLinkPrefixIsUnique(t *testing.T) {
+	for _, l := range []string{plan.DummyLink, plan.WireGuardLink} {
+		if strings.HasPrefix(l, plan.WorkloadLinkPrefix) {
+			t.Fatalf("link %s starts with the workload veth prefix %s", l, plan.WorkloadLinkPrefix)
+		}
+	}
+}

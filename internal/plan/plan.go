@@ -29,8 +29,10 @@ const (
 	DummyLink     = LinkPrefix + "0"  // holds node and process/rootless workload addresses (ULA and public)
 	WireGuardLink = LinkPrefix + "wg" // wireguard transport
 	// WorkloadLinkPrefix + 8 hex digits of the workload's interface ID: the
-	// host side of a namespaced workload's veth.
-	WorkloadLinkPrefix = LinkPrefix + "w"
+	// host side of a namespaced workload's veth. No other owned link may
+	// start with it, so "wlnv*" matches workload veths and nothing else
+	// (an "wlnw" prefix once matched the WireGuard link "wlnwg" too).
+	WorkloadLinkPrefix = LinkPrefix + "v"
 )
 
 // UserTableBase is the first per-user routing table and rule ID on a

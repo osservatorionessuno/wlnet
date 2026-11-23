@@ -154,9 +154,20 @@ func TestIdentityFilter(t *testing.T) {
 		`ip6 daddr fdca:cf60:e073::/48 iifname "wlnwg" ip6 saddr @peer_subnets accept`,
 		`ip6 daddr fdca:cf60:e073::/48 counter name "entry_drops" drop`,
 		"ip6 daddr @public_addrs ct state established,related accept",
-		`oifname != "lo" ip6 saddr { `+web+", "+webP+` } meta skuid != 1001 counter name "spoof_drops" drop`,
-		`oifname != "lo" ip6 saddr `+app+` meta skuid != 1002 counter name "spoof_drops" drop`,
+		// Anti-spoofing: one set lookup per direction, whatever the count.
+		`oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop`,
+		`iifname @local_workload_links iifname . ip6 saddr != @link_addrs counter name "spoof_drops" drop`,
+		// Link-local from a veth: neighbor discovery passes, and the rest
+		// is dropped uncounted, since router solicitations are not spoofing.
+		`iifname @local_workload_links ip6 saddr fe80::/10 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept`,
+		`iifname @local_workload_links ip6 saddr { ::, fe80::/10 } drop`,
+		web+" . 1001 comment \"web\"",
+		webP+" . 1001 comment \"web\"",
+		app+" . 1002 comment \"app\"",
 	)
+	if n := strings.Count(string(files[nft].Data), "meta skuid !="); n != 1 {
+		t.Errorf("%d skuid rules, want exactly 1 (set lookup)", n)
+	}
 	// The reverse-path check comes before any accept.
 	s := string(files[nft].Data)
 	if strings.Index(s, "fib saddr") > strings.Index(s, `iifname "lo" accept`) {
@@ -168,7 +179,7 @@ func TestIdentityFilter(t *testing.T) {
 
 func TestDockerWorkloadLink(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n2")
-	contains(t, files, "etc/wlnet/wlnet.nft", `iifname "wlnw`, `counter name "spoof_drops" drop`)
+	contains(t, files, "etc/wlnet/wlnet.nft", `"wlnv`, `" . fdca:cf60:e073:2:`, `comment "db"`)
 	// db's address lives in its namespace, not on wln0, and it gets no user rule.
 	lacks(t, files, "etc/wlnet/addresses.batch", "workload db")
 	lacks(t, files, "etc/wlnet/rules.batch", "uidrange")

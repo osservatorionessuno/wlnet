@@ -82,30 +82,53 @@ delete table inet wlnet
 table inet wlnet {
 `)
 	fmt.Fprintf(&b, "\tset peer_subnets {\n\t\ttype ipv6_addr; flags interval;\n%s\t}\n", elements(prefixes(id.PeerSubnets)))
-	var links []string
+	fmt.Fprintf(&b, "\tset public_addrs {\n\t\ttype ipv6_addr;\n%s\t}\n", elements(addrs(id.PublicAddrs)))
+
+	// Anti-spoofing uses set lookups, so one rule per direction covers any
+	// number of workloads.
+	var links, linkAddrs, userAddrs, owners []element
 	for _, s := range id.LinkSpoof {
-		links = append(links, `"`+s.Link+`"`)
+		links = append(links, element{fmt.Sprintf("%q", s.Link), s.Workload})
+		for _, a := range s.Addrs {
+			linkAddrs = append(linkAddrs, element{fmt.Sprintf("%q . %s", s.Link, a), s.Workload})
+		}
 	}
-	fmt.Fprintf(&b, "\tset local_workload_links {\n\t\ttype ifname;\n%s\t}\n", elements(links))
-	fmt.Fprintf(&b, "\tset public_addrs {\n\t\ttype ipv6_addr;\n%s\t}\n\n", elements(addrs(id.PublicAddrs)))
+	for _, s := range id.UserSpoof {
+		for _, a := range s.Addrs {
+			userAddrs = append(userAddrs, element{a.String(), s.Workload})
+			owners = append(owners, element{fmt.Sprintf("%s . %d", a, s.UID), s.Workload})
+		}
+	}
+	setBlock(&b, "local_workload_links", "type ifname", links)
+	setBlock(&b, "link_addrs", "typeof iifname . ip6 saddr", linkAddrs)
+	setBlock(&b, "workload_addrs", "type ipv6_addr", userAddrs)
+	setBlock(&b, "addr_owner", "typeof ip6 saddr . meta skuid", owners)
+	b.WriteString("\n")
 
 	for _, c := range []string{"rpf_drops", "spoof_drops", "entry_drops", "public_drops"} {
 		fmt.Fprintf(&b, "\tcounter %s {}\n", c)
 	}
 
-	o := id.OverlayPrefix
 	fmt.Fprintf(&b, `
 	chain entry {
 		type filter hook prerouting priority -150; policy accept;
 
+		# Link-local from a workload's veth is never forwarded, so it
+		# impersonates nobody: neighbor discovery passes (the kernel's
+		# reachability probes use the link-local source), the rest (router
+		# solicitations, listener reports) is dropped without counting it
+		# as spoofing, which it is not.
+		iifname @local_workload_links ip6 saddr fe80::/10 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
+		iifname @local_workload_links ip6 saddr { ::, fe80::/10 } drop
+
+		# namespaced workloads: only their own addresses from their veth.
+		# Before the reverse-path check, which would drop most of these too:
+		# spoof_drops counts what a local workload sent that is not its own.
+		iifname @local_workload_links iifname . ip6 saddr != @link_addrs counter name "spoof_drops" drop
+
 		# overlay sources: the reply must leave where the packet came in
 		ip6 saddr %[1]s iifname != "lo" fib saddr . iif oif missing counter name "rpf_drops" drop
-`, o)
-	for _, s := range id.LinkSpoof {
-		fmt.Fprintf(&b, "\t\t# %s: only its own addresses from its veth\n", s.Workload)
-		fmt.Fprintf(&b, "\t\tiifname %q ip6 saddr != %s counter name \"spoof_drops\" drop\n", s.Link, set(addrs(s.Addrs)))
-	}
-	fmt.Fprintf(&b, `
+
 		# the overlay is reachable only through the overlay
 		ip6 daddr %[1]s iifname "lo" accept
 		ip6 daddr %[1]s iifname @local_workload_links accept
@@ -119,14 +142,33 @@ table inet wlnet {
 
 	chain spoof {
 		type filter hook output priority -150; policy accept;
-`, o, id.TransportLink)
-	for _, s := range id.UserSpoof {
-		fmt.Fprintf(&b, "\t\t# %s\n", s.Workload)
-		fmt.Fprintf(&b, "\t\toifname != \"lo\" ip6 saddr %s meta skuid != %d counter name \"spoof_drops\" drop\n",
-			set(addrs(s.Addrs)), s.UID)
+
+		# process/rootless workloads: their addresses leave the node only from their uid
+		oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop
 	}
-	b.WriteString("\t}\n}\n")
+}
+`, id.OverlayPrefix, id.TransportLink)
 	return &b
+}
+
+// element is a set element and the workload it belongs to, rendered as
+// its nft comment.
+type element struct{ value, workload string }
+
+func setBlock(b *strings.Builder, name, typ string, elems []element) {
+	fmt.Fprintf(b, "\tset %s {\n\t\t%s;\n", name, typ)
+	if len(elems) > 0 {
+		b.WriteString("\t\telements = {\n")
+		for i, e := range elems {
+			sep := ","
+			if i == len(elems)-1 {
+				sep = ""
+			}
+			fmt.Fprintf(b, "\t\t\t%s comment %q%s\n", e.value, e.workload, sep)
+		}
+		b.WriteString("\t\t}\n")
+	}
+	b.WriteString("\t}\n")
 }
 
 func elements(items []string) string {
@@ -134,13 +176,6 @@ func elements(items []string) string {
 		return ""
 	}
 	return "\t\telements = { " + strings.Join(items, ", ") + " }\n"
-}
-
-func set(items []string) string {
-	if len(items) == 1 {
-		return items[0]
-	}
-	return "{ " + strings.Join(items, ", ") + " }"
 }
 
 func prefixes(ps []netip.Prefix) []string {
