@@ -135,9 +135,11 @@ type Source string
 const SourceBound Source = "bound"
 
 type Workload struct {
-	Node string `yaml:"node"`
-	Kind Kind   `yaml:"kind"`
-	User string `yaml:"user"` // process: the identity the address is bound to
+	// Node is one node, a list, or "*" for every declared node. A list or
+	// "*" declares one instance per node, named <workload>.<node>.
+	Node NodeSelector `yaml:"node"`
+	Kind Kind         `yaml:"kind"`
+	User string       `yaml:"user"` // process: the identity the address is bound to
 	// Source (process only): "bound" when something else makes the workload's
 	// connections leave from its ULA (pasta --outbound, the application's own
 	// bind setting), so it needs no per-user routing rule. Unset: the overlay
@@ -160,6 +162,54 @@ type Workload struct {
 type Flow struct {
 	From StringList `yaml:"from"`
 	To   StringList `yaml:"to"`
+}
+
+// NodeSelector is a workload's node: a name, a list of names, or "*".
+type NodeSelector struct {
+	names []string
+	multi bool // declared as a list or "*": instances are named per node
+}
+
+// On selects a single node.
+func On(node string) NodeSelector { return NodeSelector{names: []string{node}} }
+
+// OnEach selects several nodes ("*" for every declared one).
+func OnEach(nodes ...string) NodeSelector { return NodeSelector{names: nodes, multi: true} }
+
+func (s *NodeSelector) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode && n.Value != "*" {
+		*s = On(n.Value)
+		return nil
+	}
+	if n.Kind == yaml.ScalarNode {
+		*s = OnEach("*")
+		return nil
+	}
+	var names []string
+	if err := n.Decode(&names); err != nil {
+		return err
+	}
+	*s = OnEach(names...)
+	return nil
+}
+
+// Multi reports whether the workload has one instance per node, named
+// <workload>.<node>.
+func (s NodeSelector) Multi() bool { return s.multi }
+
+// Nodes returns the selected nodes among d's, sorted.
+func (s NodeSelector) Nodes(d *Declarations) []string {
+	if s.multi && len(s.names) == 1 && s.names[0] == "*" {
+		return SortedKeys(d.Nodes)
+	}
+	out := slices.Clone(s.names)
+	slices.Sort(out)
+	return out
+}
+
+// Has reports whether the workload has an instance on node.
+func (s NodeSelector) Has(d *Declarations, node string) bool {
+	return slices.Contains(s.Nodes(d), node)
 }
 
 // StringList accepts a scalar or a sequence.
@@ -329,8 +379,25 @@ func (d *Declarations) Validate() error {
 		if _, clash := d.Nodes[name]; clash {
 			add("%s: name clashes with a node (they share the overlay's name space)", where)
 		}
-		if _, ok := d.Nodes[w.Node]; !ok {
-			add("%s: node %q not declared", where, w.Node)
+		seen := map[string]bool{}
+		switch {
+		case len(w.Node.names) == 0:
+			add("%s: node missing", where)
+		case w.Node.multi && slices.Contains(w.Node.names, "*") && len(w.Node.names) > 1:
+			add("%s.node: \"*\" is every node; it cannot be combined with names", where)
+		default:
+			for _, n := range w.Node.Nodes(d) {
+				if _, ok := d.Nodes[n]; !ok {
+					add("%s: node %q not declared", where, n)
+				}
+				if seen[n] {
+					add("%s.node: %q listed twice", where, n)
+				}
+				seen[n] = true
+			}
+		}
+		if w.Address.IsValid() && w.Node.multi {
+			add("%s.address: a pin names one node's address; not with a list of nodes or \"*\"", where)
 		}
 		switch w.Kind {
 		case KindProcess:

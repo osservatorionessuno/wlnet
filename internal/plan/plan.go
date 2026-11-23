@@ -192,7 +192,9 @@ type Peer struct {
 }
 
 type Workload struct {
-	Name    string
+	Name    string // the declared workload; one instance per node
+	Node    string
+	Host    string // name in the hosts file: Name, or Name.Node for a multi-node workload
 	Kind    decl.Kind
 	Address netip.Addr // ULA: identity, overlay traffic
 	Pinned  bool

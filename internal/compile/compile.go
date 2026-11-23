@@ -308,16 +308,19 @@ func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Work
 		return pol
 	}
 
-	byName := map[string]plan.Workload{}
-	for _, ws := range all {
-		for _, w := range ws {
-			byName[w.Name] = w
+	// Every instance of each workload. Only this node's carry uids and links.
+	instances := map[string][]plan.Workload{}
+	for _, n := range decl.SortedKeys(all) {
+		if n == node {
+			continue
+		}
+		for _, w := range all[n] {
+			instances[w.Name] = append(instances[w.Name], w)
 		}
 	}
-	for _, w := range local { // carries this node's uids and links
-		byName[w.Name] = w
+	for _, w := range local {
+		instances[w.Name] = append(instances[w.Name], w)
 	}
-	nodeOf := func(name string) string { return d.Workloads[name].Node }
 
 	seen := map[plan.Flow]bool{}
 	addFlow := func(list *[]plan.Flow, f plan.Flow) {
@@ -330,31 +333,36 @@ func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Work
 	}
 	for _, f := range d.Flows {
 		for _, srcName := range f.From {
-			src := byName[srcName]
 			for _, to := range f.To {
 				dstName, portName, _ := strings.Cut(to, ":")
-				dst := byName[dstName]
 				var names []string
 				if portName != "" {
 					names = []string{portName}
 				} else {
 					names = decl.SortedKeys(d.Workloads[dstName].Ports)
 				}
-				for _, pn := range names {
-					port := d.Workloads[dstName].Ports[pn]
-					comment := fmt.Sprintf("%s -> %s:%s", srcName, dstName, pn)
-					el := plan.Flow{Src: src.Address, Dst: dst.Address, Proto: port.Proto, Port: port.Port, Comment: comment}
-					if nodeOf(dstName) == node {
-						addFlow(&pol.Flows, el) // receiver side
-					}
-					if nodeOf(srcName) == node {
-						switch src.Kind {
-						case decl.KindProcess:
-							u := el
-							u.Src, u.UID = netip.Addr{}, src.UID
-							addFlow(&pol.UIDFlows, u) // sender side, by socket owner
-						default:
-							addFlow(&pol.Flows, el) // sender side, by (veth-bound) address
+				for _, src := range instances[srcName] {
+					for _, dst := range instances[dstName] {
+						if src.Node != node && dst.Node != node {
+							continue
+						}
+						for _, pn := range names {
+							port := d.Workloads[dstName].Ports[pn]
+							comment := fmt.Sprintf("%s -> %s:%s", src.Host, dst.Host, pn)
+							el := plan.Flow{Src: src.Address, Dst: dst.Address, Proto: port.Proto, Port: port.Port, Comment: comment}
+							if dst.Node == node {
+								addFlow(&pol.Flows, el)
+							}
+							if src.Node == node {
+								switch src.Kind {
+								case decl.KindProcess:
+									u := el
+									u.Src, u.UID = netip.Addr{}, src.UID
+									addFlow(&pol.UIDFlows, u)
+								default:
+									addFlow(&pol.Flows, el)
+								}
+							}
 						}
 					}
 				}
@@ -416,8 +424,12 @@ func allocate(d *decl.Declarations, subnets map[string]netip.Prefix) (map[string
 		used := map[netip.Addr]string{withIID(subnet, 1): "the node"}
 		for _, name := range decl.SortedKeys(d.Workloads) {
 			w := d.Workloads[name]
-			if w.Node != node {
+			if !w.Node.Has(d, node) {
 				continue
+			}
+			host := name
+			if w.Node.Multi() {
+				host = name + "." + node
 			}
 			a, pinned := w.Address, w.Address.IsValid()
 			if pinned {
@@ -441,8 +453,8 @@ func allocate(d *decl.Declarations, subnets map[string]netip.Prefix) (map[string
 			}
 			used[a] = "workload " + name
 
-			pw := plan.Workload{Name: name, Kind: w.Kind, Address: a, Pinned: pinned, User: w.User, Source: w.Source,
-				Ports: map[string]decl.Port{}}
+			pw := plan.Workload{Name: name, Node: node, Host: host, Kind: w.Kind, Address: a, Pinned: pinned,
+				User: w.User, Source: w.Source, Ports: map[string]decl.Port{}}
 			for k, v := range w.Ports {
 				pw.Ports[k] = v
 			}
@@ -455,40 +467,38 @@ func allocate(d *decl.Declarations, subnets map[string]netip.Prefix) (map[string
 
 // Hosts maps every node and workload name to its overlay address.
 func Hosts(d *decl.Declarations) (map[string]netip.Addr, error) {
-	nodes, workloads, err := Addresses(d)
+	subnets := nodeSubnets(d)
+	all, err := allocate(d, subnets)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]netip.Addr{}
-	for n, a := range nodes {
-		out[n] = a
-	}
-	for n, w := range workloads {
-		out[n] = w.Address
+	for node, subnet := range subnets {
+		out[node] = withIID(subnet, 1)
+		for _, w := range all[node] {
+			out[w.Host] = w.Address
+		}
 	}
 	return out, nil
 }
 
-// WorkloadAddress: a workload's node and address, as Addresses reports them.
-type WorkloadAddress struct {
-	Node    string     `json:"node"`
-	Address netip.Addr `json:"address"`
-}
-
-// Addresses computes every node's and workload's overlay address from the
-// declarations alone.
-func Addresses(d *decl.Declarations) (map[string]netip.Addr, map[string]WorkloadAddress, error) {
+// Addresses computes every node's address, and every workload's on each of
+// its nodes, from the declarations alone.
+func Addresses(d *decl.Declarations) (map[string]netip.Addr, map[string]map[string]netip.Addr, error) {
 	subnets := nodeSubnets(d)
 	all, err := allocate(d, subnets)
 	if err != nil {
 		return nil, nil, err
 	}
 	nodes := map[string]netip.Addr{}
-	workloads := map[string]WorkloadAddress{}
+	workloads := map[string]map[string]netip.Addr{}
 	for node, subnet := range subnets {
 		nodes[node] = withIID(subnet, 1)
 		for _, w := range all[node] {
-			workloads[w.Name] = WorkloadAddress{Node: node, Address: w.Address}
+			if workloads[w.Name] == nil {
+				workloads[w.Name] = map[string]netip.Addr{}
+			}
+			workloads[w.Name][node] = w.Address
 		}
 	}
 	return nodes, workloads, nil

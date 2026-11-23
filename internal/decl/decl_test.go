@@ -194,3 +194,39 @@ func TestNoPublicEgress(t *testing.T) {
 		t.Errorf("public_prefix: got %v", err)
 	}
 }
+
+func TestNodeSelector(t *testing.T) {
+	const web = "web: { node: a, kind: process, user: www-data, ports: { http: 80 } }"
+	for node, want := range map[string]string{
+		`"*"`:      "",
+		"[a, b]":   "",
+		"[a]":      "",
+		`[a, "*"]`: `"*" is every node`,
+		"[a, c]":   `node "c" not declared`,
+		"[a, a]":   `"a" listed twice`,
+		"[]":       "node missing",
+	} {
+		d, err := load(t, strings.Replace(valid, web, "web: { node: "+node+", kind: process, user: www-data, ports: { http: 80 } }", 1))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("node %s: want %q, got %v", node, want, err)
+			continue
+		}
+		if want == "" && !d.Workloads["web"].Node.Multi() {
+			t.Errorf("node %s: a list or \"*\" declares instances", node)
+		}
+	}
+	d, err := load(t, valid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Workloads["web"].Node.Multi() || !d.Workloads["web"].Node.Has(d, "a") {
+		t.Error("a scalar node is a single instance")
+	}
+	if got := OnEach("*").Nodes(d); len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Errorf(`"*": %v`, got)
+	}
+	_, err = load(t, strings.Replace(valid, web, `web: { node: [a, b], kind: process, user: x, address: "fdca:cf60:e073:1::1:5" }`, 1))
+	if err == nil || !strings.Contains(err.Error(), "a pin names one node's address") {
+		t.Errorf("pin with a list: got %v", err)
+	}
+}

@@ -266,14 +266,18 @@ run_transport() {
   lab exec n2 -- sysctl -qw net.ipv6.conf.all.forwarding=1
 
   # Listeners run as their workload: its uid, or in its namespace.
-  local cache; cache="$(addr_of cache)"
+  local cache agent2 agent3
+  cache="$(addr_of cache)"; agent2="$(addr_of agent.n2)"; agent3="$(addr_of agent.n3)"
   probe_listen "$TMP/l-web.pid"    n1 1001      tcp "$web"   8080
   probe_listen "$TMP/l-app.pid"    n1 1002      tcp "$app"   3000
   probe_listen "$TMP/l-api.pid"    n2 "ns:$ns"  tcp "$api"   8000
   probe_listen "$TMP/l-cache.pid"  n3 1003      tcp "$cache" 6379
   probe_listen "$TMP/l-cacheu.pid" n3 1003      udp "$cache" 9121
   wait_listen n1 1001 tcp 8080; wait_listen n1 1002 tcp 3000; wait_listen n2 "ns:$ns" tcp 8000
+  probe_listen "$TMP/l-agent2.pid" n2 "ns:wln-n2.agent" tcp "$agent2" 9100
+  probe_listen "$TMP/l-agent3.pid" n3 "ns:wln-n3.agent" tcp "$agent3" 9100
   wait_listen n3 1003 tcp 6379; wait_listen n3 1003 udp 9121
+  wait_listen n2 ns:wln-n2.agent tcp 9100; wait_listen n3 ns:wln-n3.agent tcp 9100
 
   # app's source is bound (e.g. pasta --outbound in production); here the
   # probe binds it.
@@ -294,9 +298,13 @@ app->web:http(same-node) n1 1002 tcp web 8080 deny
 api->app:http(from-ns) n2 ns:$ns tcp app 3000 deny
 cache->api:http n3 1003 tcp api 8000 deny
 root@n1->cache:redis n1 root tcp cache 6379 deny
+cache->agent.n2:scrape(multi-node) n3 1003 tcp agent2 9100 allow
+cache->agent.n3:scrape(multi-node,same-node) n3 1003 tcp agent3 9100 allow
+web->agent.n2:scrape n1 1001 tcp agent2 9100 deny
+agent.n2->cache:redis(from-ns) n2 ns:wln-n2.agent tcp cache 6379 deny
 EOF
   if [[ ${#wrong[@]} -eq 0 ]]; then
-    pass "policy: all $ok_n flow checks as declared (5 allowed, 6 denied; tcp, udp, same-node, namespaces)"
+    pass "policy: all $ok_n flow checks as declared (7 allowed, 8 denied; tcp, udp, same-node, namespaces, multi-node)"
   else
     fail "policy: ${wrong[*]}"
   fi
@@ -377,7 +385,7 @@ docker_checks() {
   docker restart -t 0 "$HOLDER" >/dev/null
   apply_n2
   if adopted && reach_db &&
-     [[ $(lab exec n2 -- ip -o link show | grep -c ' wlnv') -eq 2 ]]; then
+     [[ $(lab exec n2 -- ip -o link show | grep -c ' wlnv') -eq 3 ]]; then   # db, api, agent.n2
     pass "holder restarted: apply up moves db to its new namespace, the old veth gone"
   else
     fail "holder restarted: not re-adopted"

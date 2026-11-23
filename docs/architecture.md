@@ -245,13 +245,13 @@ with its line.
 | `policy.mode` | `enforce` (default), `log` or `off` |
 | `nodes.<name>.index` | required: 1 to 65535, unique |
 | `nodes.<name>.policy` | overrides `policy.mode` on this node |
-| `workloads.<name>.node` | required: the node it runs on |
+| `workloads.<name>.node` | required: a node, a list of nodes or `"*"`, one instance per node, `<name>.<node>` |
 | `workloads.<name>.kind` | required: `netns` or `process` |
 | `workloads.<name>.user` | `process`: required, the socket owner |
 | `workloads.<name>.ports` | named ports: `{ http: 8080 }` (TCP) or `{ dns: { port: 53, proto: udp } }` |
 | `workloads.<name>.netns_from` | `docker:<container>`: adopt that container's namespace |
 | `workloads.<name>.source` | `process`: `bound` if the application binds its address itself |
-| `workloads.<name>.address` | pins the workload's address in its node's `/64` |
+| `workloads.<name>.address` | pins a single-node workload's address in its node's `/64` |
 | `flows` | a list of `{ from, to }`: `from` names workloads, `to` names `workload` (all its ports) or `workload:port` |
 
 Node and workload names share one namespace of `a-z0-9-`.

@@ -26,6 +26,7 @@ workloads:
   cache: { node: n3, kind: process,  user: cache,
            ports: { redis: 6379, metrics: { port: 9121, proto: udp } },
            address: "fdca:cf60:e073:3::cac:e" }   # pinned
+  agent: { node: [n2, n3], kind: netns, ports: { scrape: 9100 } }   # agent.n2, agent.n3
 
 # The flows cover each path once: same node (web -> app), cross node by uid
 # (app -> cache, tcp and udp), process -> netns (web -> api), netns ->
@@ -34,3 +35,4 @@ flows:
   - { from: web, to: [app:http, api:http] }
   - { from: app, to: [db:sql, cache] }
   - { from: api, to: [cache:redis] }
+  - { from: cache, to: [agent] }    # every instance: n2, and n3 (same node)

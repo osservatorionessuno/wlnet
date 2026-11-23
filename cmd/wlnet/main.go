@@ -158,8 +158,8 @@ func cmdHosts(args []string) error {
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	return enc.Encode(struct {
-		Domain    string                             `json:"domain"`
-		Nodes     map[string]netip.Addr              `json:"nodes"`
-		Workloads map[string]compile.WorkloadAddress `json:"workloads"`
+		Domain    string                           `json:"domain"`
+		Nodes     map[string]netip.Addr            `json:"nodes"`
+		Workloads map[string]map[string]netip.Addr `json:"workloads"`
 	}{d.Overlay.Domain, nodes, workloads})
 }

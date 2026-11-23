@@ -216,7 +216,7 @@ func TestNamespaceWorkload(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n2")
 	apply := string(files["etc/wlnet/apply"].Data)
 	for _, want := range []string{
-		`NAMESPACES="wln-n2.db wln-n2.api"`,
+		`NAMESPACES="wln-n2.db wln-n2.api wln-n2.agent"`,
 		"[ -e /run/netns/wln-n2.api ] || ip netns add wln-n2.api",
 		"type veth peer name wln0 netns wln-n2.api",
 		"ip link set wlnv",

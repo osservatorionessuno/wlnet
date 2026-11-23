@@ -76,7 +76,7 @@ func TestWorkloadAddressesAreHashedAndStable(t *testing.T) {
 
 	for _, name := range []string{"web", "app", "db"} {
 		a := before[name]
-		node := d.Workloads[name].Node
+		node := d.Workloads[name].Node.Nodes(d)[0]
 		if !nodeSubnets(d)[node].Contains(a) {
 			t.Fatalf("%s: %s outside its node's subnet", name, a)
 		}
@@ -86,7 +86,7 @@ func TestWorkloadAddressesAreHashedAndStable(t *testing.T) {
 	}
 
 	// Adding a workload, even one sorting first, moves nobody else.
-	d.Workloads["aaa"] = decl.Workload{Node: "n1", Kind: decl.KindProcess, User: "x"}
+	d.Workloads["aaa"] = decl.Workload{Node: decl.On("n1"), Kind: decl.KindProcess, User: "x"}
 	after := mustHosts(t, d)
 	for name, a := range before {
 		if after[name] != a {
@@ -96,7 +96,7 @@ func TestWorkloadAddressesAreHashedAndStable(t *testing.T) {
 
 	// Moving a workload to another node keeps its interface ID.
 	w := d.Workloads["app"]
-	w.Node = "n2"
+	w.Node = decl.On("n2")
 	d.Workloads["app"] = w
 	moved := mustHosts(t, d)
 	if iidOf(moved["app"]) != iidOf(before["app"]) || !nodeSubnets(d)["n2"].Contains(moved["app"]) {
@@ -139,7 +139,7 @@ func TestPinned(t *testing.T) {
 	// Pinning onto another workload's hashed address is a collision.
 	d, f = lab(t)
 	web := mustHosts(t, d)["web"]
-	d.Workloads["dup"] = decl.Workload{Node: "n1", Kind: decl.KindProcess, User: "x", Address: web}
+	d.Workloads["dup"] = decl.Workload{Node: decl.On("n1"), Kind: decl.KindProcess, User: "x", Address: web}
 	_, err = Compile(d, f, "n1")
 	wantErr(t, err, "pin one of them")
 }
@@ -304,10 +304,10 @@ func TestIdentity(t *testing.T) {
 		t.Fatalf("routed transport link %q", p.Identity.TransportLink)
 	}
 
-	// Namespaced workloads (db: docker, api: namespace): identified by their
-	// veth, no user rule.
+	// Namespaced workloads (db, api, agent.n2): identified by their veth, no
+	// user rule.
 	p = mustCompile(t, d, f, "n2")
-	if len(p.Identity.LinkSpoof) != 2 || !strings.HasPrefix(p.Identity.LinkSpoof[0].Link, plan.WorkloadLinkPrefix) ||
+	if len(p.Identity.LinkSpoof) != 3 || !strings.HasPrefix(p.Identity.LinkSpoof[0].Link, plan.WorkloadLinkPrefix) ||
 		len(p.Identity.LinkSpoof[0].Link) != len(plan.WorkloadLinkPrefix)+8 || len(p.UserRules) != 0 {
 		t.Fatalf("n2: %+v / %+v", p.Identity, p.UserRules)
 	}
@@ -347,7 +347,7 @@ func TestWorkloadLinkPrefixIsUnique(t *testing.T) {
 func TestNamespaceKind(t *testing.T) {
 	d, f := lab(t)
 	p := mustCompile(t, d, f, "n2")
-	if len(p.Namespaces) != 2 {
+	if len(p.Namespaces) != 3 {
 		t.Fatalf("namespaces: %+v", p.Namespaces)
 	}
 	byName := map[string]plan.Namespace{}
@@ -374,7 +374,7 @@ func TestNamespaceKind(t *testing.T) {
 		t.Fatalf("no host route to %s: %+v", ns.Addr, p.Routes)
 	}
 	// It is identified by its veth, and its address is not on wln0.
-	if len(p.Identity.LinkSpoof) != 2 { // db and api
+	if len(p.Identity.LinkSpoof) != 3 { // db, api and agent.n2
 		t.Fatalf("link spoof: %+v", p.Identity.LinkSpoof)
 	}
 	for _, a := range p.Addresses {
@@ -385,7 +385,7 @@ func TestNamespaceKind(t *testing.T) {
 
 	// A user's table on a node with a namespaced workload routes to it with
 	// the user's workload as source.
-	d.Workloads["api"] = decl.Workload{Node: "n1", Kind: decl.KindNetns, Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
+	d.Workloads["api"] = decl.Workload{Node: decl.On("n1"), Kind: decl.KindNetns, Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
 	p = mustCompile(t, d, f, "n1")
 	api := mustHosts(t, d)["api"]
 	for _, u := range p.UserRules {
@@ -402,7 +402,7 @@ func TestNamespaceKind(t *testing.T) {
 
 	// No user for namespaced workloads.
 	d, f = lab(t)
-	d.Workloads["api"] = decl.Workload{Node: "n2", Kind: decl.KindNetns, User: "x", Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
+	d.Workloads["api"] = decl.Workload{Node: decl.On("n2"), Kind: decl.KindNetns, User: "x", Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
 	_, err := Compile(d, f, "n2")
 	wantErr(t, err, "user does not apply to kind netns")
 }
@@ -455,6 +455,7 @@ func TestPolicyElements(t *testing.T) {
 		flow("web", 0, "api", "tcp", 8000),
 		flow("app", 0, "db", "tcp", 5432),
 		flow("api", 0, "cache", "tcp", 6379),
+		flow("cache", 0, "agent.n2", "tcp", 9100),
 	} {
 		if !has(p.Policy.Flows, want) {
 			t.Errorf("n2 flows: missing %+v", want)
@@ -468,9 +469,12 @@ func TestPolicyElements(t *testing.T) {
 		t.Error("n2: undeclared api -> cache:metrics allowed")
 	}
 
-	// n3 only receives: app -> cache (tcp and udp), api -> cache:redis.
+	// n3 receives app -> cache (tcp and udp), api -> cache:redis and
+	// cache -> agent.n3, and sends cache -> each agent instance by uid.
 	p = mustCompile(t, d, f, "n3")
-	if len(p.Policy.Flows) != 3 || len(p.Policy.UIDFlows) != 0 {
+	if len(p.Policy.Flows) != 4 || !has(p.Policy.Flows, flow("cache", 0, "agent.n3", "tcp", 9100)) ||
+		len(p.Policy.UIDFlows) != 2 || !has(p.Policy.UIDFlows, flow("", 1003, "agent.n2", "tcp", 9100)) ||
+		!has(p.Policy.UIDFlows, flow("", 1003, "agent.n3", "tcp", 9100)) {
 		t.Errorf("n3: flows %+v uid %+v", p.Policy.Flows, p.Policy.UIDFlows)
 	}
 }
@@ -568,9 +572,62 @@ func TestAddressesFromDeclarations(t *testing.T) {
 			t.Errorf("%s: %s, compile says %s", node, nodes[node], p.NodeAddress)
 		}
 		for _, w := range p.Workloads {
-			if got := workloads[w.Name]; got.Address != w.Address || got.Node != node {
+			if got := workloads[w.Name][node]; got != w.Address {
 				t.Errorf("%s: %+v, compile says %s on %s", w.Name, got, w.Address, node)
 			}
 		}
+	}
+}
+
+func TestMultiNodeWorkload(t *testing.T) {
+	d, f := lab(t)
+	h := mustHosts(t, d)
+	// One instance per node, with the same interface ID in each node's /64.
+	a2, a3 := h["agent.n2"], h["agent.n3"]
+	if !nodeSubnets(d)["n2"].Contains(a2) || !nodeSubnets(d)["n3"].Contains(a3) || iidOf(a2) != iidOf(a3) {
+		t.Fatalf("agent instances: %s, %s", a2, a3)
+	}
+	if _, ok := h["agent"]; ok {
+		t.Error("a multi-node workload has no bare name")
+	}
+	if _, ok := h["agent.n1"]; ok {
+		t.Error("agent is not on n1")
+	}
+	for _, n := range mustCompile(t, d, f, "n3").Namespaces {
+		if n.Workload == "agent" && n.Name != "wln-n3.agent" {
+			t.Fatalf("namespace %+v", n)
+		}
+	}
+
+	// "*" means every declared node, each instance with its own uid.
+	d.Workloads["exporter"] = decl.Workload{Node: decl.OnEach("*"), Kind: decl.KindProcess, User: "exporter",
+		Ports: map[string]decl.Port{"metrics": {Port: 9100, Proto: "tcp"}}}
+	for i, n := range []string{"n1", "n2", "n3"} {
+		setFacts(f, n, func(nf *decl.NodeFacts) {
+			if nf.Users == nil {
+				nf.Users = map[string]int{}
+			}
+			nf.Users["exporter"] = 2001 + i
+		})
+	}
+	h = mustHosts(t, d)
+	for i, n := range []string{"n1", "n2", "n3"} {
+		if !nodeSubnets(d)[n].Contains(h["exporter."+n]) {
+			t.Errorf("exporter.%s: %s", n, h["exporter."+n])
+		}
+		found := false
+		for _, s := range mustCompile(t, d, f, n).Identity.UserSpoof {
+			if s.Workload == "exporter" && s.UID == 2001+i && s.Addr == h["exporter."+n] {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: exporter not bound to uid %d", n, 2001+i)
+		}
+	}
+	// Adding a node adds an instance.
+	d.Nodes["n4"] = decl.Node{Index: 4}
+	if _, ok := mustHosts(t, d)["exporter.n4"]; !ok {
+		t.Error(`"*" does not follow the node list`)
 	}
 }
