@@ -103,7 +103,8 @@ overlay_addr() { awk -v n="$3.wln" '$2 == n { print $1 }' "$1/$2/n1/etc/wlnet/ho
 # A tiny TCP/UDP listener and prober, passed inline (python3 -c) because
 # workload users cannot read files under the developer's home directory.
 #   listen tcp|udp ADDR PORT   tcp: accept and close; udp: echo
-#   probe  tcp|udp ADDR PORT   exit 0 if reached (tcp: connected; udp: echo back)
+#   probe  tcp|udp ADDR PORT [SRC]   exit 0 if reached (tcp: connected; udp: echo
+#                              back); SRC binds the source, as pasta --outbound does
 PROBE_PY='
 import socket, sys
 cmd, proto, addr, port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
@@ -118,6 +119,8 @@ if cmd == "listen":
     while True:
         data, peer = s.recvfrom(64); s.sendto(data, peer)
 s.settimeout(1.5)
+if len(sys.argv) > 5:
+    s.bind((sys.argv[5], 0))
 try:
     if proto == "tcp":
         s.connect((addr, port))
@@ -168,5 +171,5 @@ wait_listen() {
   return 1
 }
 
-# probe <node> <who> tcp|udp <addr> <port>: reached?
-probe() { as_wl "$1" "$2" python3 -c "$PROBE_PY" probe "$3" "$4" "$5" >/dev/null 2>&1; }
+# probe <node> <who> tcp|udp <addr> <port> [src]: succeeds if reached.
+probe() { as_wl "$1" "$2" python3 -c "$PROBE_PY" probe "$3" "$4" "$5" ${6:+"$6"} >/dev/null 2>&1; }

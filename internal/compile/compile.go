@@ -283,6 +283,11 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		}
 		id.UserSpoof = append(id.UserSpoof, plan.Spoof{Workload: w.Name, UID: w.UID, Addrs: w.Addrs()})
 
+		// A rootless workload with a single address needs no rule: the
+		// operator runs pasta with --outbound <its ULA>.
+		if w.Kind == decl.KindRootless && !w.PublicAddress.IsValid() {
+			continue
+		}
 		// The table holds the node's overlay routes with this workload's
 		// source. Addresses on wln0 are local and never reach it; same-node
 		// traffic is identified by socket owner instead.

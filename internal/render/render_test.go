@@ -221,12 +221,13 @@ func TestNamespaceWorkload(t *testing.T) {
 func TestUserRules(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n1")
 	contains(t, files, "etc/wlnet/rules.batch",
-		"rule add uidrange 1001-1001 lookup 4700 pref 4700 protocol 47",
-		"rule add uidrange 1002-1002 lookup 4701 pref 4701 protocol 47")
+		"rule add uidrange 1001-1001 lookup 4700 pref 4700 protocol 47")
 	contains(t, files, "etc/wlnet/routes.batch",
 		"route replace fdca:cf60:e073:3::/64 dev wlnwg src "+web+" table 4700 proto 47",
-		"route replace ::/0 via fe80::1 dev eth0 src "+webP+" table 4700 proto 47",
-		"route replace fdca:cf60:e073:3::/64 dev wlnwg src "+app+" table 4701 proto 47")
+		"route replace ::/0 via fe80::1 dev eth0 src "+webP+" table 4700 proto 47")
+	// app is rootless with one address: pasta --outbound, no rule.
+	lacks(t, files, "etc/wlnet/rules.batch", "uidrange 1002-1002")
+	lacks(t, files, "etc/wlnet/routes.batch", "src "+app)
 	// app has no public egress: exactly one default route, web's.
 	if n := strings.Count(string(files["etc/wlnet/routes.batch"].Data), "route replace ::/0"); n != 1 {
 		t.Errorf("%d default routes, want 1 (web's)", n)
@@ -292,5 +293,35 @@ func TestPolicyModes(t *testing.T) {
 	d.Nodes["n3"] = n
 	if s := render(); strings.Contains(s, "policy_") || !strings.Contains(s, "chain entry") {
 		t.Error("mode off: no policy chains, identity chains kept")
+	}
+}
+
+func TestConntrackOnlyWhenNeeded(t *testing.T) {
+	d, err := decl.LoadDeclarations("../../testdata/lab/decl.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := decl.LoadFacts("../../testdata/lab/facts.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Policy.Mode = decl.PolicyOff
+	nft := func(node string) string {
+		p, err := compile.Compile(d, f, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files, err := Files(p, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(files["etc/wlnet/wlnet.nft"].Data)
+	}
+	// Any ct match enables connection tracking for the whole namespace.
+	if s := nft("n2"); strings.Contains(s, "ct state") {
+		t.Error("n2 has no public egress and no policy: no ct match expected")
+	}
+	if s := nft("n1"); !strings.Contains(s, "ip6 daddr @public_addrs ct state established,related accept") {
+		t.Error("n1 has public egress: replies-only rule expected")
 	}
 }

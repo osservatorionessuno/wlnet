@@ -235,9 +235,12 @@ run_transport() {
   wait_listen n1 1001 tcp 8080; wait_listen n1 1002 tcp 3000; wait_listen n2 "ns:$ns" tcp 8000
   wait_listen n3 1003 tcp 6379; wait_listen n3 1003 udp 9121
 
-  local desc node who proto dst port want got ok_n=0 wrong=()
+  # app is rootless: in production pasta binds its connections to app's
+  # address (--outbound); here the probe does.
+  local desc node who proto dst port want got src ok_n=0 wrong=()
   while read -r desc node who proto dst port want; do
-    if probe "$node" "$who" "$proto" "${!dst}" "$port"; then got=allow; else got=deny; fi
+    src=""; [[ $who == 1002 ]] && src="$app"
+    if probe "$node" "$who" "$proto" "${!dst}" "$port" "$src"; then got=allow; else got=deny; fi
     if [[ $got == "$want" ]]; then ok_n=$((ok_n + 1)); else wrong+=("$desc: $got, want $want"); fi
   done <<EOF
 web->app:http(same-node) n1 1001 tcp app 3000 allow

@@ -152,11 +152,7 @@ table inet wlnet {
 		ip6 daddr %[1]s iifname @local_workload_links accept
 		ip6 daddr %[1]s iifname %[2]q ip6 saddr @peer_subnets accept
 		ip6 daddr %[1]s counter name "entry_drops" drop
-
-		# public egress addresses: replies only
-		ip6 daddr @public_addrs ct state established,related accept
-		ip6 daddr @public_addrs counter name "public_drops" drop
-	}
+%[3]s	}
 
 	chain spoof {
 		type filter hook output priority -150; policy accept;
@@ -164,7 +160,7 @@ table inet wlnet {
 		# process/rootless workloads: their addresses leave the node only from their uid
 		oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop
 	}
-`, id.OverlayPrefix, id.TransportLink)
+`, id.OverlayPrefix, id.TransportLink, publicRules(id))
 
 	if policy {
 		verdict := "drop"
@@ -228,6 +224,20 @@ table inet wlnet {
 	}
 	b.WriteString("}\n")
 	return &b
+}
+
+// publicRules makes public egress addresses replies-only. Emitted only when
+// the node has some: any ct match turns on connection tracking for the whole
+// network namespace, which costs ~11% of new connections per second.
+func publicRules(id plan.Identity) string {
+	if len(id.PublicAddrs) == 0 {
+		return ""
+	}
+	return `
+		# public egress addresses: replies only
+		ip6 daddr @public_addrs ct state established,related accept
+		ip6 daddr @public_addrs counter name "public_drops" drop
+`
 }
 
 // element is a set element and the workload it belongs to, rendered as
