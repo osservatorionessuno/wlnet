@@ -11,8 +11,7 @@ The overlay is IPv6 only, with a private prefix; workloads reach the
 internet as they already do. It runs over WireGuard or over plain
 routing on a network you trust, and checks each flow on both ends. A
 pure compiler turns declarations and facts into a plan per machine,
-rendered to files and a shell script that loads them with `ip`, `nft`
-and `wg`.
+rendered to files that `wlnet apply` loads with `ip`, `nft` and `wg`.
 [Architecture](docs/architecture.md) explains how it is built and why.
 
 ## Status
@@ -30,8 +29,9 @@ Known limits:
   guarantees than those with a namespace of their own.
 - Renaming a workload changes its address.
 
-Planned next: a choice of init integration (systemd, OpenRC or none) at
-compile time.
+Planned next: a command that prints a machine's facts, one that reports
+what `apply` cannot see, such as listeners and other firewalls, and a
+choice of init integration (systemd, OpenRC or none) at compile time.
 
 ## Development
 
@@ -62,13 +62,14 @@ bin/wlnet compile -d testdata/lab/decl.yml -f testdata/lab/facts.yml -n n1 -plan
 bin/wlnet hosts -d testdata/lab/decl.yml -json
 ```
 
-On a machine, the compiled units go in `/etc/systemd/system/` and the
-other compiled files, scripts included, in `/etc/wlnet`:
+On a machine, the binary goes in `/usr/local/bin/wlnet`, where the
+compiled systemd units expect it, the units in `/etc/systemd/system/`,
+and the other compiled files in `/etc/wlnet`:
 
 ```
-/etc/wlnet/apply up     # filter, links, namespaces, addresses, routes
-/etc/wlnet/apply down   # remove what the overlay owns
-/etc/wlnet/watch        # with Docker holders: re-apply when one starts
+wlnet apply up      # filter, links, namespaces, addresses, routes
+wlnet apply down    # remove what the overlay owns
+wlnet watch         # with Docker holders: re-apply when one starts
 ```
 
 ## License

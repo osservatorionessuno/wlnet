@@ -309,6 +309,7 @@ EOF
     fail "policy: ${wrong[*]}"
   fi
 
+
   # With n1's sender-side policy gone, n3 must still refuse on its own.
   lab exec n1 -- nft flush chain inet wlnet policy_out
   before="$(counter n3 policy_denied)"
@@ -339,12 +340,75 @@ EOF
   fi
   overlay_apply "$TMP" "$mode" n1 n3 >/dev/null
 
+  # Tampering: a flushed table keeps the table but loses every rule; apply
+  # up restores the filter, counters carried over.
+  local drops
+  drops="$(counter n1 spoof_drops)"
+  lab exec n1 -- nft flush table inet wlnet
+  overlay_apply "$TMP" "$mode" n1 >/dev/null
+  if [[ $(counter n1 spoof_drops) -ge $drops && $drops -gt 0 ]] &&
+     ! as n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1 &&
+     [[ $(counter n1 spoof_drops) -gt $drops ]]; then
+    pass "flushed table: apply up restores the identity filter, counters carried over ($drops+)"
+  else
+    fail "flushed table: not restored (spoof_drops $drops -> $(counter n1 spoof_drops))"
+  fi
+
+
+
   local f
   for f in "$TMP"/l-*.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
+
+  listener_checks
 
   if [[ ${DOCKER_LAB:-0} == 1 ]]; then docker_checks
   else skip "netns_from: adopting a real Docker container's namespace (needs root and a Docker daemon)"; fi
   if [[ $mode == byo ]]; then byo_checks; fi
+}
+
+# Identity binds sources, not listeners: another uid can listen on a stopped
+# workload's address. From another node this fails closed, since its
+# replies leave from the wrong uid. From the same node it works, a
+# documented limit.
+IMPOSTOR_PY='
+import socket, sys
+s = socket.socket(socket.AF_INET6); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((sys.argv[1], int(sys.argv[2]))); s.listen(4); s.settimeout(6)
+try:
+    c, _ = s.accept(); c.settimeout(3); c.recv(64); c.sendall(b"impostor")
+except OSError:
+    pass
+'
+ASK_PY='
+import socket, sys
+s = socket.socket(socket.AF_INET6); s.settimeout(4); s.bind((sys.argv[3], 0))
+try:
+    s.connect((sys.argv[1], int(sys.argv[2]))); s.sendall(b"request"); print(s.recv(64).decode())
+except OSError:
+    print("refused")
+'
+listener_checks() {
+  local got before imp
+  as_wl n1 1005 python3 -c "$IMPOSTOR_PY" "$app" 3000 & imp=$!
+  wait_listen n1 1005 tcp 3000
+  got="$(as_wl n1 1001 python3 -c "$ASK_PY" "$app" 3000 "$web")"
+  wait "$imp" 2>/dev/null || true
+  if [[ $got == impostor ]]; then
+    pass "documented limit: on the same node, another uid listening on a stopped workload's address answers for it"
+  else
+    fail "same-node impostor: got '$got' (did the documented limit change?)"
+  fi
+
+  before="$(counter n3 spoof_drops)"
+  as_wl n3 1005 python3 -c "$IMPOSTOR_PY" "$cache" 6379 & imp=$!
+  wait_listen n3 1005 tcp 6379
+  got="$(as_wl n1 1002 python3 -c "$ASK_PY" "$cache" 6379 "$app")"
+  wait "$imp" 2>/dev/null || true
+  if [[ $got == refused && $(counter n3 spoof_drops) -gt $before ]]; then
+    pass "another node's client never reaches an impostor on a workload's address (its replies dropped: spoof_drops)"
+  else
+    fail "cross-node impostor: client got '$got'"
+  fi
 }
 
 # db's namespace is its holder container's: adopted, re-adopted after the

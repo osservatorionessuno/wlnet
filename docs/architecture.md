@@ -9,9 +9,9 @@ wlnet is a private IPv6 network for a handful of Linux machines running a
 fixed set of workloads: Docker containers, services and containers in
 network namespaces, and plain processes. Every workload has
 its own address, that address is its identity, and policy is a list of
-flows between workloads, checked on both ends. The machine side is a
-generated POSIX shell script that needs only `ip`, `nft` and `wg`, with
-no dependency on a particular service manager.
+flows between workloads, checked on both ends. The machine side is one
+static binary that needs `ip`, `nft` and `wg`, with no dependency on a
+particular service manager.
 
 It is a compiler, not a control plane. Nodes never talk to each other
 about the network, and there is no scheduler, no L7 policy, no mTLS and
@@ -40,28 +40,27 @@ WireGuard public keys, the uids of workload users, the underlay addresses
 and interface. They are collected from each machine, and the private
 key never leaves it.
 
-`wlnet compile` turns declarations and facts into one machine's files:
-an `apply` script, an nftables table, a WireGuard peer list, route
-batches, a hosts fragment and a systemd unit. It is a pure function,
+`wlnet compile` turns declarations and facts into one machine's files: a
+plan (`plan.json`), an nftables table, a WireGuard peer list, route
+batches, a hosts fragment and two systemd units. It is a pure function,
 so a diff of the compiled output is a review of the change. Copying the
 files to machines is the job of whatever deploy tool you already use.
 
-On each machine, `/etc/wlnet/apply up` makes the kernel match the
-files. On machines with Docker holders, a generated `watch` script
-applies again when one starts.
+On each machine, `wlnet apply up` makes the kernel match the files.
+On machines with Docker holders, `wlnet watch` applies again when one
+starts.
 
 `wlnet.service` runs `apply up` at boot and on `systemctl reload wlnet`,
-and `apply down` when stopped. With Docker holders,
-`wlnet-watch.service` runs `watch`. Both log to the journal, and `apply`
-takes a lock so they never apply at once. The firewall's counters
-(`spoof_drops`, `rpf_drops`, `entry_drops` and `policy_denied`) stay at
-0 in normal running, apart from underlay noise in `entry_drops` and
-denied flows in `policy_denied`, which are also logged with the prefix
-`wlnet policy denied:`.
+and `apply down` when stopped. `wlnet-watch.service` runs `watch`. Both
+log to the journal, and `apply` takes a lock so they never apply at
+once. The firewall's counters (`spoof_drops`, `rpf_drops`, `entry_drops`
+and `policy_denied`) stay at 0 in normal running, apart from underlay
+noise in `entry_drops` and denied flows in `policy_denied`, which are
+also logged with the prefix `wlnet policy denied:`.
 
 Everything wlnet creates is named `wln…`, tagged with route protocol 47,
 or lives in its own nftables table. It never touches anything else, and
-`apply down` removes it all by these markers.
+`apply down` finds it all by these markers, without a plan.
 
 ## Addresses
 
@@ -175,41 +174,60 @@ Replies and ICMPv6 are always allowed. The modes are `enforce`, `log`
 keeps host services bound to `[::]` closed on the machine's overlay
 addresses.
 
-### A generated script, not a daemon
+### An applier, not a daemon
 
 The ruleset stays text, rendered once and loaded with `nft -f`, which
-replaces the whole table in one kernel transaction. `apply` loads it on
-every run.
+replaces the whole table in one kernel transaction. `apply` reloads it
+every time, carrying counters over, because a flushed chain keeps the
+table but loses its rules. It records the number of rules it loaded.
 
 The identity filter is loaded before links, namespaces, addresses and
 routes, so no overlay address exists without it: if the filter does not
-load, the script stops there. systemd-networkd cannot express that
-ordering, which is one reason for a generated script.
+load, nothing else is applied. systemd-networkd cannot express that
+ordering, which is one reason for a separate applier.
 
 Re-applying leaves running workloads alone: addresses are synced rather
 than flushed, and WireGuard peers are updated with `wg syncconf`, which
-keeps sessions. The script runs `ip`, `nft` and `wg` on the rendered
-files, so they stay what the kernel loads.
+keeps sessions. The applier shells out to `ip`, `nft` and `wg`, so the
+rendered files stay what the kernel loads.
 
 ### The watcher
 
-`watch` is a shell loop that follows Docker's events and runs `apply
-up` when a holder starts, replaying events since just before each apply
-so none is missed. It holds no state.
+`wlnet watch` follows Docker's events and re-applies when a holder
+starts, replaying events since just before each apply so none is missed.
+It backs off while Docker is unreachable.
 
+The watcher keeps no plan in memory: every apply reads it from disk.
 Stopping it only leaves a restarted holder unwired until the next
 `apply up`. Nothing watches routes and rules. A network manager that
 reconfigures a link it manages, such as systemd-networkd, may delete
 them, so configure it to leave foreign routes alone, or run `apply up`
 again after it acts.
 
+### Host firewalls
+
+In nftables an `accept` ends a packet's walk through one base chain only,
+and a `drop` in any other table on the same hook is final. So ufw,
+firewalld and Docker's IPv6 rules can drop overlay traffic whatever
+wlnet's table allows: WireGuard's UDP port and traffic arriving on the
+transport link at input, and traffic to and from namespaced workloads at
+forward. wlnet never touches another tool's rules. The operator allows
+these paths once, in that tool's configuration: the overlay's UDP port,
+input on the transport link (routed mode: the overlay prefix on the
+underlay interface), and forwarding between the transport link and
+`wlnv+`, both ways, and among `wlnv+`. Allowing them wholesale is safe,
+because the overlay's own filter checks identity and policy on the same
+paths.
+
 ### Names are files, not DNS
 
 Names such as `db.wln` are compiled with everything else into a hosts
-fragment, and `apply` does not install it. The operator merges it into
-the host's `/etc/hosts`, and into containers' where they resolve overlay
-names. Applications can also be configured with addresses from
-`wlnet hosts -json`.
+fragment, and `apply` does not install it. `/etc/hosts` belongs to the
+host's configuration, and containers get their own from their runtime:
+neither a `--network none` holder nor Docker's embedded DNS knows overlay
+names. So names reach containers through the runtime (`--add-host`,
+Compose `extra_hosts:`), or applications are configured with addresses
+from `wlnet hosts -json`.
 
 ## Performance
 
@@ -242,6 +260,7 @@ with its line.
 | `transport.mode` | required: `wireguard` or `routed` |
 | `transport.mtu` | `0` (default) derives it from the underlay; else 1280 to 9000 |
 | `transport.link` | wireguard: an existing WireGuard interface to use instead of `wlnwg` |
+| `transport.underlay` | routed: `private` for a private network with global IPv6 |
 | `policy.mode` | `enforce` (default), `log` or `off` |
 | `nodes.<name>.index` | required: 1 to 65535, unique |
 | `nodes.<name>.policy` | overrides `policy.mode` on this node |
@@ -269,22 +288,22 @@ Per node, under `nodes:`, collected from each machine:
 ```
 wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
 wlnet hosts -d decl.yml [-json]
-/etc/wlnet/apply up|down
-/etc/wlnet/watch
+wlnet apply [-d DIR] [-state DIR] [-node NODE] up|down
+wlnet watch [-d DIR] [-state DIR]
 ```
 
-`compile` and `hosts` run anywhere; the scripts run on their node as
-root.
+`compile` and `hosts` run anywhere; the others run on a node as root.
+`-d` is the compiled files (default `/etc/wlnet`), `-state` apply's
+state and lock (default `/run/wlnet`).
 
 ### Files and names on a machine
 
-`/etc/wlnet` holds the scripts `apply` and, with Docker holders,
-`watch`, the ruleset `wlnet.nft`,
+`/etc/wlnet` holds `plan.json`, the ruleset `wlnet.nft`,
 `wireguard.conf`, the route batches, the hosts fragment `hosts`,
 `provider-routes.txt` in routed mode, and `wireguard.key`, generated on
 the machine, which never leaves it. `compile` also writes
-`wlnet.service` and, with Docker holders, `wlnet-watch.service` for
-`/etc/systemd/system`, which run the scripts. Namespaces are at
+`wlnet.service` and `wlnet-watch.service` for `/etc/systemd/system`,
+which run the binary from `/usr/local/bin/wlnet`. Namespaces are at
 `/run/netns/wln-<node>.<workload>`. The interfaces are `wln0`, `wlnwg`
 and the host veth ends `wlnv<8 hex digits>`. Routes and rules carry
 route protocol 47, a `process` workload's routing uses table and rule
