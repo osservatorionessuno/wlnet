@@ -1,11 +1,13 @@
 package render
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/osservatorionessuno/wlnet/internal/compile"
 	"github.com/osservatorionessuno/wlnet/internal/decl"
+	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
 
 func renderLab(t *testing.T, mode decl.Mode, node string) map[string]File {
@@ -68,7 +70,7 @@ const (
 func TestModes(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n1")
 	for path, mode := range map[string]uint32{
-		"etc/wlnet/apply":                  0o755,
+		"etc/wlnet/plan.json":              0o644,
 		"etc/wlnet/wireguard.conf":         0o600,
 		"etc/wlnet/wlnet.nft":              0o644,
 		"etc/systemd/system/wlnet.service": 0o644,
@@ -79,32 +81,22 @@ func TestModes(t *testing.T) {
 	}
 }
 
-func TestApplyOrder(t *testing.T) {
+func TestPlanAndUnits(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n1")
-	script := string(files["etc/wlnet/apply"].Data)
-	// The identity filter must be loaded before any overlay address exists.
-	order := []string{
-		`nft -f "$D/wlnet.nft"`,
-		"ip link add wln0 type dummy",
-		"wg syncconf wlnwg",
-		"sync_addrs - wln0 ",
-		"ip -6 route flush table all proto 47",
-		`ip -6 -batch "$D/routes.batch"`,
-		`ip -6 -batch "$D/rules.batch"`,
+	var p plan.Plan
+	if err := json.Unmarshal(files["etc/wlnet/plan.json"].Data, &p); err != nil {
+		t.Fatal(err)
 	}
-	last := -1
-	for _, step := range order {
-		i := strings.Index(script, step)
-		if i < 0 {
-			t.Fatalf("apply: missing %q", step)
-		}
-		if i < last {
-			t.Fatalf("apply: %q out of order", step)
-		}
-		last = i
+	if p.Version != plan.Version || p.Node != "n1" {
+		t.Fatalf("plan.json: version %d, node %q", p.Version, p.Node)
 	}
 	contains(t, files, "etc/systemd/system/wlnet.service",
-		"ExecStart=/etc/wlnet/apply up", "ExecStop=/etc/wlnet/apply down")
+		"ExecStart=/usr/local/bin/wlnet apply up", "ExecStop=/usr/local/bin/wlnet apply down")
+	if _, ok := files["etc/systemd/system/wlnet-watch.service"]; ok {
+		t.Error("no watcher without adopted namespaces")
+	}
+	files = renderLab(t, decl.ModeWireGuard, "n2")
+	contains(t, files, "etc/systemd/system/wlnet-watch.service", "ExecStart=/usr/local/bin/wlnet watch")
 }
 
 func TestWireGuardFiles(t *testing.T) {
@@ -113,9 +105,6 @@ func TestWireGuardFiles(t *testing.T) {
 		"ListenPort = 51820", "PublicKey = kjwM9lDFZg4C6jNLwSfd7z4pVk3Zdb6Or1pG3D9ichg=",
 		"Endpoint = 192.168.20.13:51820", "AllowedIPs = fdca:cf60:e073:3::/64")
 	lacks(t, files, "etc/wlnet/wireguard.conf", "PrivateKey")
-	contains(t, files, "etc/wlnet/apply", "ip link set wlnwg mtu 1440", `wg set wlnwg private-key "$D/wireguard.key"`)
-	contains(t, files, "etc/wlnet/apply",
-		"sync_addrs - wln0 fdca:cf60:e073:1::1/128 ", web+"/128")
 	contains(t, files, "etc/wlnet/routes.batch",
 		"route replace fdca:cf60:e073:3::/64 dev wlnwg src fdca:cf60:e073:1::1 proto 47")
 	contains(t, files, "etc/wlnet/hosts", "fdca:cf60:e073:3::cac:e\tcache.wln", "fdca:cf60:e073:3::1\tn3.wln")
@@ -129,7 +118,6 @@ func TestRoutedFiles(t *testing.T) {
 	if _, ok := files["etc/wlnet/wireguard.conf"]; ok {
 		t.Error("no wireguard config in routed mode")
 	}
-	contains(t, files, "etc/wlnet/apply", "ip link del wlnwg 2>/dev/null || true")
 	contains(t, files, "etc/wlnet/routes.batch",
 		"route replace fdca:cf60:e073:2::/64 via fd00:a::12 dev eth0 src fdca:cf60:e073:1::1 proto 47",
 		"route replace fdca:cf60:e073:3::/64 via fd00:a::1 dev eth0 src fdca:cf60:e073:1::1 proto 47")
@@ -171,81 +159,21 @@ func TestIdentityFilter(t *testing.T) {
 	contains(t, files, nft, "set local_workload_links {\n\t\ttype ifname;\n\t}")
 }
 
-func TestAdoptedNamespace(t *testing.T) {
+func TestAdoptedNamespaceFiles(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n2")
-	apply := string(files["etc/wlnet/apply"].Data)
-	for _, want := range []string{
-		`pid=$("${WLNET_DOCKER:-docker}" inspect -f '{{.State.Pid}}' wln-db-ns 2>/dev/null) || pid=0`,
-		"docker container wln-db-ns is not running; wired by apply up once it runs",
-		`[ "$(nsid /run/netns/wln-n2.db)" = "$(nsid /proc/$pid/ns/net)" ] || { unwire wln-n2.db; ip netns attach wln-n2.db "$pid"; }`,
-		"already has an interface wln0, not the overlay's",
-		"type veth peer name wln0 netns wln-n2.db",
-		"sync_addrs wln-n2.db wln0 fdca:cf60:e073:2:",
-		`WIRED="$WIRED db"`,
-		`for w in $WIRED; do ip -6 -batch "$D/routes-$w.batch"; done`,
-		`exec 9<"$0"; flock 9`,
-	} {
-		if !strings.Contains(apply, want) {
-			t.Errorf("apply: missing %q", want)
-		}
-	}
-	if strings.Contains(apply, "ip netns add wln-n2.db") {
-		t.Error("an adopted namespace is never created")
-	}
-	// Its routes only once wired: in their own file, after the main batch
-	// (which follows a flush), never in routes.batch.
+	// A namespace's routes go in their own file, applied once it is wired,
+	// never in routes.batch.
 	contains(t, files, "etc/wlnet/routes-db.batch", "# db (namespace)\nroute replace fdca:cf60:e073:2:")
 	lacks(t, files, "etc/wlnet/routes.batch", "# db")
-	if strings.Index(apply, `"$D/routes.batch"`) > strings.Index(apply, `"$D/routes-$w.batch"`) {
-		t.Error("adopted routes must follow the flush and the main batch")
-	}
 	contains(t, files, "etc/wlnet/wlnet.nft", `comment "db"`)
-	contains(t, files, "etc/wlnet/watch",
-		`"${WLNET_DOCKER:-docker}" events --since "$since" --filter type=container --filter event=start`,
-		"--filter container=wln-db-ns", `"$D/apply" up`)
-	contains(t, files, "etc/systemd/system/wlnet-watch.service", "ExecStart=/etc/wlnet/watch", "Restart=always")
-
-	// No adopted namespace, no watcher.
-	files = renderLab(t, decl.ModeWireGuard, "n1")
-	if _, ok := files["etc/wlnet/watch"]; ok {
-		t.Error("watch rendered without adopted namespaces")
-	}
+	contains(t, files, "etc/systemd/system/wlnet-watch.service", "Restart=always")
 }
 
-func TestNamespaceWorkload(t *testing.T) {
+func TestNamespaceFiles(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n2")
-	apply := string(files["etc/wlnet/apply"].Data)
-	for _, want := range []string{
-		`NAMESPACES="wln-n2.db wln-n2.api wln-n2.agent"`,
-		"[ -e /run/netns/wln-n2.api ] || ip netns add wln-n2.api",
-		"type veth peer name wln0 netns wln-n2.api",
-		"ip link set wlnv",
-		"ip -6 addr replace fe80::1/64 dev wlnv",
-		"sync_addrs wln-n2.api wln0 fdca:cf60:e073:2:",
-		"ip -n wln-n2.api -6 route replace fdca:cf60:e073::/48 via fe80::1 dev wln0 src fdca:cf60:e073:2:",
-		"net.ipv6.conf.all.forwarding",
-		"wln-n2.*) ;;",
-	} {
-		if !strings.Contains(apply, want) {
-			t.Errorf("apply: missing %q", want)
-		}
-	}
-	// Namespaces are wired after the filter and before routes reference their veths.
-	if strings.Index(apply, "nft -f") >= strings.Index(apply, "ip netns add") ||
-		strings.Index(apply, "ip netns add") >= strings.Index(apply, `ip -6 -batch "$D/routes.batch"`) {
-		t.Error("apply: namespaces out of order")
-	}
 	contains(t, files, "etc/wlnet/routes.batch", "# api (namespace)\nroute replace fdca:cf60:e073:2:",
 		"/128 dev wlnv", "src fdca:cf60:e073:2::1 proto 47")
 	contains(t, files, "etc/wlnet/wlnet.nft", `comment "api"`)
-
-	// Only the overlay is routed via the veth: no default route, and the
-	// runtime's own interfaces are left alone.
-	lacks(t, files, "etc/wlnet/apply", "route replace default", "link del eth0")
-
-	// A node without namespaced workloads has no forwarding requirement.
-	files = renderLab(t, decl.ModeWireGuard, "n1")
-	lacks(t, files, "etc/wlnet/apply", "net.ipv6.conf.all.forwarding", "ip netns add")
 }
 
 func TestUserRules(t *testing.T) {
@@ -374,19 +302,6 @@ func TestExternalWireGuardFiles(t *testing.T) {
 	}
 	if _, ok := files["etc/wlnet/wireguard.conf"]; ok {
 		t.Error("no wireguard.conf: the link is managed elsewhere")
-	}
-	contains(t, files, "etc/wlnet/apply",
-		"ip link del wlnwg 2>/dev/null || true",
-		`ip link show wg0 >/dev/null 2>&1 || { echo "apply: transport link wg0 does not exist" >&2; exit 1; }`,
-		"wg show wg0 allowed-ips",
-		`-v a="fdca:cf60:e073:3::/64"`,
-		"lacks overlay AllowedIPs")
-	// Read-only towards the external link.
-	lacks(t, files, "etc/wlnet/apply", "wg syncconf", "wg set", "ip link add wg0", "ip link del wg0")
-	// The check runs before any overlay address exists.
-	apply := string(files["etc/wlnet/apply"].Data)
-	if strings.Index(apply, "wg show wg0") > strings.Index(apply, "sync_addrs - wln0") {
-		t.Error("verification must precede the addresses")
 	}
 	contains(t, files, "etc/wlnet/routes.batch", "dev wg0 src fdca:cf60:e073:1::1 proto 47")
 	contains(t, files, "etc/wlnet/wlnet.nft", `iifname "wg0" ip6 saddr @peer_subnets accept`)

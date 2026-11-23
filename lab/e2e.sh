@@ -232,7 +232,7 @@ run_transport() {
   lab exec n1 -- ping -6 -c 30 -i 0.05 -W1 "$api" >"$log2" 2>&1 &
   local pinger2=$!
   sleep 0.3
-  lab exec n2 -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up
+  node_overlay "$TMP" n2 "$out" apply up
   wait "$pinger" || true
   wait "$pinger2" || true
   if grep -q ' 0% packet loss' "$log" && grep -q ' 0% packet loss' "$log2" &&
@@ -246,7 +246,7 @@ run_transport() {
   # namespaces are left alone.
   lab exec n2 -- ip netns add wln-n2.gone
   lab exec n2 -- ip netns add wln-n1.keep
-  lab exec n2 -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up
+  node_overlay "$TMP" n2 "$out" apply up
   if ! lab exec n2 -- test -e /run/netns/wln-n2.gone &&
      lab exec n2 -- test -e /run/netns/wln-n1.keep && lab exec n2 -- test -e "/run/netns/$ns"; then
     pass "stale namespace of n2 removed; another node's and the planned one kept"
@@ -256,7 +256,7 @@ run_transport() {
   lab exec n2 -- ip netns del wln-n1.keep
 
   lab exec n2 -- sysctl -qw net.ipv6.conf.all.forwarding=0
-  if ! lab exec n2 -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up 2>"$TMP/fwd.err" &&
+  if ! node_overlay "$TMP" n2 "$out" apply up 2>"$TMP/fwd.err" &&
      grep -q 'need IPv6 forwarding' "$TMP/fwd.err" &&
      [[ $(lab exec n2 -- cat /proc/sys/net/ipv6/conf/all/forwarding) == 0 ]]; then
     pass "IPv6 forwarding off: apply refuses with the reason and leaves the setting alone"
@@ -352,7 +352,7 @@ EOF
 docker_checks() {
   local out="$TMP/$mode/n2" db app web pid
   db="$(addr_of db)"; app="$(addr_of app)"; web="$(addr_of web)"
-  apply_n2() { lab exec n2 -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up; }
+  apply_n2() { node_overlay "$TMP" n2 "$out" apply up; }
   adopted() {   # /run/netns/wln-n2.db is the holder's current namespace
     pid="$(docker inspect -f '{{.State.Pid}}' "$HOLDER" 2>/dev/null)" && [[ $pid != 0 ]] &&
       [[ $(lab exec n2 -- stat -L -c %i /run/netns/wln-n2.db 2>/dev/null) == "$(stat -L -c %i "/proc/$pid/ns/net")" ]]
@@ -399,7 +399,7 @@ docker_checks() {
 
   # The watcher re-adopts a restarted holder by itself.
   lab exec n2 -- setsid sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$TMP/watch.pid" \
-    env WLNET_ROOT="$out" "$out/etc/wlnet/watch" >"$TMP/watch.log" 2>&1 &
+    "$TMP/wlnet" watch -d "$out/etc/wlnet" -state "$TMP/state/n2" >"$TMP/watch.log" 2>&1 &
   sleep 1
   docker restart -t 0 "$HOLDER" >/dev/null
   for _ in $(seq 30); do adopted && break; sleep 0.3; done
@@ -450,16 +450,16 @@ byo_checks() {
 
   pub3="$(wg pubkey <"$TMP/n3.key")"
   lab exec n1 -- wg set wg0 peer "$pub3" allowed-ips 10.99.0.13/32
-  if ! lab exec n1 -- env WLNET_ROOT="$out1" "$out1/etc/wlnet/apply" up 2>"$TMP/byo.err" &&
+  if ! node_overlay "$TMP" n1 "$out1" apply up 2>"$TMP/byo.err" &&
      grep -q 'wg0 lacks overlay AllowedIPs.*n3:fdca:cf60:e073:3::/64' "$TMP/byo.err"; then
     pass "byo: a peer without its node's /64 makes apply refuse, naming it"
   else
     fail "byo: missing AllowedIPs not caught: $(cat "$TMP/byo.err")"
   fi
   lab exec n1 -- wg set wg0 peer "$pub3" allowed-ips 10.99.0.13/32,fdca:cf60:e073:3::/64
-  lab exec n1 -- env WLNET_ROOT="$out1" "$out1/etc/wlnet/apply" up
+  node_overlay "$TMP" n1 "$out1" apply up
 
-  lab exec n3 -- env WLNET_ROOT="$out3" "$out3/etc/wlnet/apply" down
+  node_overlay "$TMP" n3 "$out3" apply down
   if lab exec n3 -- wg show wg0 peers | grep -q . &&
      lab exec n3 -- ping -c1 -W2 10.99.0.11 >/dev/null 2>&1 &&
      ! lab exec n3 -- nft list table inet wlnet >/dev/null 2>&1; then

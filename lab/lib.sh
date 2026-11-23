@@ -136,13 +136,20 @@ overlay_compile() {
 
 # overlay_apply <tmp> <out-tag> <node...>: run apply up on each node.
 overlay_apply() {
-  local tmp="$1" tag="$2" n out
+  local tmp="$1" tag="$2" n
   shift 2
   for n in "$@"; do
-    out="$tmp/$tag/$n"
-    lab exec "$n" -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up ||
-      { echo "$n: apply up failed" >&2; return 1; }
+    node_overlay "$tmp" "$n" "$tmp/$tag/$n" apply up || { echo "$n: apply up failed" >&2; return 1; }
   done
+}
+
+# node_overlay <tmp> <node> <out> apply|watch [args...]: run wlnet in a node
+# on the files compiled into <out>. The state directory is per node, not per
+# <out>, because it describes what is loaded in the node.
+node_overlay() {
+  local tmp="$1" node="$2" out="$3" cmd="$4"
+  shift 4
+  lab exec "$node" -- "$tmp/wlnet" "$cmd" -d "$out/etc/wlnet" -state "$tmp/state/$node" "$@"
 }
 
 # overlay_addr <tmp> <mode> <name>: overlay address of a node or workload.

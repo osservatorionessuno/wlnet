@@ -1,4 +1,5 @@
-// Command wlnet compiles overlay declarations into per-node configuration.
+// Command wlnet compiles overlay declarations into per-node configuration,
+// and applies it on the node.
 //
 //	wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
 //
@@ -10,17 +11,31 @@
 //
 // prints every node's and workload's overlay address, computed from the
 // declarations alone: an /etc/hosts fragment, or JSON for deploy tooling.
+//
+//	wlnet apply [-d DIR] [-state DIR] [-node NODE] up|down
+//
+// on a node, applies the compiled files in DIR (/etc/wlnet), or removes
+// everything the overlay owns.
+//
+//	wlnet watch [-d DIR] [-state DIR]
+//
+// on a node with namespaces adopted from containers, runs apply up whenever
+// one of their containers starts.
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"net/netip"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
+	"syscall"
 
+	"github.com/osservatorionessuno/wlnet/internal/apply"
 	"github.com/osservatorionessuno/wlnet/internal/compile"
 	"github.com/osservatorionessuno/wlnet/internal/decl"
 	"github.com/osservatorionessuno/wlnet/internal/render"
@@ -43,6 +58,11 @@ func main() {
 			fmt.Fprintln(os.Stderr, "wlnet:", err)
 			os.Exit(1)
 		}
+	case "apply", "watch":
+		if err := cmdApply(os.Args[1], os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "wlnet:", err)
+			os.Exit(1)
+		}
 	case "version":
 		fmt.Println(version)
 	default:
@@ -53,6 +73,8 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]\n"+
 		"       wlnet hosts -d decl.yml [-json]\n"+
+		"       wlnet apply [-d DIR] [-state DIR] [-node NODE] up|down\n"+
+		"       wlnet watch [-d DIR] [-state DIR]\n"+
 		"       wlnet version")
 	os.Exit(2)
 }
@@ -162,4 +184,40 @@ func cmdHosts(args []string) error {
 		Nodes     map[string]netip.Addr            `json:"nodes"`
 		Workloads map[string]map[string]netip.Addr `json:"workloads"`
 	}{d.Overlay.Domain, nodes, workloads})
+}
+
+func cmdApply(cmd string, args []string) error {
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	dir := fs.String("d", "/etc/wlnet", "the compiled files: plan.json and the rendered ruleset, config and batches")
+	state := fs.String("state", "/run/wlnet", "apply's state and lock")
+	node := fs.String("node", "", "down: the node, when the plan cannot be loaded")
+	_ = fs.Parse(args)
+	a := apply.New(*dir)
+	a.StateDir = *state
+	if cmd == "watch" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return a.Watch(ctx)
+	}
+	switch fs.Arg(0) {
+	case "up":
+		p, err := a.Load()
+		if err != nil {
+			return err
+		}
+		return a.Up(p)
+	case "down":
+		// Down needs only the node, so it works without a readable plan.
+		n := *node
+		if p, err := a.Load(); err == nil && n == "" {
+			n = p.Node
+		}
+		if n == "" {
+			n = a.Node()
+		}
+		return a.Down(n)
+	}
+	fmt.Fprintln(os.Stderr, "usage: wlnet apply [-d DIR] [-state DIR] [-node NODE] up|down")
+	os.Exit(2)
+	return nil
 }

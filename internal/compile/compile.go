@@ -105,6 +105,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	subnets := nodeSubnets(d)
 	self := f.Nodes[node]
 	p := &plan.Plan{
+		Version:     plan.Version,
 		Node:        node,
 		Transport:   d.Transport.Mode,
 		NodeSubnet:  subnets[node],

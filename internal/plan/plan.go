@@ -44,7 +44,11 @@ const (
 // node; each workload adds its position on the node.
 const UserTableBase = 4700
 
+// Version is the plan format's version. Apply refuses a plan with another.
+const Version = 1
+
 type Plan struct {
+	Version   int
 	Node      string
 	Transport decl.Mode
 	// Trust is derived from the transport: "authenticated" (wireguard) or
