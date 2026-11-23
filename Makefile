@@ -1,5 +1,5 @@
 # Checks, as run locally and in CI. Reports land in reports/:
-#   unit.xml, e2e.xml  JUnit (one case per test / e2e check)
+#   unit.xml, e2e.xml, adversarial.xml  JUnit (one case per test / check)
 #   coverage.txt       go tool cover -func output; the total is its last line
 #   bench.md           bench results as a Markdown table
 
@@ -36,6 +36,7 @@ test:
 e2e:
 	@mkdir -p $(REPORTS)
 	E2E_JUNIT=$(REPORTS)/e2e.xml lab/e2e.sh
+	ADV_JUNIT=$(REPORTS)/adversarial.xml lab/adversarial.sh
 
 bench:
 	@mkdir -p $(REPORTS)

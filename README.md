@@ -27,21 +27,22 @@ watcher, except rootless containers through pasta.
 
 Known limits:
 
+- A process with `CAP_NET_RAW` on a machine can forge packets as that
+  machine's workloads.
 - Workloads on the host's network (`kind: process`) have weaker
   guarantees than those with a namespace of their own.
 - Renaming a workload changes its address.
 
-Planned next: letting `process` workloads serve other machines from
-listening sockets that root created, such as under systemd socket
-activation, and a choice of init integration (systemd, OpenRC or none)
-at compile time.
+Planned next: an egress filter that closes the `CAP_NET_RAW` gap,
+rootless containers in namespaces of their own, and a choice of init
+integration (systemd, OpenRC or none) at compile time.
 
 ## Development
 
 ```
 make check      # gofmt, go vet, golangci-lint, shellcheck
 make test       # unit tests with the race detector and coverage
-make e2e        # lab/e2e.sh
+make e2e        # lab/e2e.sh and lab/adversarial.sh
 make bench      # lab/bench.sh: what identity and policy cost
 ```
 
@@ -51,7 +52,8 @@ The lab (`lab/lab.sh`) is a throwaway three-machine network of
 namespaces, run without root. `lab/e2e.sh` applies `testdata/lab` there
 for each transport and checks reachability, forged sources, flows and
 repairs. Run as root with Docker (`sudo make e2e`), it also adopts real
-containers.
+containers. `lab/adversarial.sh` tries each way a local principal could
+send from an address it does not own.
 
 The lab needs iproute2, util-linux, wireguard-tools, nftables, tcpdump,
 unprivileged user namespaces and, for `e2e.sh`, a subordinate uid and

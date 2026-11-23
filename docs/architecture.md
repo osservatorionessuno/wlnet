@@ -160,7 +160,9 @@ only IPv4 and checks sources, not destinations.
 
 Bindings live in concatenated nftables sets, so each check is one rule
 whatever the number of workloads. The identity layer has no log mode,
-because policy would mean nothing without it.
+because policy would mean nothing without it. It does not stop a process
+with `CAP_NET_RAW` on the machine, which can forge packets as its
+workloads.
 
 ### Policy on both ends
 
