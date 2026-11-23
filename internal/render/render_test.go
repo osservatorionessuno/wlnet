@@ -172,25 +172,56 @@ func TestIdentityFilter(t *testing.T) {
 	if strings.Index(s, "fib saddr") > strings.Index(s, `iifname "lo" accept`) {
 		t.Error("reverse-path check must precede the accepts")
 	}
-	// No docker workload on n1: the veth set is declared but empty.
+	// n1 has no netns workload, so the veth set is declared but empty.
 	contains(t, files, nft, "set local_workload_links {\n\t\ttype ifname;\n\t}")
 }
 
-func TestDockerWorkloadLink(t *testing.T) {
+func TestAdoptedNamespace(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n2")
-	contains(t, files, "etc/wlnet/wlnet.nft", `"wlnv`, `" . fdca:cf60:e073:2:`, `comment "db"`)
-	// db's address lives in its holder's namespace (wired by the watcher, not
-	// apply): not on wln0, no route yet, no user rule.
-	contains(t, files, "etc/wlnet/apply", "sync_addrs - wln0 fdca:cf60:e073:2::1/128\n")
+	apply := string(files["etc/wlnet/apply"].Data)
+	for _, want := range []string{
+		`pid=$("${WLNET_DOCKER:-docker}" inspect -f '{{.State.Pid}}' wln-db-ns 2>/dev/null) || pid=0`,
+		"docker container wln-db-ns is not running; wired by apply up once it runs",
+		`[ "$(nsid /run/netns/wln-n2.db)" = "$(nsid /proc/$pid/ns/net)" ] || { unwire wln-n2.db; ip netns attach wln-n2.db "$pid"; }`,
+		"already has an eth0; start it with no network (--network none)",
+		"type veth peer name eth0 netns wln-n2.db",
+		"sync_addrs wln-n2.db eth0 fdca:cf60:e073:2:",
+		`WIRED="$WIRED db"`,
+		`for w in $WIRED; do ip -6 -batch "$D/routes-$w.batch"; done`,
+		`exec 9<"$0"; flock 9`,
+	} {
+		if !strings.Contains(apply, want) {
+			t.Errorf("apply: missing %q", want)
+		}
+	}
+	if strings.Contains(apply, "ip netns add wln-n2.db") {
+		t.Error("an adopted namespace is never created")
+	}
+	// Its routes only once wired: in their own file, after the main batch
+	// (which follows a flush), never in routes.batch.
+	contains(t, files, "etc/wlnet/routes-db.batch", "# db (namespace)\nroute replace fdca:cf60:e073:2:")
 	lacks(t, files, "etc/wlnet/routes.batch", "# db")
-	lacks(t, files, "etc/wlnet/rules.batch", "uidrange")
+	if strings.Index(apply, `"$D/routes.batch"`) > strings.Index(apply, `"$D/routes-$w.batch"`) {
+		t.Error("adopted routes must follow the flush and the main batch")
+	}
+	contains(t, files, "etc/wlnet/wlnet.nft", `comment "db"`)
+	contains(t, files, "etc/wlnet/watch",
+		`"${WLNET_DOCKER:-docker}" events --since "$since" --filter type=container --filter event=start`,
+		"--filter container=wln-db-ns", `"$D/apply" up`)
+	contains(t, files, "etc/systemd/system/wlnet-watch.service", "ExecStart=/etc/wlnet/watch", "Restart=always")
+
+	// No adopted namespace, no watcher.
+	files = renderLab(t, decl.ModeWireGuard, "n1")
+	if _, ok := files["etc/wlnet/watch"]; ok {
+		t.Error("watch rendered without adopted namespaces")
+	}
 }
 
 func TestNamespaceWorkload(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n2")
 	apply := string(files["etc/wlnet/apply"].Data)
 	for _, want := range []string{
-		`NAMESPACES="wln-n2.api"`,
+		`NAMESPACES="wln-n2.db wln-n2.api"`,
 		"[ -e /run/netns/wln-n2.api ] || ip netns add wln-n2.api",
 		"type veth peer name eth0 netns wln-n2.api",
 		"ip link set wlnv",
@@ -205,8 +236,8 @@ func TestNamespaceWorkload(t *testing.T) {
 		}
 	}
 	// Namespaces are wired after the filter and before routes reference their veths.
-	if !(strings.Index(apply, "nft -f") < strings.Index(apply, "ip netns add") &&
-		strings.Index(apply, "ip netns add") < strings.Index(apply, `ip -6 -batch "$D/routes.batch"`)) {
+	if strings.Index(apply, "nft -f") >= strings.Index(apply, "ip netns add") ||
+		strings.Index(apply, "ip netns add") >= strings.Index(apply, `ip -6 -batch "$D/routes.batch"`) {
 		t.Error("apply: namespaces out of order")
 	}
 	contains(t, files, "etc/wlnet/routes.batch", "# api (namespace)\nroute replace fdca:cf60:e073:2:",

@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -30,11 +31,14 @@ type Kind string
 
 const (
 	KindProcess Kind = "process" // address on wln0, bound to a user: plain processes, rootless containers (pasta)
-	KindDocker  Kind = "docker"  // rootful docker in a holder container's namespace, wired by the watcher (not yet)
-	// KindNamespace: apply creates /run/netns/wln-<node>.<workload>; the
-	// workload joins it by path (podman --network ns:…, ip netns exec).
-	KindNamespace Kind = "namespace"
+	// KindNetns: its own network namespace at /run/netns/wln-<node>.<workload>,
+	// created by apply and joined by path (podman --network ns:…, systemd
+	// NetworkNamespacePath=), or adopted from a container (NetnsFrom).
+	KindNetns Kind = "netns"
 )
+
+// NetnsRuntimes: runtimes whose containers' namespaces netns_from can adopt.
+var NetnsRuntimes = []string{"docker"}
 
 // Declarations describe the overlay, written by people.
 type Declarations struct {
@@ -148,6 +152,11 @@ type Workload struct {
 	// provider-routed public /64 (fact public_prefix), with the same interface
 	// ID, used only as the source for internet egress; never for inbound.
 	PublicEgress bool `yaml:"public_egress"`
+	// NetnsFrom (netns only) is "<runtime>:<container>": apply adopts that
+	// running container's network namespace instead of creating one, for
+	// runtimes that cannot join one by path. With Docker, the app container
+	// then uses --network container:<container>.
+	NetnsFrom string `yaml:"netns_from"`
 }
 
 // Flow allows traffic from one or more workloads to one or more
@@ -247,6 +256,7 @@ func loadStrict(path string, out any) error {
 	return nil
 }
 
+var containerRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
 // Validate checks the declarations without facts and returns every
@@ -339,12 +349,23 @@ func (d *Declarations) Validate() error {
 			if w.User == "" {
 				add("%s: kind %s needs user (the identity its address is bound to)", where, w.Kind)
 			}
-		case KindDocker, KindNamespace:
+		case KindNetns:
 			if w.User != "" {
 				add("%s: user does not apply to kind %s (identity is its veth)", where, w.Kind)
 			}
 		default:
-			add("%s: kind %q, want process, namespace or docker", where, w.Kind)
+			add("%s: kind %q, want process or netns", where, w.Kind)
+		}
+		if w.NetnsFrom != "" {
+			rt, c, _ := strings.Cut(w.NetnsFrom, ":")
+			switch {
+			case w.Kind != KindNetns:
+				add("%s.netns_from: only for kind netns", where)
+			case !slices.Contains(NetnsRuntimes, rt):
+				add("%s.netns_from: runtime %q, want one of %v (as runtime:container)", where, rt, NetnsRuntimes)
+			case !containerRE.MatchString(c):
+				add("%s.netns_from: %q is not a container name", where, c)
+			}
 		}
 		switch {
 		case w.Source != "" && w.Source != SourceBound:

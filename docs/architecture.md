@@ -23,8 +23,7 @@ it does not start or restart them.
 ```
  policy      which workloads may reach which ports        (flows)
  identity    a source address is the workload it claims   (anti-spoofing)
- attachment  how a workload gets its address              (docker | namespace |
-                                                          process)
+ attachment  how a workload gets its address              (netns | process)
  transport   machine to machine                           (wireguard | routed)
 ```
 
@@ -48,11 +47,13 @@ so a diff of the compiled output is a review of the change. Copying the
 files to machines is the job of whatever deploy tool you already use.
 
 On each machine, `/etc/wlnet/apply up` makes the kernel match the
-files.
+files. On machines with Docker holders, a generated `watch` script
+applies again when one starts.
 
 `wlnet.service` runs `apply up` at boot and on `systemctl reload wlnet`,
-and `apply down` when stopped, and logs to the journal. The firewall's
-counters
+and `apply down` when stopped. With Docker holders,
+`wlnet-watch.service` runs `watch`. Both log to the journal, and `apply`
+takes a lock so they never apply at once. The firewall's counters
 (`spoof_drops`, `rpf_drops`, `entry_drops`, `public_drops` and
 `policy_denied`) stay at
 0 in normal running, apart from underlay noise in `entry_drops` and
@@ -120,13 +121,13 @@ for them and could forge their addresses.
 
 ### Two attachment tiers
 
-| | `namespace`, `docker` | `process` |
+| | `netns` | `process` |
 |---|---|---|
 | identity rests on | the host end of the veth | the uid that created the socket |
 | outgoing source | source selection inside the namespace | a per-user routing rule, or the app binds it |
 | traffic | forwarded | local; rootless containers through pasta |
 
-A namespaced workload's identity is the interface its packets arrive on,
+A `netns` workload's identity is the interface its packets arrive on,
 which the compiler names. Anti-spoofing is a static rule needing no
 runtime facts, and nothing inside the namespace can get past it. The
 namespace holds only the overlay: its `eth0`, the workload's addresses
@@ -146,19 +147,18 @@ one bound source cannot cover.
 ### Docker needs a holder
 
 Podman, containerd tools and systemd (`NetworkNamespacePath=`) can join a
-namespace by path. For them (`kind: namespace`), `apply up` creates the
-namespace and wires it. It is a bind mount with no process in it, so it
-cannot crash, exists before any runtime starts and outlives container
-restarts.
+namespace by path. For them, `apply up` creates the namespace and wires
+it. It is a bind mount with no process in it, so it cannot crash, exists
+before any runtime starts and outlives container restarts.
 
-Docker can only join another container's namespace, and a container with
-`--network none` gets a new namespace on every restart. So a `docker`
-workload's namespace belongs to a holder container `wln-<name>-ns`, run
-with `--network none`, the pattern of a Kubernetes pause container or a
-Nomad group, and the app joins it with `--network container:`. Wiring the
-holder each time it starts needs a watcher on Docker's event stream,
-which is planned. For a `docker` workload the compiler renders the
-anti-spoofing rule only.
+Docker can only join another container's namespace. So the operator runs
+a small holder container with `--network none`, the pattern of a
+Kubernetes pause container or a Nomad group, and declares
+`netns_from: docker:<holder>`. A holder with a network of its own is
+refused. `apply`
+attaches the holder's namespace under the same name and wires it like
+any other. A restarted holder has a new namespace, which the
+watcher sees on Docker's event stream and wires again.
 
 ### The identity layer
 
@@ -204,7 +204,14 @@ than flushed, and WireGuard peers are updated with `wg syncconf`, which
 keeps sessions. The script runs `ip`, `nft` and `wg` on the rendered
 files, so they stay what the kernel loads.
 
-Nothing watches routes and rules. A network manager that
+### The watcher
+
+`watch` is a shell loop that follows Docker's events and runs `apply
+up` when a holder starts, replaying events since just before each apply
+so none is missed. It holds no state.
+
+Stopping it only leaves a restarted holder unwired until the next
+`apply up`. Nothing watches routes and rules. A network manager that
 reconfigures a link it manages, such as systemd-networkd, may delete
 them, so configure it to leave foreign routes alone, or run `apply up`
 again after it acts.
@@ -253,9 +260,10 @@ with its line.
 | `nodes.<name>.index` | required: 1 to 65535, unique |
 | `nodes.<name>.policy` | overrides `policy.mode` on this node |
 | `workloads.<name>.node` | required: the node it runs on |
-| `workloads.<name>.kind` | required: `docker`, `namespace` or `process` |
+| `workloads.<name>.kind` | required: `netns` or `process` |
 | `workloads.<name>.user` | `process`: required, the socket owner |
 | `workloads.<name>.ports` | named ports: `{ http: 8080 }` (TCP) or `{ dns: { port: 53, proto: udp } }` |
+| `workloads.<name>.netns_from` | `docker:<container>`: adopt that container's namespace |
 | `workloads.<name>.source` | `process`: `bound` if the application binds its address itself |
 | `workloads.<name>.public_egress` | `true`: a second address in the node's public `/64`, for egress |
 | `workloads.<name>.address` | pins the workload's address in its node's `/64` |
@@ -278,18 +286,22 @@ Per node, under `nodes:`, collected from each machine:
 wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
 wlnet hosts -d decl.yml [-f facts.yml] [-json]
 /etc/wlnet/apply up|down
+/etc/wlnet/watch
 ```
 
-`compile` and `hosts` run anywhere; `apply` runs on its node as root.
+`compile` and `hosts` run anywhere; the scripts run on their node as
+root.
 
 ### Files and names on a machine
 
-`/etc/wlnet` holds the script `apply`, the ruleset `wlnet.nft`,
+`/etc/wlnet` holds the scripts `apply` and, with Docker holders,
+`watch`, the ruleset `wlnet.nft`,
 `wireguard.conf`, the route batches, the hosts fragment `hosts`,
 `provider-routes.txt` in routed mode, and `wireguard.key`, generated on
 the machine, which never leaves it. `compile` also writes
-`wlnet.service` for `/etc/systemd/system`, which runs it. Namespaces are
-at `/run/netns/wln-<node>.<workload>`. The interfaces are `wln0`, `wlnwg`
+`wlnet.service` and, with Docker holders, `wlnet-watch.service` for
+`/etc/systemd/system`, which run the scripts. Namespaces are at
+`/run/netns/wln-<node>.<workload>`. The interfaces are `wln0`, `wlnwg`
 and the host veth ends `wlnv<8 hex digits>`. Routes and rules carry
 route protocol 47, a `process` workload's routing uses table and rule
 preference 4700+*n*, and the firewall is `table inet wlnet`.

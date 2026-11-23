@@ -2,7 +2,7 @@
 
 wlnet gives each workload on a few Linux machines its own IPv6 address,
 which nothing else can send from, and lets through only the connections
-you declare. It is meant for Docker, other runtimes that join a network
+you declare. It works for Docker, other runtimes that join a network
 namespace by path, and plain processes, with no daemon, control server,
 database or protocol between machines. The network is compiled from
 files kept in git, and each machine applies its own part.
@@ -21,20 +21,19 @@ wlnet is experimental, and its formats and commands may change.
 
 Everything described here is covered by the unit tests, which run in CI,
 and by the local suites under [Development](#development): both
-transports, the identity filter, policy and the `namespace` and
-`process` kinds, except rootless containers through pasta.
+transports, the identity filter, policy, every workload kind and the
+watcher, except rootless containers through pasta.
 
 Known limits:
 
 - Workloads on the host's network (`kind: process`) have weaker
   guarantees than those with a namespace of their own.
 - Renaming a workload changes its address.
-- `docker` workloads get their anti-spoofing rule but are not wired.
 - Public egress addresses need the provider to route the node's `/64` to
   it. wlnet sets up no proxy NDP for a `/64` that is only on-link.
 
-Planned next: a watcher that wires Docker holders as they start, and a
-choice of init integration (systemd, OpenRC or none) at compile time.
+Planned next: a choice of init integration (systemd, OpenRC or none) at
+compile time.
 
 ## Development
 
@@ -47,7 +46,8 @@ lab/bench.sh    # what identity and policy cost
 The lab (`lab/lab.sh`) is a throwaway three-machine network of
 namespaces, run without root. `lab/e2e.sh` applies `testdata/lab` there
 for each transport and checks reachability, forged sources, flows and
-repairs.
+repairs. Run as root with Docker (`sudo lab/e2e.sh`), it also adopts real
+containers.
 
 The lab needs iproute2, util-linux, wireguard-tools, nftables, tcpdump,
 unprivileged user namespaces and, for `e2e.sh`, a subordinate uid and
@@ -67,6 +67,7 @@ other compiled files, scripts included, in `/etc/wlnet`:
 ```
 /etc/wlnet/apply up     # filter, links, namespaces, addresses, routes
 /etc/wlnet/apply down   # remove what the overlay owns
+/etc/wlnet/watch        # with Docker holders: re-apply when one starts
 ```
 
 ## License

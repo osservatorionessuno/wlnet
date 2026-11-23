@@ -16,8 +16,8 @@ overlay_preflight() {
   for t in go wg ip ping nft setpriv "$@"; do
     command -v "$t" >/dev/null || { echo "$t not installed" >&2; return 1; }
   done
-  grep -qE "^($(id -un)|$(id -u)):" /etc/subuid 2>/dev/null ||
-    { echo "needs a subordinate uid range for $(id -un) in /etc/subuid (workloads run as real users)" >&2; return 1; }
+  [[ $(id -u) == 0 ]] || grep -qE "^($(id -un)|$(id -u)):" /etc/subuid 2>/dev/null ||
+    { echo "needs a subordinate uid range for $(id -un) in /etc/subuid (workloads run as real users), or root" >&2; return 1; }
   if lab status >/dev/null 2>&1; then
     echo "a lab is already running; lab.sh down first (never reused)" >&2
     return 1
@@ -32,6 +32,19 @@ overlay_tmpdir() {
   [[ $d != /run/* ]] || { echo "E2E_TMP must not be under /run" >&2; rm -rf "$d"; return 1; }
   echo "$d"
 }
+
+# DOCKER_LAB=1 adopts db's namespace from a real Docker holder container
+# (testdata's netns_from), which needs a root lab and a reachable daemon;
+# docker_lab tells whether both are there. Otherwise db's namespace is
+# created like the others.
+HOLDER="wln-lab${LAB_ID:+-$LAB_ID}-db"
+LAB_IMAGE="${LAB_IMAGE:-busybox:1.36}"
+docker_lab() { [[ $(id -u) == 0 ]] && command -v docker >/dev/null && docker info >/dev/null 2>&1; }
+holder_up() {
+  docker rm -f "$HOLDER" >/dev/null 2>&1 || true
+  docker run -d --name "$HOLDER" --network none "$LAB_IMAGE" sleep 1d >/dev/null
+}
+docker_down() { docker rm -f "$HOLDER" "$HOLDER-app" >/dev/null 2>&1 || true; }
 
 # overlay_build <tmp>: build <tmp>/wlnet.
 overlay_build() { (cd "$ROOT" && go build -o "$1/wlnet" ./cmd/wlnet); }
@@ -52,6 +65,11 @@ overlay_lab_up() {
   else
     sed -E "/^transport:/,/^$/ s/^(  mode: )[a-z]+/\\1$mode/" "$ROOT/testdata/lab/decl.yml" >"$decl"
   fi
+  if [[ ${DOCKER_LAB:-0} == 1 ]]; then
+    sed -i "s/docker:wln-db-ns/docker:$HOLDER/" "$decl"
+  else
+    sed -i 's/netns_from: "docker:wln-db-ns" //' "$decl"
+  fi
   cp "$ROOT/testdata/lab/facts.yml" "$FACTS"
   if [[ $mode != routed ]]; then
     for n in "${NODES[@]}"; do
@@ -70,6 +88,7 @@ overlay_lab_up() {
   LAB_QUIET=1 lab up split >/dev/null 2>&1
 
   if [[ $mode == byo ]]; then byo_link_up "$tmp" "$mode" || return 1; fi
+  if [[ ${DOCKER_LAB:-0} == 1 ]]; then holder_up || return 1; fi
   overlay_apply "$tmp" "$mode" "${NODES[@]}" || return 1
   if [[ $mode == routed ]]; then
     cat "$tmp"/routed/*/etc/wlnet/provider-routes.txt 2>/dev/null | grep -v '^#' |
@@ -186,9 +205,9 @@ probe_listen() {
 
 # wait_listen <node> <who> tcp|udp <port>: wait up to 5 s for a listener.
 wait_listen() {
-  local node="$1" who="$2" flag=-Htln i
+  local node="$1" who="$2" flag=-Htln
   [[ $3 == udp ]] && flag=-Hlun
-  for i in $(seq 50); do
+  for _ in $(seq 50); do
     if [[ $who == ns:* ]]; then
       lab exec "$node" -- ip netns exec "${who#ns:}" ss "$flag" "sport = :$4" | grep -q . && return 0
     else

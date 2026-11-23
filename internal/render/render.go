@@ -40,10 +40,20 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 	if p.WireGuard != nil && !p.WireGuard.External {
 		put("etc/wlnet/wireguard.conf", wireguardConf(p.WireGuard), 0o600)
 	}
-	put("etc/wlnet/routes.batch", routesBatch(p), 0o644)
+	adoptedLinks := map[string]bool{}
+	for _, n := range adopted(p) {
+		adoptedLinks[n.Link] = true
+		put("etc/wlnet/routes-"+n.Workload+".batch",
+			routesBatch(p, func(dev string) bool { return dev == n.Link }), 0o644)
+	}
+	put("etc/wlnet/routes.batch", routesBatch(p, func(dev string) bool { return !adoptedLinks[dev] }), 0o644)
 	put("etc/wlnet/rules.batch", rulesBatch(p), 0o644)
 	put("etc/wlnet/apply", applyScript(p), 0o755)
 	put("etc/systemd/system/wlnet.service", unit(), 0o644)
+	if a := adopted(p); len(a) > 0 {
+		put("etc/wlnet/watch", watchScript(a), 0o755)
+		put("etc/systemd/system/wlnet-watch.service", watchUnit(), 0o644)
+	}
 
 	if len(p.ProviderRoutes) > 0 {
 		var b strings.Builder
@@ -319,20 +329,37 @@ func routeLine(b *strings.Builder, r plan.Route) {
 	fmt.Fprintf(b, " proto %d\n", r.Protocol)
 }
 
-func routesBatch(p *plan.Plan) *strings.Builder {
+// routesBatch renders the routes whose device keep accepts: all but those
+// of adopted namespaces in routes.batch, which apply runs as a whole; each
+// adopted namespace's own in routes-<workload>.batch, run only once wired.
+func routesBatch(p *plan.Plan, keep func(dev string) bool) *strings.Builder {
 	var b strings.Builder
 	b.WriteString(header)
 	b.WriteString("# `ip -6 -batch`, after flushing every route of proto wlnet.\n")
 	for _, r := range p.Routes {
-		routeLine(&b, r)
+		if keep(r.Dev) {
+			routeLine(&b, r)
+		}
 	}
 	for _, u := range p.UserRules {
 		fmt.Fprintf(&b, "\n# table %d: %s (user %s, uid %d)\n", u.Table, u.Workload, u.User, u.UID)
 		for _, r := range u.Routes {
-			routeLine(&b, r)
+			if keep(r.Dev) {
+				routeLine(&b, r)
+			}
 		}
 	}
 	return &b
+}
+
+func adopted(p *plan.Plan) []plan.Namespace {
+	var out []plan.Namespace
+	for _, n := range p.Namespaces {
+		if n.Runtime != "" {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 func rulesBatch(p *plan.Plan) *strings.Builder {
@@ -362,6 +389,19 @@ func applyScript(p *plan.Plan) *strings.Builder {
 set -eu
 D="${WLNET_ROOT:-}/etc/wlnet"
 NAMESPACES="%[3]s"
+WIRED=""
+
+# One run at a time: the watch script and the service may start it together.
+if command -v flock >/dev/null 2>&1; then exec 9<"$0"; flock 9; fi
+
+nsid() { stat -L -c %%i "$1" 2>/dev/null || echo none; }
+
+# unwire NETNS: remove the veth and the name. A namespace apply created goes
+# with its name; an adopted one stays with its container.
+unwire() {
+	ip -n "$1" link del eth0 2>/dev/null || true
+	ip netns del "$1" 2>/dev/null || true
+}
 
 # sync_addrs NETNS DEV ADDR...: DEV (in network namespace NETNS, or the host
 # for "-") ends up with exactly ADDR... as global addresses: extra ones are
@@ -439,21 +479,41 @@ up() {
 		for _, a := range n.Addrs {
 			as = append(as, a.String()+"/128")
 		}
-		fmt.Fprintf(&b, `	# %[1]s
-	[ -e /run/netns/%[2]s ] || ip netns add %[2]s
-	ip link show %[3]s >/dev/null 2>&1 || ip link add %[3]s type veth peer name eth0 netns %[2]s
-	ip link set %[3]s mtu %[4]d up
-	ip -6 addr replace fe80::1/64 dev %[3]s nodad
-	ip -n %[2]s link set lo up
-	ip -n %[2]s link set eth0 mtu %[4]d up
-	sync_addrs %[2]s eth0 %[5]s
-	ip -n %[2]s -6 route replace default via fe80::1 dev eth0
-`, n.Workload, n.Name, n.Link, n.MTU, strings.Join(as, " "))
+		wire := fmt.Sprintf(`ip link show %[2]s >/dev/null 2>&1 || ip link add %[2]s type veth peer name eth0 netns %[1]s
+ip link set %[2]s mtu %[3]d up
+ip -6 addr replace fe80::1/64 dev %[2]s nodad
+ip -n %[1]s link set lo up
+ip -n %[1]s link set eth0 mtu %[3]d up
+sync_addrs %[1]s eth0 %[4]s
+ip -n %[1]s -6 route replace default via fe80::1 dev eth0
+`, n.Name, n.Link, n.MTU, strings.Join(as, " "))
+		if n.Runtime == "" {
+			fmt.Fprintf(&b, "\t# %s\n\t[ -e /run/netns/%[2]s ] || ip netns add %[2]s\n", n.Workload, n.Name)
+			b.WriteString(indent(wire, "\t"))
+			continue
+		}
+		// A restarted container has a new namespace: the name is moved
+		// to it, and the old one, kept alive only by the name, goes.
+		fmt.Fprintf(&b, `	# %[1]s: the namespace of %[3]s container %[4]s
+	pid=$(%[5]s inspect -f '{{.State.Pid}}' %[4]s 2>/dev/null) || pid=0
+	if [ "${pid:-0}" = 0 ]; then
+		echo "apply: %[1]s: %[3]s container %[4]s is not running; wired by apply up once it runs" >&2
+		unwire %[2]s
+	else
+		[ "$(nsid /run/netns/%[2]s)" = "$(nsid /proc/$pid/ns/net)" ] || { unwire %[2]s; ip netns attach %[2]s "$pid"; }
+		if ! ip link show %[6]s >/dev/null 2>&1 && ip -n %[2]s link show eth0 >/dev/null 2>&1; then
+			echo "apply: %[1]s: %[3]s container %[4]s already has an eth0; start it with no network (--network none)" >&2
+			ip netns del %[2]s
+		else
+%[7]s			WIRED="$WIRED %[1]s"
+		fi
+	fi
+`, n.Workload, n.Name, n.Runtime, n.Container, runtimeCmd(n.Runtime), n.Link, indent(wire, "\t\t\t"))
 	}
 	fmt.Fprintf(&b, `	# this node's namespaces that are no longer planned
 	for ns in $(ip netns list | awk '{ print $1 }'); do
 		case "$ns" in %[1]s%[2]s.*) ;; *) continue ;; esac
-		case " $NAMESPACES " in *" $ns "*) ;; *) ip netns del "$ns" ;; esac
+		case " $NAMESPACES " in *" $ns "*) ;; *) unwire "$ns" ;; esac
 	done
 `, plan.NamespacePrefix, p.Node)
 
@@ -469,6 +529,7 @@ up() {
 	ip -6 rule flush protocol %[2]d
 	ip -6 route flush table all proto %[2]d
 	ip -6 -batch "$D/routes.batch"
+	for w in $WIRED; do ip -6 -batch "$D/routes-$w.batch"; done
 	ip -6 -batch "$D/rules.batch"
 }
 
@@ -476,7 +537,7 @@ down() {
 	ip -6 rule flush protocol %[2]d || true
 	ip -6 route flush table all proto %[2]d || true
 	for ns in $(ip netns list | awk '{ print $1 }'); do
-		case "$ns" in %[5]s%[6]s.*) ip netns del "$ns" || true ;; esac
+		case "$ns" in %[5]s%[6]s.*) unwire "$ns" ;; esac
 	done
 	ip link del %[4]s 2>/dev/null || true
 	ip link del %[1]s 2>/dev/null || true
@@ -530,5 +591,83 @@ func HostsFile(hosts map[string]netip.Addr, domain string) *strings.Builder {
 		}
 		fmt.Fprintf(&b, "%s\t%s\n", hosts[n], fqdn)
 	}
+	return &b
+}
+
+func indent(s, prefix string) string {
+	lines := strings.SplitAfter(s, "\n")
+	var b strings.Builder
+	for _, l := range lines {
+		if l != "" {
+			b.WriteString(prefix + l)
+		}
+	}
+	return b.String()
+}
+
+// runtimeCmd: the runtime's CLI in apply; WLNET_<RUNTIME> overrides it (tests).
+func runtimeCmd(runtime string) string {
+	return fmt.Sprintf(`"${WLNET_%s:-%s}"`, strings.ToUpper(runtime), runtime)
+}
+
+// watchScript re-runs apply up whenever an adopted namespace's container
+// starts: a restarted container has a new namespace to wire.
+func watchScript(ns []plan.Namespace) *strings.Builder {
+	var b strings.Builder
+	b.WriteString("#!/bin/sh\n")
+	b.WriteString(header)
+	b.WriteString(`# Runs apply up whenever a container whose network namespace the overlay
+# adopts starts. Run it under the host's service supervisor, after the
+# container runtime. Events since just before each apply are replayed, so a
+# start during it is not missed; when the event stream ends (the runtime
+# restarted), it starts over.
+set -u
+D="${WLNET_ROOT:-}/etc/wlnet"
+while :; do
+	since=$(date +%s)
+	"$D/apply" up || echo "watch: apply up failed" >&2
+`)
+	byRuntime := map[string][]string{}
+	var runtimes []string
+	for _, n := range ns {
+		if _, ok := byRuntime[n.Runtime]; !ok {
+			runtimes = append(runtimes, n.Runtime)
+		}
+		byRuntime[n.Runtime] = append(byRuntime[n.Runtime], n.Container)
+	}
+	sort.Strings(runtimes)
+	for _, rt := range runtimes {
+		var filters []string
+		for _, c := range byRuntime[rt] {
+			filters = append(filters, "--filter container="+c)
+		}
+		// One runtime today; several would need one stream each.
+		fmt.Fprintf(&b, `	%s events --since "$since" --filter type=container --filter event=start \
+		%s --format '{{.Actor.Attributes.name}}' |
+		while read -r name; do
+			echo "watch: $name started" >&2
+			"$D/apply" up || echo "watch: apply up failed" >&2
+		done
+`, runtimeCmd(rt), strings.Join(filters, " "))
+	}
+	b.WriteString("\tsleep 1\ndone\n")
+	return &b
+}
+
+func watchUnit() *strings.Builder {
+	var b strings.Builder
+	b.WriteString(header)
+	b.WriteString(`[Unit]
+Description=wlnet: wire adopted network namespaces when their containers start
+After=wlnet.service docker.service
+Wants=wlnet.service
+
+[Service]
+ExecStart=/etc/wlnet/watch
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+`)
 	return &b
 }

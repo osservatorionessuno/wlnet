@@ -213,11 +213,9 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	linkOwner := map[string]string{}
 	for i, w := range workloads[node] {
 		switch w.Kind {
-		case decl.KindDocker, decl.KindNamespace:
+		case decl.KindNetns:
 			w.Link = fmt.Sprintf("%s%08x", plan.WorkloadLinkPrefix, iidOf(w.Address)>>32)
-			if w.Kind == decl.KindNamespace {
-				w.Netns = plan.NamespacePrefix + node + "." + w.Name
-			}
+			w.Netns = plan.NamespacePrefix + node + "." + w.Name
 			if other, dup := linkOwner[w.Link]; dup {
 				add("workloads %s and %s on %s would share link name %s; pin one of their addresses",
 					other, w.Name, node, w.Link)
@@ -247,21 +245,18 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	for _, w := range workloads[node] {
 		p.Workloads = append(p.Workloads, w)
 		switch w.Kind {
-		case decl.KindNamespace:
+		case decl.KindNetns:
+			ns := plan.Namespace{Name: w.Netns, Workload: w.Name, Link: w.Link, MTU: p.MTU, Addrs: w.Addrs()}
+			ns.Runtime, ns.Container, _ = strings.Cut(d.Workloads[w.Name].NetnsFrom, ":")
+			p.Namespaces = append(p.Namespaces, ns)
 			// Without src the host could pick another workload's address on
 			// wln0, which anti-spoofing would drop.
-			p.Namespaces = append(p.Namespaces, plan.Namespace{
-				Name: w.Netns, Workload: w.Name, Link: w.Link, MTU: p.MTU, Addrs: w.Addrs(),
-			})
 			for _, a := range w.Addrs() {
 				p.Routes = append(p.Routes, plan.Route{
 					Dst: netip.PrefixFrom(a, 128), Dev: w.Link, Src: p.NodeAddress,
 					Protocol: plan.RouteProtocol, Comment: w.Name + " (namespace)",
 				})
 			}
-			continue
-		case decl.KindDocker:
-			// Wired by the Docker watcher, not by apply.
 			continue
 		}
 		p.Addresses = append(p.Addresses, plan.Address{
@@ -292,7 +287,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			id.PublicAddrs = append(id.PublicAddrs, w.PublicAddress)
 			needGateway = true
 		}
-		if w.Kind == decl.KindDocker || w.Kind == decl.KindNamespace {
+		if w.Kind == decl.KindNetns {
 			id.LinkSpoof = append(id.LinkSpoof, plan.Spoof{Workload: w.Name, Link: w.Link, Addrs: w.Addrs()})
 			continue
 		}

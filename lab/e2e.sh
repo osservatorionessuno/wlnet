@@ -7,8 +7,11 @@
 #   wireguard over an existing link, wg0, set up as an operator would)
 #   KEEP=1 lab/e2e.sh wireguard                 leave the lab up afterwards
 #
-# Needs a subordinate uid/gid range (/etc/subuid, /etc/subgid): workloads run
-# as real non-root users. Exit status 0 if every check passed.
+# Needs a subordinate uid/gid range (/etc/subuid, /etc/subgid), or root:
+# workloads run as real non-root users. As root with a Docker daemon, db's
+# namespace is adopted from a real holder container (netns_from) and the
+# adoption checks run; otherwise they are skipped and db's namespace is
+# created. Exit status 0 if every check passed.
 
 set -euo pipefail
 
@@ -18,6 +21,7 @@ source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 FAILS=0
 pass() { printf '  ok    %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
+skip() { printf '  skip  %s\n' "$*"; }
 as()   { local node="$1" uid="$2"; shift 2; lab exec "$node" -- setpriv --reuid "$uid" --regid "$uid" --clear-groups "$@"; }
 # nft named counter / kernel ICMPv6 statistic inside a node
 counter() { lab exec "$1" -- nft list counter inet wlnet "$2" | awk '/packets/ { print $2 }'; }
@@ -26,6 +30,7 @@ inechos() { lab exec "$1" -- awk '$1 == "Icmp6InEchos" { print $2 }' /proc/net/s
 TMP=""
 cleanup() {
   if [[ ${KEEP:-0} != 1 ]]; then
+    [[ ${DOCKER_LAB:-0} == 1 ]] && docker_down
     lab down >/dev/null 2>&1 || true
     [[ -n $TMP ]] && rm -rf "$TMP"
   else
@@ -45,12 +50,7 @@ run_transport() {
   local -A name_of=()
   local addr name
   while read -r addr name; do name_of[$addr]="$name"; done < <(grep -v '^#' "$hosts")
-  # Docker workloads are skipped: the lab runs no watcher to wire them.
-  local targets=() skip
-  skip=" $(awk '/kind: docker/ { sub(":", "", $1); print $1 }' "$ROOT/testdata/lab/decl.yml" | tr '\n' ' ') "
-  for addr in "${!name_of[@]}"; do
-    [[ $skip == *" ${name_of[$addr]%.wln} "* ]] || targets+=("$addr")
-  done
+  local targets=("${!name_of[@]}")
 
   local src t bad
   for src in "${NODES[@]}"; do
@@ -88,8 +88,8 @@ run_transport() {
     mtu="$(lab exec n1 -- ip -o link show "$tl" | grep -o 'mtu [0-9]*' | cut -d' ' -f2)"
     payload=$(( mtu - 40 - 8 ))   # IPv6 header, ICMPv6 header
     far="$(addr_of n3)"
-    if lab exec n1 -- ping -6 -c1 -W2 -M do -s "$payload" "$far" >/dev/null 2>&1 &&
-       ! lab exec n1 -- ping -6 -c1 -W2 -M do -s $(( payload + 1 )) "$far" >/dev/null 2>&1; then
+    if lab exec n1 -- ping -6 -c1 -W2 -M "do" -s "$payload" "$far" >/dev/null 2>&1 &&
+       ! lab exec n1 -- ping -6 -c1 -W2 -M "do" -s $(( payload + 1 )) "$far" >/dev/null 2>&1; then
       pass "MTU $mtu exact: $payload-byte ping passes, $(( payload + 1 )) refused"
     else
       fail "MTU $mtu not exact on n1 -> n3"
@@ -97,7 +97,7 @@ run_transport() {
   fi
 
   # web (uid 1001) and app (uid 1002) run on n1, see testdata/lab/facts.yml.
-  local web app n2 got before after
+  local web app n2 got before
   web="$(addr_of web)"; app="$(addr_of app)"; n2="$(addr_of n2)"
 
   got="$(lab exec n1 -- ip -6 route get "$n2" uid 1001 | grep -o 'src [^ ]*' | cut -d' ' -f2)"
@@ -296,12 +296,99 @@ EOF
   local f
   for f in "$TMP"/l-*.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
 
+  if [[ ${DOCKER_LAB:-0} == 1 ]]; then docker_checks
+  else skip "netns_from: adopting a real Docker container's namespace (needs root and a Docker daemon)"; fi
   if [[ $mode == byo ]]; then byo_checks; fi
+}
+
+# db's namespace is its holder container's: adopted, re-adopted after the
+# holder restarts, left unwired while it is stopped.
+docker_checks() {
+  local out="$TMP/$mode/n2" db app web pid
+  db="$(addr_of db)"; app="$(addr_of app)"; web="$(addr_of web)"
+  apply_n2() { lab exec n2 -- env WLNET_ROOT="$out" "$out/etc/wlnet/apply" up; }
+  adopted() {   # /run/netns/wln-n2.db is the holder's current namespace
+    pid="$(docker inspect -f '{{.State.Pid}}' "$HOLDER" 2>/dev/null)" && [[ $pid != 0 ]] &&
+      [[ $(lab exec n2 -- stat -L -c %i /run/netns/wln-n2.db 2>/dev/null) == "$(stat -L -c %i "/proc/$pid/ns/net")" ]]
+  }
+  reach_db() { lab exec n1 -- ping -6 -c1 -W2 "$db" >/dev/null 2>&1; }
+  # db's server: an app container in the holder's namespace.
+  db_app() {
+    docker rm -f "$HOLDER-app" >/dev/null 2>&1 || true
+    docker run -d --name "$HOLDER-app" --network "container:$HOLDER" "$LAB_IMAGE" \
+      httpd -f -p "[::]:5432" >/dev/null
+  }
+  app_reaches_db() {   # as app's user (a declared flow), retried while the server starts
+    for _ in $(seq 10); do probe n1 1002 tcp "$db" 5432 "$app" && return 0; sleep 0.3; done
+    return 1
+  }
+
+  if adopted && reach_db; then
+    pass "netns_from: db's holder container adopted, db reachable"
+  else
+    fail "netns_from: db's holder not adopted"
+  fi
+
+  db_app
+  if app_reaches_db && ! probe n1 1001 tcp "$db" 5432 "$web"; then
+    pass "an app container joined with --network container: serves db as declared (app allowed, web denied)"
+  else
+    fail "db's app container: not reached as declared"
+  fi
+
+  docker restart -t 0 "$HOLDER" >/dev/null
+  apply_n2
+  if adopted && reach_db &&
+     [[ $(lab exec n2 -- ip -o link show | grep -c ' wlnv') -eq 2 ]]; then
+    pass "holder restarted: apply up moves db to its new namespace, the old veth gone"
+  else
+    fail "holder restarted: not re-adopted"
+  fi
+  docker restart -t 0 "$HOLDER-app" >/dev/null
+  if app_reaches_db; then
+    pass "app container restarted into the new namespace: reached again"
+  else
+    fail "app container after the holder's restart: unreachable"
+  fi
+
+  # The watcher re-adopts a restarted holder by itself.
+  lab exec n2 -- setsid sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$TMP/watch.pid" \
+    env WLNET_ROOT="$out" "$out/etc/wlnet/watch" >"$TMP/watch.log" 2>&1 &
+  sleep 1
+  docker restart -t 0 "$HOLDER" >/dev/null
+  for _ in $(seq 30); do adopted && break; sleep 0.3; done
+  if adopted && reach_db; then
+    pass "watch: a restarted holder is re-adopted without anyone running apply"
+  else
+    fail "watch: holder not re-adopted; log: $(tr '\n' ' ' <"$TMP/watch.log")"
+  fi
+  kill -- "-$(<"$TMP/watch.pid")" 2>/dev/null || true
+  wait 2>/dev/null || true
+
+  docker stop -t 0 "$HOLDER" >/dev/null
+  if apply_n2 2>"$TMP/stopped.err" && grep -q "container $HOLDER is not running" "$TMP/stopped.err" &&
+     ! lab exec n2 -- test -e /run/netns/wln-n2.db &&
+     ! lab exec n2 -- ip -6 route show proto 47 | grep -q "^$db " &&
+     lab exec n1 -- ping -6 -c1 -W2 "$(addr_of api)" >/dev/null 2>&1; then
+    pass "holder stopped: apply up leaves db unwired with a notice, the rest wired"
+  else
+    fail "holder stopped: $(cat "$TMP/stopped.err")"
+  fi
+
+  docker rm -f "$HOLDER" "$HOLDER-app" >/dev/null
+  docker run -d --name "$HOLDER" "$LAB_IMAGE" sleep 1d >/dev/null   # with Docker's default network
+  if apply_n2 2>"$TMP/withnet.err" && grep -q 'already has an eth0' "$TMP/withnet.err" &&
+     ! lab exec n2 -- test -e /run/netns/wln-n2.db; then
+    pass "holder with a network of its own: refused with the reason, nothing else disturbed"
+  else
+    fail "holder with a network: $(cat "$TMP/withnet.err")"
+  fi
+  docker_down
 }
 
 # byo: the link belongs to the operator, and wlnet only verifies it.
 byo_checks() {
-  local out1="$TMP/byo/n1" out3="$TMP/byo/n3" pub3 err
+  local out1="$TMP/byo/n1" out3="$TMP/byo/n3" pub3
   if lab exec n1 -- ping -c1 -W2 10.99.0.12 >/dev/null 2>&1; then
     pass "byo: the operator's own traffic on wg0 still flows"
   else
@@ -337,6 +424,7 @@ main() {
     [[ $m == routed || $m == wireguard || $m == byo ]] || { echo "e2e: unknown transport $m" >&2; exit 2; }
   done
   overlay_preflight 2> >(sed 's/^/e2e: /' >&2) || exit 2
+  if docker_lab; then DOCKER_LAB=1; fi
   TMP="$(overlay_tmpdir)" || exit 2
   trap cleanup EXIT
   overlay_build "$TMP"

@@ -21,15 +21,16 @@ workloads:
            public_egress: true }
   app:   { node: n1, kind: process,  user: app,      ports: { http: 3000 },
            source: bound }   # e.g. a rootless container: pasta --outbound
-  db:    { node: n2, kind: docker,   ports: { sql: 5432 } }
-  api:   { node: n2, kind: namespace, ports: { http: 8000 } }
+  db:    { node: n2, kind: netns, ports: { sql: 5432 },
+           netns_from: "docker:wln-db-ns" }   # adopted from a holder container
+  api:   { node: n2, kind: netns, ports: { http: 8000 } }
   cache: { node: n3, kind: process,  user: cache,
            ports: { redis: 6379, metrics: { port: 9121, proto: udp } },
            address: "fdca:cf60:e073:3::cac:e" }   # pinned
 
-# Every path once: same node (web -> app), cross node by uid (app -> cache,
-# tcp and udp), process -> namespace (web -> api), namespace -> process
-# (api -> cache).
+# The flows cover each path once: same node (web -> app), cross node by uid
+# (app -> cache, tcp and udp), process -> netns (web -> api), netns ->
+# process (api -> cache).
 flows:
   - { from: web, to: [app:http, api:http] }
   - { from: app, to: [db:sql, cache] }

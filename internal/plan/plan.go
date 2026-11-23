@@ -128,6 +128,10 @@ type Namespace struct {
 	Link     string
 	MTU      int
 	Addrs    []netip.Addr
+	// Runtime and Container name the running container the namespace is
+	// adopted from (netns_from). Unset, apply creates it.
+	Runtime   string `json:",omitempty"`
+	Container string `json:",omitempty"`
 }
 
 type Spoof struct {

@@ -60,7 +60,7 @@ workloads = ['  bench: { node: n2, kind: process, user: u%d, address: "fdca:cf60
              ' ports: { iperf: 5201, netctl: 12865, netdata: 12866 } }' % buid]
 flows = ["  - { from: web, to: [bench] }"]
 workloads += [f"  b{i:03d}: {{ node: n1, kind: process, user: u{2000 + i}, ports: {{ p: 9000 }} }}" for i in range(1, extra + 1)]
-workloads += [f"  d{i:03d}: {{ node: n2, kind: namespace, ports: {{ p: 9000 }} }}" for i in range(1, extra + 1)]
+workloads += [f"  d{i:03d}: {{ node: n2, kind: netns, ports: {{ p: 9000 }} }}" for i in range(1, extra + 1)]
 flows += [f"  - {{ from: b{i:03d}, to: [d{i:03d}] }}" for i in range(1, extra + 1)]
 decl = once(decl, "\nworkloads:\n", "\nworkloads:\n" + "\n".join(workloads) + "\n")
 decl = once(decl, "policy:\n  mode: enforce", "policy:\n  mode: " + mode)
@@ -126,11 +126,11 @@ bench_transport() {
   wait_listen n2 "$BENCH_UID" tcp 5201 && wait_listen n2 "$BENCH_UID" tcp 12865 ||
     { echo "bench: servers did not start ($MODE)" >&2; exit 1; }
 
-  local v r runs gbps cpu tps lat crr base_gbps="" base_tps="" base_crr=""
+  local v runs gbps cpu tps lat crr base_gbps="" base_tps="" base_crr=""
   for v in "${VARIANTS[@]}"; do
     set_variant "$v"
     runs=()
-    for r in $(seq 1 "$REPS"); do runs+=("$(measure)"); done
+    for _ in $(seq 1 "$REPS"); do runs+=("$(measure)"); done
     if printf '%s\n' "${runs[@]}" | grep -q STALL; then
       printf '%-10s %-9s %s\n' "$MODE" "$v" "STALL: traffic stopped (the variant drops legitimate packets)"
       continue

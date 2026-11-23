@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
-# wlnet lab: a rootless, throwaway multi-node network on your laptop.
+# wlnet lab: a throwaway multi-node network on your laptop.
 #
-# Everything lives inside one unprivileged user + network + mount namespace
-# held open by a background process. Your real network, firewall and /run are
-# never touched; `lab down` (or a reboot) makes it all vanish.
+# Everything lives inside one network and mount namespace held open by a
+# background process, in a user namespace of its own when rootless, without
+# one as root (which real Docker containers need). Your real network,
+# firewall and /run/netns are never touched; `lab down` (or a reboot) removes
+# it all. LAB_ID names an instance, so several labs can run side by side.
 #
 # Topology ("split", the default):
 #
@@ -41,7 +43,8 @@
 set -euo pipefail
 
 SELF="$(readlink -f "$0")"
-STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/wlnet-lab-$(id -u)"
+STATE_DIR="${XDG_RUNTIME_DIR:-/tmp}/wlnet-lab-$(id -u)${LAB_ID:+-$LAB_ID}"
+AS_ROOT=0; [[ $(id -u) == 0 ]] && AS_ROOT=1
 PID_FILE="$STATE_DIR/holder.pid"
 TOPO_FILE="$STATE_DIR/topology"
 
@@ -57,10 +60,11 @@ holder_pid() {
   echo "$pid"
 }
 
-# Run a command inside the lab's namespaces (as uid 0 of the lab userns).
+# Run a command inside the lab's namespaces (rootless: as uid 0 of its userns).
 in_lab() {
   local pid; pid="$(holder_pid)" || die "not running (lab.sh up)"
-  nsenter -t "$pid" -U -n -m --preserve-credentials -- "$@"
+  if [[ $AS_ROOT == 1 ]]; then nsenter -t "$pid" -n -m -- "$@"
+  else nsenter -t "$pid" -U -n -m --preserve-credentials -- "$@"; fi
 }
 
 in_node() {
@@ -154,31 +158,42 @@ cmd_up() {
   command -v nsenter >/dev/null || die "nsenter missing (util-linux)"
   mkdir -p "$STATE_DIR"
 
-  # The holder process keeps the namespaces alive. A private tmpfs on /run
-  # gives `ip netns` its own /run/netns. With a subordinate uid range, uids
-  # 1..65535 are mapped too; without one, only uid 0 exists.
-  local maps=()
-  if subid="$(subid_range /etc/subuid)" && subgid="$(subid_range /etc/subgid)"; then
-    maps=(--map-users="1:${subid%:*}:${subid#*:}" --map-groups="1:${subgid%:*}:${subgid#*:}")
+  # The holder process keeps the namespaces alive; a private tmpfs gives
+  # `ip netns` its own /run/netns. Rootless, it covers all of /run (the
+  # user cannot create /run/netns); as root only /run/netns, so the host's
+  # Docker socket stays visible. With a subordinate uid range, a rootless
+  # lab maps uids 1..65535 too; without one, only uid 0 exists.
+  if [[ $AS_ROOT == 1 ]]; then
+    setsid unshare -nm --propagation private \
+      sh -c 'mkdir -p /run/netns && mount -t tmpfs tmpfs /run/netns && exec sleep infinity' \
+      </dev/null >/dev/null 2>&1 &
   else
-    info "no /etc/subuid range for $(id -un): only uid 0 in the lab"
+    local maps=()
+    if subid="$(subid_range /etc/subuid)" && subgid="$(subid_range /etc/subgid)"; then
+      maps=(--map-users="1:${subid%:*}:${subid#*:}" --map-groups="1:${subgid%:*}:${subgid#*:}")
+    else
+      info "no /etc/subuid range for $(id -un): only uid 0 in the lab"
+    fi
+    setsid unshare -rnm --propagation private "${maps[@]}" \
+      sh -c 'mount -t tmpfs tmpfs /run && mkdir /run/netns && exec sleep infinity' \
+      </dev/null >/dev/null 2>&1 &
   fi
-  setsid unshare -rnm --propagation private "${maps[@]}" \
-    sh -c 'mount -t tmpfs tmpfs /run && mkdir /run/netns && exec sleep infinity' \
-    </dev/null >/dev/null 2>&1 &
   echo $! >"$PID_FILE"
   echo "$topo" >"$TOPO_FILE"
 
-  local i
-  for i in $(seq 50); do
-    in_lab test -d /run/netns 2>/dev/null && break
+  for _ in $(seq 50); do
+    lab_ready 2>/dev/null && break
     sleep 0.1
   done
-  in_lab test -d /run/netns || { cmd_down; die "holder did not start (user namespaces disabled?)"; }
+  lab_ready || { cmd_down; die "holder did not start (user namespaces disabled?)"; }
 
   in_lab bash "$SELF" __setup "$topo"
   info "up ($topo). Try: lab.sh check | lab.sh shell n1"
 }
+
+# The holder execs sleep only once its tmpfs is mounted. setsid, unshare
+# and sh each exec the next, so the pid stays the same throughout.
+lab_ready() { local pid; pid="$(holder_pid)" && [[ $(</proc/"$pid"/comm) == sleep ]]; }
 
 cmd_down() {
   local pid

@@ -22,7 +22,7 @@ transport: { mode: wireguard }
 nodes: { a: { index: 1 }, b: { index: 2 } }
 workloads:
   web: { node: a, kind: process, user: www-data, ports: { http: 80 } }
-  db:  { node: b, kind: docker, ports: { sql: 5432 } }
+  db:  { node: b, kind: netns, netns_from: "docker:db-ns", ports: { sql: 5432 } }
 flows:
   - { from: web, to: db:sql }
 `
@@ -63,7 +63,7 @@ transport: { mode: vxlan }
 nodes: { a: { index: 1 }, b: { index: 1 } }
 workloads:
   web: { node: c, kind: process, ports: { http: 80 } }
-  db:  { node: b, kind: docker, user: root }
+  db:  { node: b, kind: netns, user: root }
   a:   { node: a, kind: process, user: x }
 flows:
   - { from: web, to: [db:sql, nope] }
@@ -77,7 +77,7 @@ flows:
 		"index 1 already used",
 		`node "c" not declared`,
 		"needs user",
-		"user does not apply to kind docker",
+		"user does not apply to kind netns",
 		"clashes with a node",
 		`destination "db" has no ports`,
 		`unknown destination workload "nope"`,
@@ -153,10 +153,27 @@ func TestSource(t *testing.T) {
 	for repl, want := range map[string]string{
 		"web: { node: a, kind: process, user: www-data, source: bound }": "",
 		"web: { node: a, kind: process, user: www-data, source: rule }":  `source: "rule", want bound or unset`,
-		"web: { node: a, kind: namespace, source: bound }":               "source: only for kind process",
-		"web: { node: a, kind: rootless, user: www-data }":               `kind "rootless", want process, namespace or docker`,
+		"web: { node: a, kind: netns, source: bound }":                   "source: only for kind process",
+		"web: { node: a, kind: rootless, user: www-data }":               `kind "rootless", want process or netns`,
 	} {
 		_, err := load(t, strings.Replace(valid, web, repl, 1))
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: want %q, got %v", repl, want, err)
+		}
+	}
+}
+
+func TestNetnsFrom(t *testing.T) {
+	const db = `db:  { node: b, kind: netns, netns_from: "docker:db-ns", ports: { sql: 5432 } }`
+	for repl, want := range map[string]string{
+		db: "",
+		`db:  { node: b, kind: netns, netns_from: "podman:db-ns", ports: { sql: 5432 } }`: `runtime "podman", want one of [docker]`,
+		`db:  { node: b, kind: netns, netns_from: "docker:", ports: { sql: 5432 } }`:      `"" is not a container name`,
+		`db:  { node: b, kind: netns, netns_from: "docker:a b", ports: { sql: 5432 } }`:   `"a b" is not a container name`,
+		`db:  { node: b, kind: process, user: x, netns_from: "docker:db-ns" }`:            "netns_from: only for kind netns",
+		`db:  { node: b, kind: docker, ports: { sql: 5432 } }`:                            `kind "docker", want process or netns`,
+	} {
+		_, err := load(t, strings.Replace(valid, db, repl, 1))
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 			t.Errorf("%s: want %q, got %v", repl, want, err)
 		}

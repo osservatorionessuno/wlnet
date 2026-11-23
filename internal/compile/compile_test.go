@@ -398,13 +398,21 @@ func TestWorkloadLinkPrefixIsUnique(t *testing.T) {
 func TestNamespaceKind(t *testing.T) {
 	d, f := lab(t)
 	p := mustCompile(t, d, f, "n2")
-	if len(p.Namespaces) != 1 {
+	if len(p.Namespaces) != 2 {
 		t.Fatalf("namespaces: %+v", p.Namespaces)
 	}
-	ns := p.Namespaces[0]
+	byName := map[string]plan.Namespace{}
+	for _, n := range p.Namespaces {
+		byName[n.Workload] = n
+	}
+	ns := byName["api"]
 	if ns.Name != "wln-n2.api" || !strings.HasPrefix(ns.Link, plan.WorkloadLinkPrefix) ||
-		ns.MTU != p.MTU || len(ns.Addrs) != 1 {
+		ns.MTU != p.MTU || len(ns.Addrs) != 1 || ns.Runtime != "" {
 		t.Fatalf("namespace: %+v", ns)
+	}
+	// db's namespace is adopted from its holder, with the same wiring.
+	if db := byName["db"]; db.Name != "wln-n2.db" || db.Runtime != "docker" || db.Container != "wln-db-ns" {
+		t.Fatalf("adopted namespace: %+v", db)
 	}
 	// Host route to the namespace, sourced from the node's own address.
 	found := false
@@ -428,7 +436,7 @@ func TestNamespaceKind(t *testing.T) {
 
 	// A user's table on a node with a namespaced workload routes to it with
 	// the user's workload as source.
-	d.Workloads["api"] = decl.Workload{Node: "n1", Kind: decl.KindNamespace, Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
+	d.Workloads["api"] = decl.Workload{Node: "n1", Kind: decl.KindNetns, Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
 	p = mustCompile(t, d, f, "n1")
 	api := mustHosts(t, d, f)["api"]
 	for _, u := range p.UserRules {
@@ -445,9 +453,9 @@ func TestNamespaceKind(t *testing.T) {
 
 	// No user for namespaced workloads.
 	d, f = lab(t)
-	d.Workloads["api"] = decl.Workload{Node: "n2", Kind: decl.KindNamespace, User: "x", Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
+	d.Workloads["api"] = decl.Workload{Node: "n2", Kind: decl.KindNetns, User: "x", Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
 	_, err := Compile(d, f, "n2")
-	wantErr(t, err, "user does not apply to kind namespace")
+	wantErr(t, err, "user does not apply to kind netns")
 }
 
 func TestPolicyElements(t *testing.T) {
