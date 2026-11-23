@@ -481,6 +481,7 @@ EOF
   for f in "$TMP"/l-*.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
 
   listener_checks
+  freebind_checks
 
   if [[ ${DOCKER_LAB:-0} == 1 ]]; then docker_checks
   else skip "netns_from: adopting a real Docker container's namespace (needs root and a Docker daemon)"; fi
@@ -598,6 +599,58 @@ listener_checks() {
   else
     fail "wlnet check, IPv4-only server: $(grep web:http <<<"$out1")"
   fi
+}
+
+# With IPV6_FREEBIND any uid can send from an address that is not local,
+# no privilege needed: a namespaced workload's address, an unassigned one in
+# the node's /64, or another node's workload's. Policy is flushed on both
+# ends (as in log or off mode), so only the identity layer decides.
+FREEBIND_SEND_PY='
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.setsockopt(socket.IPPROTO_IPV6, 78, 1)   # IPV6_FREEBIND
+try:
+    s.bind((sys.argv[1], 0)); s.sendto(b"forged", (sys.argv[2], 9121))
+except OSError:
+    pass
+'
+FREEBIND_RECV_PY='
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind((sys.argv[1], 9121)); s.settimeout(3)
+try:
+    d, peer = s.recvfrom(64); print(peer[0])
+except OSError:
+    pass
+'
+freebind_checks() {
+  local api src got before
+  api="$(addr_of api)"
+  lab exec n2 -- nft flush chain inet wlnet policy_out
+  lab exec n3 -- nft flush chain inet wlnet policy_in
+  for src in "$api" "${api%:*:*:*:*}::dead"; do
+    before="$(counter n2 spoof_drops)"
+    got="$(as_wl n3 1003 python3 -c "$FREEBIND_RECV_PY" "$cache" & sleep 0.5
+           as_wl n2 1005 python3 -c "$FREEBIND_SEND_PY" "$src" "$cache"; wait)"
+    if [[ -z $got && $(counter n2 spoof_drops) -gt $before ]]; then
+      pass "another uid on n2 sending from $src (IPV6_FREEBIND, no policy): dropped on n2 (spoof_drops)"
+    else
+      fail "forged source $src from n2: received on n3 as '$got'"
+    fi
+  done
+
+  # Another node's workload's address. In routed mode nothing on the
+  # receiver would stop it (the source is a peer's /64 arriving on the
+  # underlay, as a forger's would), so the sending node must.
+  lab exec n1 -- nft flush chain inet wlnet policy_in
+  before="$(counter n2 spoof_drops)"
+  got="$(as_wl n1 1001 python3 -c "$FREEBIND_RECV_PY" "$web" & sleep 0.5
+         as_wl n2 1005 python3 -c "$FREEBIND_SEND_PY" "$cache" "$web"; wait)"
+  if [[ -z $got && $(counter n2 spoof_drops) -gt $before ]]; then
+    pass "another uid on n2 sending as cache, a workload on n3 (IPV6_FREEBIND, no policy): dropped on n2 (spoof_drops)"
+  else
+    fail "n2 sending as n3's cache: received on n1 as '$got'"
+  fi
+  overlay_apply "$TMP" "$mode" n1 n2 n3 >/dev/null
 }
 
 # db's namespace is its holder container's: adopted, re-adopted after the

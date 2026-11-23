@@ -128,7 +128,7 @@ table inet wlnet {
 	}
 	b.WriteString("\n")
 
-	counters := []string{"rpf_drops", "spoof_drops", "entry_drops"}
+	counters := []string{"rpf_drops", "spoof_drops", "outside_drops", "entry_drops"}
 	if policy {
 		counters = append(counters, "policy_denied")
 	}
@@ -156,20 +156,40 @@ table inet wlnet {
 		# overlay sources: the reply must leave where the packet came in
 		ip6 saddr %[1]s iifname != "lo" fib saddr . iif oif missing counter name "rpf_drops" drop
 
+		# A workload's veth carries the overlay and nothing else: not the
+		# host's services through fe80::1 or its non-overlay addresses,
+		# which policy never sees, not the underlay or anything else a route
+		# set up inside the namespace would reach, not IPv4. (Through the
+		# node's overlay addresses, only policy in enforce keeps the host's
+		# listeners closed.) Matched positively: a negated ip6 match would
+		# let IPv4 fall through.
+		iifname @local_workload_links icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
+		iifname @local_workload_links ip6 daddr %[1]s accept
+		iifname @local_workload_links counter name "outside_drops" drop
+
 		# the overlay is reachable only through the overlay
 		ip6 daddr %[1]s iifname "lo" accept
-		ip6 daddr %[1]s iifname @local_workload_links accept
-		ip6 daddr %[1]s iifname %[2]q ip6 saddr @peer_subnets accept
+		# from the transport, only for this node's /64: a node is no transit
+		# router between its peers (in policy log or off, nothing else
+		# would stop it)
+		ip6 daddr %[4]s iifname %[2]q ip6 saddr @peer_subnets accept
 		ip6 daddr %[1]s counter name "entry_drops" drop
 	}
 
 	chain spoof {
 		type filter hook output priority -150; policy accept;
 
+		# Through this hook, only the node itself and its process workloads
+		# send from the overlay: namespaced workloads' traffic is forwarded,
+		# and other nodes' addresses are theirs. Any other address, such as
+		# another workload's or one not yet assigned, needs no privilege to
+		# bind (IPV6_FREEBIND).
+		oifname != "lo" ip6 saddr %[1]s ip6 saddr != %[3]s ip6 saddr != @workload_addrs counter name "spoof_drops" drop
+
 		# process workloads: their addresses leave the node only from their uid
 		oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop
 	}
-`, id.OverlayPrefix, id.TransportLink)
+`, id.OverlayPrefix, id.TransportLink, p.NodeAddress, p.NodeSubnet)
 
 	if policy {
 		verdict := "drop"

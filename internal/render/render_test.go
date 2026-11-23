@@ -129,7 +129,7 @@ func TestRoutedFiles(t *testing.T) {
 	contains(t, files, "etc/wlnet/provider-routes.txt", "fdca:cf60:e073:3::/64 via fd00:b::13")
 	// The underlay interface is the transport link in routed mode.
 	contains(t, files, "etc/wlnet/wlnet.nft",
-		`ip6 daddr fdca:cf60:e073::/48 iifname "eth0" ip6 saddr @peer_subnets accept`)
+		`ip6 daddr fdca:cf60:e073:1::/64 iifname "eth0" ip6 saddr @peer_subnets accept`)
 }
 
 func TestIdentityFilter(t *testing.T) {
@@ -140,10 +140,19 @@ func TestIdentityFilter(t *testing.T) {
 		"elements = { fdca:cf60:e073:2::/64, fdca:cf60:e073:3::/64 }",
 		`ip6 saddr fdca:cf60:e073::/48 iifname != "lo" fib saddr . iif oif missing counter name "rpf_drops" drop`,
 		`ip6 daddr fdca:cf60:e073::/48 iifname "lo" accept`,
-		`ip6 daddr fdca:cf60:e073::/48 iifname "wlnwg" ip6 saddr @peer_subnets accept`,
+		`ip6 daddr fdca:cf60:e073:1::/64 iifname "wlnwg" ip6 saddr @peer_subnets accept`,
+		// Not the whole prefix: a node is no transit router between peers.
 		`ip6 daddr fdca:cf60:e073::/48 counter name "entry_drops" drop`,
+		// A workload's veth carries only the overlay: not the host's
+		// services on fe80::1, not whatever a route in the namespace
+		// reaches, and not IPv4. Hence positive matches, then a drop.
+		"iifname @local_workload_links ip6 daddr fdca:cf60:e073::/48 accept\n\t\tiifname @local_workload_links counter name \"outside_drops\" drop",
 		// Anti-spoofing: one set lookup per direction, whatever the count.
 		`oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop`,
+		// No other overlay source leaves through output. Namespaced
+		// workloads' traffic is forwarded, other nodes' addresses are
+		// theirs, and the rest is unassigned.
+		`oifname != "lo" ip6 saddr fdca:cf60:e073::/48 ip6 saddr != fdca:cf60:e073:1::1 ip6 saddr != @workload_addrs counter name "spoof_drops" drop`,
 		`iifname @local_workload_links iifname . ip6 saddr != @link_addrs counter name "spoof_drops" drop`,
 		// Link-local from a veth: neighbor discovery passes, and the rest
 		// is dropped uncounted, since router solicitations are not spoofing.
@@ -205,6 +214,9 @@ func TestPolicyChains(t *testing.T) {
 		if !strings.Contains(nft, want) {
 			t.Errorf("missing %q", want)
 		}
+	}
+	if strings.Contains(nft, `ip6 daddr fdca:cf60:e073::/48 iifname "wlnwg"`) {
+		t.Error("the transport accepts the whole prefix: a node would forward between its peers")
 	}
 	if strings.Contains(nft, "ip6 daddr != ") {
 		t.Error("negated ip6 match in the ruleset: it never matches IPv4 packets, which then fall through")

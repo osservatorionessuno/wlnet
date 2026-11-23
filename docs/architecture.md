@@ -55,9 +55,9 @@ and `apply down` when stopped. `wlnet-watch.service` runs `watch`. Both
 log to the journal, and `apply` takes a lock so they never apply at
 once. `wlnet check` prints one line per finding, `ok` or `WARN`, and
 exits 1 on any `WARN`. The firewall's counters (`spoof_drops`,
-`rpf_drops`, `entry_drops` and `policy_denied`) stay at 0 in normal
-running, apart from underlay noise in `entry_drops` and denied flows in
-`policy_denied`, which are also logged with the prefix
+`rpf_drops`, `outside_drops`, `entry_drops` and `policy_denied`) stay at
+0 in normal running, apart from underlay noise in `entry_drops` and
+denied flows in `policy_denied`, which are also logged with the prefix
 `wlnet policy denied:`.
 
 Everything wlnet creates is named `wln…`, tagged with route protocol 47,
