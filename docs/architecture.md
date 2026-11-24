@@ -2,7 +2,8 @@
 
 How wlnet is built and why. To use it, start with the [README](../README.md)
 and [getting started](getting-started.md). Every key, command and name is
-[listed below](#inputs-commands-and-files).
+[listed below](#inputs-commands-and-files), and what each layer protects
+against is in the [threat model](threat-model.md).
 
 ## Goals and non-goals
 
@@ -183,9 +184,8 @@ workload's address only through `wln0` and `lo`.
 
 Bindings live in concatenated nftables sets, so each check is one rule
 whatever the number of workloads. The identity layer has no log mode,
-because policy would mean nothing without it. It does not stop a process
-with `CAP_NET_RAW` on the machine, which can forge packets as its
-workloads.
+because policy would mean nothing without it. What it does and does not
+stop is in the [threat model](threat-model.md).
 
 ### Policy on both ends
 

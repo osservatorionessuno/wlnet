@@ -87,7 +87,8 @@ Known limits:
 - Renaming or moving a workload changes its address.
 
 Planned next: an egress filter that closes the `CAP_NET_RAW` gap, an
-optional nftables flowtable, and `.deb` and `.rpm` packages.
+optional nftables flowtable, and `.deb` and `.rpm` packages. See the
+[threat model](docs/threat-model.md) for the limits in detail.
 
 ## Install
 
@@ -112,6 +113,8 @@ Your deployment tool places the compiled files under `/etc/wlnet`, and
   each runtime, and its address and name.
 - [Architecture](docs/architecture.md): how it is built, the reasons
   behind the main decisions, and every key, command and name.
+- [Threat model](docs/threat-model.md): what is protected, against whom,
+  and where that stops.
 
 ## Development
 

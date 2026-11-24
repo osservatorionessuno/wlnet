@@ -13,7 +13,8 @@ its namespace in one of three ways.
 
 Prefer `netns`: nothing else can send from a namespaced workload's
 address. Use `process` only for software that must share the host's
-network. Every key is in [architecture](architecture.md#declarations-declyml).
+network ([threat model](threat-model.md)). Every key is in
+[architecture](architecture.md#declarations-declyml).
 
 ## What every netns workload gets
 
