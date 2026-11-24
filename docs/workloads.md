@@ -115,7 +115,7 @@ services:
 - A holder that is not running leaves its workload unwired with a
   notice; the watcher wires it when the holder starts.
 - The holder may keep a Docker network and its published ports while
-  an existing service moves over. The
+  an existing service moves over ([adopting](adopting.md)). The
   end state is `network_mode: none`.
 
 ## netns with user: rootless Podman

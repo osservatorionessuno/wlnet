@@ -240,22 +240,6 @@ their own.
 The watcher keeps no plan in memory: every apply reads it from disk.
 Stopping the watcher breaks nothing except drift repair.
 
-### Host firewalls
-
-In nftables an `accept` ends a packet's walk through one base chain only,
-and a `drop` in any other table on the same hook is final. So ufw,
-firewalld and Docker's IPv6 rules can drop overlay traffic whatever
-wlnet's table allows: WireGuard's UDP port and traffic arriving on the
-transport link at input, and traffic to and from namespaced workloads at
-forward. wlnet never touches another tool's rules. The operator allows
-these paths once, in that tool's configuration: the overlay's UDP port,
-input on the transport link (routed mode: the overlay prefix on the
-underlay interface), and forwarding between the transport link and
-`wlnv+`, both ways, and among `wlnv+`. Allowing them wholesale is safe,
-because the overlay's own filter checks identity and policy on the same
-paths. `wlnet check` reports other firewall chains that can drop
-overlay traffic.
-
 ### Names are files, not DNS
 
 Names such as `db.wln` are compiled with everything else into a hosts

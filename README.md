@@ -111,6 +111,8 @@ Your deployment tool places the compiled files under `/etc/wlnet`, and
   a first network of two machines.
 - [Workloads](docs/workloads.md): each kind of workload, how it joins with
   each runtime, and its address and name.
+- [Adopting](docs/adopting.md): moving existing machines and services onto
+  the overlay, host firewalls included.
 - [Architecture](docs/architecture.md): how it is built, the reasons
   behind the main decisions, and every key, command and name.
 - [Threat model](docs/threat-model.md): what is protected, against whom,
