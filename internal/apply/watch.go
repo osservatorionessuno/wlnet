@@ -225,26 +225,35 @@ const minGap, maxGap = 5 * time.Second, time.Minute
 // repairer re-applies a table that drifted, backing off if something keeps
 // undoing it.
 type repairer struct {
-	a    *Applier
-	last time.Time     // the last repair
-	gap  time.Duration // the least time between repairs, doubling up to maxGap
-	now  func() time.Time
-	wait func(time.Duration)
+	a     *Applier
+	last  time.Time     // the last repair
+	gap   time.Duration // the least time between repairs, doubling up to maxGap
+	quick int           // repairs in a row, each within gap of the one before
+	now   func() time.Time
+	wait  func(time.Duration)
 }
 
-// repair re-applies at once, unless the table drifted again within gap of
-// the last repair: then the overlay is withdrawn first (no overlay address
-// without its filter, as when a reload fails), and re-applied after the
-// gap, which doubles. A quiet gap resets it.
+// burst repairs in a row are made at once: a tool that reloads in steps
+// undoes the table more than once (a stock nftables.service restart
+// flushes the ruleset twice).
+const burst = 3
+
+// repair re-applies at once, up to burst times in a row. Past that,
+// something keeps undoing the table: the overlay is withdrawn first (no
+// overlay address without its filter, as when a reload fails), and
+// re-applied after the gap, which doubles. A quiet gap resets both.
 func (r *repairer) repair() {
-	if since := r.now().Sub(r.last); !r.last.IsZero() && since < r.gap {
-		r.a.notice("watch: table inet %s undone again within %s: overlay withdrawn, re-applying in %s",
-			plan.Table, r.gap, r.gap-since)
+	since := r.now().Sub(r.last)
+	if r.last.IsZero() || since >= r.gap {
+		r.gap, r.quick = minGap, 0
+	}
+	r.quick++
+	if r.quick > burst {
+		r.a.notice("watch: table inet %s undone %d times within %s of each other: overlay withdrawn, re-applying in %s",
+			plan.Table, r.quick, r.gap, r.gap-since)
 		r.a.withdrawNow()
 		r.wait(r.gap - since)
 		r.gap = min(2*r.gap, maxGap)
-	} else {
-		r.gap = minGap
 	}
 	r.a.notice("watch: table inet %s is not what apply loaded (deleted, flushed or edited): re-applying", plan.Table)
 	r.a.upFromDisk("")

@@ -749,8 +749,21 @@ func TestRepair(t *testing.T) {
 		t.Errorf("waited %v before the first repair", waited)
 	}
 
-	// Again a second later: something keeps undoing the table. The overlay
-	// is withdrawn before the wait, never left up without its filter.
+	// Again within a second, up to burst in a row (a tool reloading in
+	// steps): at once, nothing withdrawn.
+	for i := 1; i < burst; i++ {
+		clock = clock.Add(time.Second)
+		run.calls = nil
+		r.repair()
+		run.has(t, "nft -f")
+		run.lacks(t, withdrawn)
+	}
+	if len(waited) != 0 {
+		t.Errorf("waited %v within the burst", waited)
+	}
+
+	// Once more: something keeps undoing the table. The overlay is
+	// withdrawn before the wait, never left up without its filter.
 	clock = clock.Add(time.Second)
 	run.calls = nil
 	r.repair()
