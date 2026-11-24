@@ -1,7 +1,8 @@
 # Architecture
 
-How wlnet is built and why. To use it, start with the [README](../README.md).
-Every key, command and name is [listed below](#inputs-commands-and-files).
+How wlnet is built and why. To use it, start with the [README](../README.md)
+and [getting started](getting-started.md). Every key, command and name is
+[listed below](#inputs-commands-and-files).
 
 ## Goals and non-goals
 

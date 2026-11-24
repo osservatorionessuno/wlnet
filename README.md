@@ -106,6 +106,8 @@ Your deployment tool places the compiled files under `/etc/wlnet`, and
 
 ## Documentation
 
+- [Getting started](docs/getting-started.md): the lab on your laptop, then
+  a first network of two machines.
 - [Architecture](docs/architecture.md): how it is built, the reasons
   behind the main decisions, and every key, command and name.
 
