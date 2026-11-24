@@ -27,23 +27,48 @@ address".
 ## Firewalls already on the machines
 
 This is the most common reason a first deployment fails. In nftables an
-`accept` in one table does not stop another table from dropping, so the
-rules of ufw, firewalld and Docker see overlay traffic too, and their
-defaults drop some of it. wlnet never touches another tool's rules, so
-allow these once in that tool's configuration:
+`accept` in one table does not stop another table from dropping. Pings
+and WireGuard get through, but by default:
 
-- the overlay's UDP port (51820 by default) between the machines;
-- input on the transport interface (routed mode: the overlay prefix on
-  the underlay interface);
-- forwarding between the transport interface and the workload
-  interfaces `wlnv+`, both ways, and among `wlnv+` (ufw's routed policy,
-  Docker's `DOCKER-USER` chain when its IPv6 filtering is on).
+- **ufw** drops traffic forwarded to `netns` workloads and rejects
+  traffic to `process` workloads;
+- **firewalld** drops traffic forwarded to `netns` workloads;
+- **Docker with IPv6 filtering on** (`"ip6tables": true`) drops traffic
+  forwarded to `netns` workloads, its own holders included.
 
-The transport interface is `wlnwg` in WireGuard mode (your link with
-`transport.link`) and the underlay interface in routed mode. Allowing
-the paths wholesale is safe, because the overlay's own filter checks
-identity and policy on them. `wlnet check` reports other firewall chains
-that can drop overlay traffic.
+A plain `nftables.service` ruleset and Docker without IPv6 filtering
+drop nothing. wlnet never touches another tool's rules, so add these
+allowances in that tool's configuration. The transport interface is
+`wlnwg` in WireGuard mode (your link with `transport.link`) and the
+underlay interface in routed mode.
+
+```
+# ufw
+ufw allow 51820/udp
+ufw allow in on wlnwg        # routed: ufw allow in on <underlay> to <overlay prefix>
+ufw route allow in on wlnwg
+ufw route allow out on wlnwg
+ufw route allow in on wlnv+
+ufw route allow out on wlnv+
+
+# firewalld
+firewall-cmd --permanent --zone=trusted --add-source=<overlay prefix>
+firewall-cmd --permanent --add-port=51820/udp      # WireGuard mode
+firewall-cmd --reload
+
+# Docker's IPv6 filtering (persist with whatever restores ip6tables rules)
+ip6tables -I DOCKER-USER -i wlnwg -j ACCEPT
+ip6tables -I DOCKER-USER -o wlnwg -j ACCEPT
+ip6tables -I DOCKER-USER -i wlnv+ -j ACCEPT
+ip6tables -I DOCKER-USER -o wlnv+ -j ACCEPT
+# routed: -i/-o <underlay> with -d/-s <overlay prefix> instead of wlnwg
+```
+
+Docker, Podman and pasta need none of these rules. Allowing the paths
+wholesale is safe, because the overlay's own filter checks identity and
+policy on them. `wlnet check` keeps noting other firewall chains that
+can drop overlay traffic, since it cannot tell whether their rules let
+it through, so test with a declared flow.
 
 ## An existing WireGuard mesh
 
