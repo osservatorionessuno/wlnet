@@ -55,16 +55,11 @@ set -euo pipefail
 # shellcheck source=lab/lib.sh
 source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 
-FAILS=0
-SUITE=""
-RESULTS=()
-pass() { printf '  ok    %s\n' "$*"; RESULTS+=("$SUITE"$'\t'ok$'\t'"$*"); }
-fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); RESULTS+=("$SUITE"$'\t'fail$'\t'"$*"); }
-
 TMP=""
 cleanup() {
   local f
   for f in "$TMP"/*.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; done
+  [[ -n $TMP ]] && pause_down "$TMP"
   lab down >/dev/null 2>&1 || true
   [[ -n $TMP ]] && rm -rf "$TMP"
 }
@@ -145,18 +140,16 @@ while True:
 run_as() {
   local who="$1" node="$2"; shift 2
   case "$who" in
-    user)    lab exec "$node" -- setpriv --reuid 1005 --regid 1005 --clear-groups "$@" ;;
+    user)    as_wl "$node" 1005 "$@" ;;
     net_raw) lab exec "$node" -- setpriv --reuid 1005 --regid 1005 --clear-groups \
                --inh-caps +net_raw --ambient-caps +net_raw "$@" ;;
     root)    lab exec "$node" -- setpriv --bounding-set "$DOCKER_CAPS" "$@" ;;
   esac
 }
 
-counter() { lab exec "$1" -- nft list counter inet wlnet "${2:-spoof_drops}" | awk '/packets/ { print $2 }'; }
-
 run_transport() {
   local mode="$1"
-  SUITE="adversarial/$mode"
+  SUITE="$mode"
   echo "== transport: $mode"
   overlay_lab_up "$mode" "$TMP" >/dev/null 2>&1 || { fail "lab setup ($mode)"; return; }
   local hosts="$TMP/$mode/n1/etc/wlnet/hosts"
@@ -386,27 +379,7 @@ main() {
   overlay_build "$TMP"
   for m in "${modes[@]}"; do run_transport "$m"; done
   if [[ -n ${ADV_JUNIT:-} ]]; then
-    python3 - "$ADV_JUNIT" "${RESULTS[@]}" <<'EOF'
-import sys
-from xml.sax.saxutils import escape, quoteattr
-out, rows = sys.argv[1], [r.split("\t", 2) for r in sys.argv[2:]]
-suites = {}
-for suite, status, text in rows:
-    suites.setdefault(suite, []).append((status, text))
-with open(out, "w") as f:
-    f.write('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="adversarial">\n')
-    for suite, cases in suites.items():
-        fails = sum(s == "fail" for s, _ in cases)
-        f.write(f'  <testsuite name={quoteattr(suite)} tests="{len(cases)}" failures="{fails}">\n')
-        for status, text in cases:
-            name = quoteattr(text[:200])
-            f.write(f'    <testcase classname={quoteattr(suite)} name={name}>')
-            if status == "fail":
-                f.write(f'<failure message={name}>{escape(text)}</failure>')
-            f.write('</testcase>\n')
-        f.write('  </testsuite>\n')
-    f.write('</testsuites>\n')
-EOF
+    junit "$ADV_JUNIT" adversarial
   fi
   echo
   if [[ $FAILS -eq 0 ]]; then echo "adversarial: all cases blocked or documented"

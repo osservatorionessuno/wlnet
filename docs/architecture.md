@@ -6,8 +6,8 @@ Every key, command and name is [listed below](#inputs-commands-and-files).
 ## Goals and non-goals
 
 wlnet is a private IPv6 network for a handful of Linux machines running a
-fixed set of workloads: Docker containers, services and containers in
-network namespaces, and plain processes. Every workload has
+fixed set of workloads: Docker containers, rootless Podman containers,
+services in network namespaces and plain processes. Every workload has
 its own address, that address is its identity, and policy is a list of
 flows between workloads, checked on both ends. The machine side is one
 static binary that needs `ip`, `nft` and `wg`, with no dependency on a
@@ -147,6 +147,22 @@ attaches the holder's namespace under the same name and wires it like
 any other. A restarted holder has a new namespace, which the
 watcher sees on Docker's event stream and wires again.
 
+### Rootless Podman
+
+An unprivileged user cannot create a veth into the host, but root can
+create one into a namespace the user can join. So wlnet creates a rootless
+workload's network namespace inside the user's own user namespace, the
+one Podman's pause process holds. The user's containers join it with
+`--network ns:`, and pasta attaches alongside for internet access.
+
+The user is the workload's identity as much as the veth, since a rootless
+user can enter every network namespace it owns. The compiler refuses two
+workloads with the same user on a machine. `apply` checks the pause
+process the user's files point to, then works through an open handle,
+never the PID again. When Podman recreates its user namespace, the
+watcher notices and builds the namespace again. Nothing the
+user controls can make the apply fail for the rest of the machine.
+
 ### The identity layer, and why filters inside namespaces
 
 Linux accepts a packet for any local address on any interface, so a
@@ -158,10 +174,10 @@ an extra layer. The kernel's `rp_filter` cannot do this job: it covers
 only IPv4 and checks sources, not destinations.
 
 The same gap exists inside a namespace that also has a runtime network.
-A co-tenant on a Docker bridge could send a packet to the workload's
-overlay address that never crosses the host. So `apply` loads a small
-table inside every namespace it wires, accepting the workload's address
-only through `wln0` and `lo`.
+A co-tenant on a Docker bridge, or on pasta's side, could send a packet to
+the workload's overlay address that never crosses the host. So `apply`
+loads a small table inside every namespace it wires, accepting the
+workload's address only through `wln0` and `lo`.
 
 Bindings live in concatenated nftables sets, so each check is one rule
 whatever the number of workloads. The identity layer has no log mode,
@@ -211,9 +227,11 @@ follows nftables events. When the table's digest differs from what
 table gets re-applies backed off up to a minute apart, and while they
 wait the overlay is withdrawn.
 
-A failed `apply up`, such as a route whose next hop is not reachable yet
-at boot, is retried the same way until one succeeds. The watcher also
-follows Docker's events, to wire a restarted holder.
+A failed or incomplete `apply up`, such as a route whose next hop is not
+reachable yet at boot, is retried the same way until one succeeds. The
+watcher also follows Docker's events, to wire a restarted holder, and
+checks rootless users' Podman user namespaces, every 5 seconds while a
+workload waits and every minute otherwise.
 
 The watcher keeps no plan in memory: every apply reads it from disk.
 Stopping the watcher breaks nothing except drift repair. It does not
@@ -284,7 +302,7 @@ with its line.
 | `nodes.<name>.policy` | overrides `policy.mode` on this node |
 | `workloads.<name>.node` | required: a node, a list of nodes or `"*"`, one instance per node, `<name>.<node>` |
 | `workloads.<name>.kind` | required: `netns` or `process` |
-| `workloads.<name>.user` | `process`: required, the socket owner |
+| `workloads.<name>.user` | `process`: required, the socket owner; `netns`: the rootless Podman user |
 | `workloads.<name>.ports` | named ports: `{ http: 8080 }` (TCP) or `{ dns: { port: 53, proto: udp } }` |
 | `workloads.<name>.netns_from` | `docker:<container>`: adopt that container's namespace |
 | `workloads.<name>.source` | `process`: `bound` if the application binds its address itself |
@@ -307,9 +325,9 @@ Per node, under `nodes:`, merged from each machine's `wlnet facts`:
 wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
 wlnet hosts -d decl.yml [-json]
 wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]
-wlnet apply [-d DIR] [-state DIR] [-node NODE] up|down
-wlnet watch [-d DIR] [-state DIR]
-wlnet check [-d DIR] [-state DIR]
+wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] up|down
+wlnet watch [-d DIR] [-state DIR] [-run-user DIR]
+wlnet check [-d DIR] [-state DIR] [-run-user DIR]
 ```
 
 `compile` and `hosts` run anywhere; the others run on a node as root.
@@ -333,8 +351,8 @@ and `table inet wlnet_ns` in each namespace.
 
 ## Related projects
 
-No other project combines a compiled design without a control plane with
-per-workload identity across Docker, other container runtimes and plain
+No other project combines a compiled design without a control plane
+with per-workload identity across Docker, rootless containers and plain
 processes. The closest relatives:
 
 - [Uncloud](https://uncloud.run) has almost the same transport, a

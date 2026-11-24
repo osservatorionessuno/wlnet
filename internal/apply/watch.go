@@ -29,7 +29,8 @@ func adopted(p *plan.Plan) []string {
 }
 
 // Watch keeps the node as planned between deploys, re-applying when
-//   - the last apply up failed, until one succeeds;
+//   - the last apply up was incomplete (failed, or left a workload
+//     waiting), until one is complete;
 //   - the overlay's table no longer holds what apply loaded: another tool
 //     flushed the ruleset (a stock nftables.service restart does), or the
 //     table was edited; and
@@ -40,49 +41,101 @@ func adopted(p *plan.Plan) []string {
 // effect at the next event. Watch returns when ctx is done.
 func (a *Applier) Watch(ctx context.Context) error {
 	go a.watchRuleset(ctx)
-	go a.retryFailed(ctx)
+	go a.retryIncomplete(ctx)
 	a.watchContainers(ctx)
 	return nil
 }
 
-// retryFailed re-applies while the last apply up failed: a route whose next
-// hop was not reachable yet (at boot), a table another tool holds, a plan
-// that does not load. Some clear by themselves, others once someone fixes
-// them; either way the next attempt finds out. The wait starts at minGap
-// and doubles up to maxGap while it keeps failing, and each distinct failure
-// is logged once, not at every attempt. apply down clears the record, so a
-// stopped overlay stays stopped.
-func (a *Applier) retryFailed(ctx context.Context) {
+// retryIncomplete re-applies while the last apply up was incomplete: it
+// failed (a route whose next hop was not reachable yet, at boot; a table
+// another tool holds; a plan that does not load), retried at once and then
+// backing off from minGap to maxGap. Some of these clear by themselves,
+// others once someone acts; either way the next attempt finds out, and each
+// distinct reason is logged once. When the apply was complete, or waits only
+// for rootless workloads, an apply would change something only once one of
+// their users' Podman user namespaces did (it appeared, or was recreated by
+// podman system migrate): that is checked, cheaply, every minGap while they
+// wait and every maxGap otherwise, and only then applied. apply down clears
+// the record, so a stopped overlay stays stopped.
+func (a *Applier) retryIncomplete(ctx context.Context) {
 	wait := minGap
 	reported := ""
+	var checked time.Time // the last owner check while complete
 	for ctx.Err() == nil {
 		sleep(ctx, wait)
-		if !a.Failed() {
+		why := a.Incomplete()
+		if why == "" || strings.HasPrefix(why, waitingFor) {
+			// The record is read every minGap: a failed apply up is
+			// retried at once. The owners, only every maxGap while
+			// nothing waits.
+			wait = minGap
+			if why == "" {
+				reported = ""
+				if time.Since(checked) < maxGap {
+					continue
+				}
+				checked = time.Now()
+			}
+			if !a.ownersChanged() {
+				continue
+			}
+			a.notice("watch: a rootless user's Podman user namespace changed: re-applying")
+		}
+		was := why
+		a.upAgain()
+		why = a.Incomplete()
+		switch {
+		case why == "":
+			if was != "" {
+				a.notice("watch: apply up complete again")
+			}
 			wait, reported = minGap, ""
-			continue
+		case strings.HasPrefix(why, waitingFor):
+			wait = minGap
+		default:
+			if why != reported {
+				a.notice("watch: apply up failed, retrying %s to %s apart (logged again only if this changes): %s",
+					minGap, maxGap, why)
+				reported = why
+			}
+			wait = min(2*wait, maxGap)
 		}
-		err := a.upAgain()
-		if err == nil {
-			a.notice("watch: apply up succeeded again")
-			wait, reported = minGap, ""
-			continue
-		}
-		if msg := err.Error(); msg != reported {
-			a.notice("watch: apply up fails, retrying %s to %s apart (logged again only if this changes): %v",
-				minGap, maxGap, err)
-			reported = msg
-		}
-		wait = min(2*wait, maxGap)
 	}
 }
 
-// upAgain loads the plan and applies it, reporting rather than logging.
-func (a *Applier) upAgain() error {
+// ownersChanged: a rootless workload's namespace would change at the next
+// apply up: its user has a usable Podman user namespace it is not in, and
+// no process is in it any more. A few stat and ioctl calls, no apply.
+func (a *Applier) ownersChanged() bool {
 	p, err := a.Load()
 	if err != nil {
-		return err
+		return false
 	}
-	return a.Up(p)
+	for _, n := range p.Namespaces {
+		if n.OwnerUID == 0 {
+			continue
+		}
+		userns, current, _ := a.Owned(n)
+		if userns == nil {
+			continue
+		}
+		_ = userns.Close()
+		if !current && a.InUse(n.Name) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// upAgain loads the plan and applies it; the outcome is in the record (a
+// plan that does not load, too), not in the log.
+func (a *Applier) upAgain() {
+	p, err := a.Load()
+	if err != nil {
+		a.record(err.Error())
+		return
+	}
+	_ = a.Up(p)
 }
 
 // watchRuleset follows nftables' events. Any event may be someone else's

@@ -48,13 +48,15 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 	if p.WireGuard != nil && !p.WireGuard.External {
 		put("etc/wlnet/wireguard.conf", wireguardConf(p.WireGuard), 0o600)
 	}
-	adoptedLinks := map[string]bool{}
-	for _, n := range adopted(p) {
-		adoptedLinks[n.Link] = true
-		put("etc/wlnet/routes-"+n.Workload+".batch",
-			routesBatch(p, func(dev string) bool { return dev == n.Link }), 0o644)
+	waiting := map[string]bool{}
+	for _, n := range p.Namespaces {
+		if n.Waits() {
+			waiting[n.Link] = true
+			put("etc/wlnet/routes-"+n.Workload+".batch",
+				routesBatch(p, func(dev string) bool { return dev == n.Link }), 0o644)
+		}
 	}
-	put("etc/wlnet/routes.batch", routesBatch(p, func(dev string) bool { return !adoptedLinks[dev] }), 0o644)
+	put("etc/wlnet/routes.batch", routesBatch(p, func(dev string) bool { return !waiting[dev] }), 0o644)
 	put("etc/systemd/system/wlnet.service", unit(), 0o644)
 	put("etc/systemd/system/wlnet-watch.service", watchUnit(), 0o644)
 
@@ -312,8 +314,9 @@ func wireguardConf(wg *plan.WireGuard) *strings.Builder {
 }
 
 // routesBatch renders the routes whose device keep accepts: all but those
-// of adopted namespaces in routes.batch, which apply runs as a whole; each
-// adopted namespace's own in routes-<workload>.batch, run only once wired.
+// of namespaces that wait (adopted, or a rootless user's) in routes.batch,
+// which apply runs as a whole; each of those in routes-<workload>.batch,
+// run only once wired.
 func routesBatch(p *plan.Plan, keep func(dev string) bool) *strings.Builder {
 	var b strings.Builder
 	b.WriteString(header)
@@ -324,16 +327,6 @@ func routesBatch(p *plan.Plan, keep func(dev string) bool) *strings.Builder {
 		}
 	}
 	return &b
-}
-
-func adopted(p *plan.Plan) []plan.Namespace {
-	var out []plan.Namespace
-	for _, n := range p.Namespaces {
-		if n.Runtime != "" {
-			out = append(out, n)
-		}
-	}
-	return out
 }
 
 func unit() *strings.Builder {

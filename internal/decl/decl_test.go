@@ -63,7 +63,7 @@ transport: { mode: vxlan }
 nodes: { a: { index: 1 }, b: { index: 1 } }
 workloads:
   web: { node: c, kind: process, ports: { http: 80 } }
-  db:  { node: b, kind: netns, user: root }
+  db:  { node: b, kind: netns, user: root, netns_from: "docker:db-ns" }
   a:   { node: a, kind: process, user: x }
 flows:
   - { from: web, to: [db:sql, nope] }
@@ -77,7 +77,7 @@ flows:
 		"index 1 already used",
 		`node "c" not declared`,
 		"needs user",
-		"user does not apply to kind netns",
+		"user and netns_from exclude each other",
 		"clashes with a node",
 		`destination "db" has no ports`,
 		`unknown destination workload "nope"`,

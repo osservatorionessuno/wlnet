@@ -157,7 +157,9 @@ func (x *Discoverer) Discover(d *decl.Declarations, node string) (*Result, error
 
 	for _, name := range slices.Sorted(maps.Keys(d.Workloads)) {
 		w := d.Workloads[name]
-		if w.Kind != decl.KindProcess || !w.Node.Has(d, node) {
+		// A user is a process workload's identity or a rootless workload's
+		// namespace owner.
+		if w.User == "" || !w.Node.Has(d, node) {
 			continue
 		}
 		uid, err := x.LookupUID(w.User)

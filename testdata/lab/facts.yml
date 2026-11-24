@@ -11,6 +11,7 @@ nodes:
     users: { www-data: 1001, app: 1002 }
     wireguard_public_key: ujmn/PaiguP4uE+DHiqnkk8C6jGNdQlNyrzecVii5kI=
   n2:
+    users: { dev: 1004 }
     underlay: 192.168.10.12/24
     interface: eth0
     underlay6: fd00:a::12/64

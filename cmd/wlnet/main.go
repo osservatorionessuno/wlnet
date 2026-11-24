@@ -12,12 +12,12 @@
 // prints every node's and workload's overlay address, computed from the
 // declarations alone: an /etc/hosts fragment, or JSON for deploy tooling.
 //
-//	wlnet apply [-d DIR] [-state DIR] [-node NODE] up|down
+//	wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] up|down
 //
 // on a node, applies the compiled files in DIR (/etc/wlnet), or removes
 // everything the overlay owns.
 //
-//	wlnet watch [-d DIR] [-state DIR]
+//	wlnet watch [-d DIR] [-state DIR] [-run-user DIR]
 //
 // on a node with namespaces adopted from containers, runs apply up whenever
 // one of their containers starts.
@@ -27,7 +27,7 @@
 // on a node, prints its facts as a facts.yml fragment: underlay, MTU, uids
 // of the users its workloads declare, WireGuard public key.
 //
-//	wlnet check [-d DIR] [-state DIR]
+//	wlnet check [-d DIR] [-state DIR] [-run-user DIR]
 //
 // on a node, reports what apply cannot see: the ruleset as rendered, peers
 // reachable, forwarding, holders, listeners and their owners, other
@@ -101,10 +101,10 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]\n"+
 		"       wlnet hosts -d decl.yml [-json]\n"+
-		"       wlnet apply [-d DIR] [-state DIR] [-node NODE] up|down\n"+
-		"       wlnet watch [-d DIR] [-state DIR]\n"+
+		"       wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] up|down\n"+
+		"       wlnet watch [-d DIR] [-state DIR] [-run-user DIR]\n"+
 		"       wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]\n"+
-		"       wlnet check [-d DIR] [-state DIR]\n"+
+		"       wlnet check [-d DIR] [-state DIR] [-run-user DIR]\n"+
 		"       wlnet version")
 	os.Exit(2)
 }
@@ -216,10 +216,11 @@ func cmdApply(cmd string, args []string) error {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	dir := fs.String("d", "/etc/wlnet", "the compiled files: plan.json and the rendered ruleset, config and batches")
 	state := fs.String("state", "/run/wlnet", "apply's state and lock")
+	runUser := fs.String("run-user", "/run/user", "users' runtime directories, where rootless Podman keeps its pause PID")
 	node := fs.String("node", "", "down: the node, when the plan cannot be loaded")
 	_ = fs.Parse(args)
 	a := apply.New(*dir)
-	a.StateDir = *state
+	a.StateDir, a.RunUser = *state, *runUser
 	if cmd == "watch" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -243,7 +244,7 @@ func cmdApply(cmd string, args []string) error {
 		}
 		return a.Down(n)
 	}
-	fmt.Fprintln(os.Stderr, "usage: wlnet apply [-d DIR] [-state DIR] [-node NODE] up|down")
+	fmt.Fprintln(os.Stderr, "usage: wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] up|down")
 	os.Exit(2)
 	return nil
 }
@@ -284,9 +285,10 @@ func cmdCheck(args []string) (bool, error) {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
 	dir := fs.String("d", "/etc/wlnet", "the compiled files")
 	state := fs.String("state", "/run/wlnet", "apply's state")
+	runUser := fs.String("run-user", "/run/user", "users' runtime directories, where rootless Podman keeps its pause PID")
 	_ = fs.Parse(args)
 	a := apply.New(*dir)
-	a.StateDir = *state
+	a.StateDir, a.RunUser = *state, *runUser
 	p, err := a.Load()
 	if err != nil {
 		return false, err

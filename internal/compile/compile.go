@@ -258,6 +258,20 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	})
 	uidOwner := map[int]string{}
 	linkOwner := map[string]string{}
+	uidOf := func(w plan.Workload) (int, bool) {
+		uid, ok := self.Users[w.User]
+		switch {
+		case !ok:
+			add("facts.nodes.%s.users: no uid for user %q (workload %s)", node, w.User, w.Name)
+		case uid == 0:
+			// The kernel's own route lookups (forwarding, reverse-path
+			// checks) run as uid 0, so a per-user rule for it would reroute
+			// everything. A namespace owned by root declares no user.
+			add("workloads.%s: user %q is uid 0; root cannot be a workload's user", w.Name, w.User)
+			ok = false
+		}
+		return uid, ok
+	}
 	for i, w := range workloads[node] {
 		switch w.Kind {
 		case decl.KindNetns:
@@ -279,22 +293,16 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 				add("workloads %s and %s on %s would share link name %s; %s", other, w.Name, node, w.Link, fix)
 			}
 			linkOwner[w.Link] = w.Name
-		default:
-			uid, ok := self.Users[w.User]
-			switch {
-			case !ok:
-				add("facts.nodes.%s.users: no uid for user %q (workload %s)", node, w.User, w.Name)
-			case uid == 0:
-				// The kernel's own route lookups (forwarding, reverse-path
-				// checks) run as uid 0: a per-user rule for it would reroute
-				// everything, and root may use any address anyway.
-				add("workloads.%s: user %q is uid 0; root cannot be a workload identity", w.Name, w.User)
-				ok = false
-			}
+		}
+		// A user is one identity on the node whatever the kind: a process
+		// workload's address is its uid's, and a rootless user is root in
+		// its user namespace, so it can enter every namespace it owns.
+		if w.User != "" {
+			uid, ok := uidOf(w)
 			w.UID = uid
 			if other, dup := uidOwner[uid]; dup && ok {
-				add("workloads %s and %s on %s share uid %d: each process workload needs "+
-					"its own user, its identity on the node", other, w.Name, node, uid)
+				add("workloads %s and %s on %s share uid %d: one user is one identity on a node, "+
+					"each workload needs its own", other, w.Name, node, uid)
 			}
 			uidOwner[uid] = w.Name
 		}
@@ -304,7 +312,8 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		p.Workloads = append(p.Workloads, w)
 		switch w.Kind {
 		case decl.KindNetns:
-			ns := plan.Namespace{Name: w.Netns, Workload: w.Name, Link: w.Link, MTU: p.MTU, Addr: w.Address}
+			ns := plan.Namespace{Name: w.Netns, Workload: w.Name, Link: w.Link, MTU: p.MTU, Addr: w.Address,
+				Owner: w.User, OwnerUID: w.UID}
 			ns.Runtime, ns.Container, _ = strings.Cut(d.Workloads[w.Name].NetnsFrom, ":")
 			p.Namespaces = append(p.Namespaces, ns)
 			// Without src the host could pick another workload's address on

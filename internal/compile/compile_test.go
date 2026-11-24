@@ -351,10 +351,10 @@ func TestIdentity(t *testing.T) {
 		t.Fatalf("routed transport link %q", p.Identity.TransportLink)
 	}
 
-	// Namespaced workloads (db, api, agent.n2): identified by their veth, no
-	// user rule.
+	// Namespaced workloads (db, api, pod, agent.n2) are identified by their
+	// veth, with no user rule, pod's owner included.
 	p = mustCompile(t, d, f, "n2")
-	if len(p.Identity.LinkSpoof) != 3 || !strings.HasPrefix(p.Identity.LinkSpoof[0].Link, plan.WorkloadLinkPrefix) ||
+	if len(p.Identity.LinkSpoof) != 4 || !strings.HasPrefix(p.Identity.LinkSpoof[0].Link, plan.WorkloadLinkPrefix) ||
 		len(p.Identity.LinkSpoof[0].Link) != len(plan.WorkloadLinkPrefix)+8 || len(p.UserRules) != 0 {
 		t.Fatalf("n2: %+v / %+v", p.Identity, p.UserRules)
 	}
@@ -369,7 +369,7 @@ func TestUsersFacts(t *testing.T) {
 	d, f = lab(t)
 	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.Users["app"] = 0 })
 	_, err = Compile(d, f, "n1")
-	wantErr(t, err, "root cannot be a workload identity")
+	wantErr(t, err, "root cannot be a workload's user")
 
 	d, f = lab(t)
 	setFacts(f, "n1", func(nf *decl.NodeFacts) { nf.Users["app"] = 1001 })
@@ -394,7 +394,7 @@ func TestWorkloadLinkPrefixIsUnique(t *testing.T) {
 func TestNamespaceKind(t *testing.T) {
 	d, f := lab(t)
 	p := mustCompile(t, d, f, "n2")
-	if len(p.Namespaces) != 3 {
+	if len(p.Namespaces) != 4 {
 		t.Fatalf("namespaces: %+v", p.Namespaces)
 	}
 	byName := map[string]plan.Namespace{}
@@ -421,7 +421,7 @@ func TestNamespaceKind(t *testing.T) {
 		t.Fatalf("no host route to %s: %+v", ns.Addr, p.Routes)
 	}
 	// It is identified by its veth, and its address is not on wln0.
-	if len(p.Identity.LinkSpoof) != 3 { // db, api and agent.n2
+	if len(p.Identity.LinkSpoof) != 4 { // db, api, pod and agent.n2
 		t.Fatalf("link spoof: %+v", p.Identity.LinkSpoof)
 	}
 	for _, a := range p.Addresses {
@@ -447,11 +447,34 @@ func TestNamespaceKind(t *testing.T) {
 		}
 	}
 
-	// No user for namespaced workloads.
+	// A user on a namespaced workload owns its namespace (rootless Podman).
+	// It needs a uid in the facts, never 0, and is the workload's identity
+	// on the node, shared with no other workload.
 	d, f = lab(t)
 	d.Workloads["api"] = decl.Workload{Node: decl.On("n2"), Kind: decl.KindNetns, User: "x", Ports: map[string]decl.Port{"http": {Port: 8000, Proto: "tcp"}}}
 	_, err := Compile(d, f, "n2")
-	wantErr(t, err, "user does not apply to kind netns")
+	wantErr(t, err, `no uid for user "x"`)
+	setFacts(f, "n2", func(nf *decl.NodeFacts) { nf.Users["x"] = 0 })
+	_, err = Compile(d, f, "n2")
+	wantErr(t, err, "root cannot be a workload's user")
+	setFacts(f, "n2", func(nf *decl.NodeFacts) { nf.Users["x"] = 1005 })
+	p = mustCompile(t, d, f, "n2")
+	owned := 0
+	for _, n := range p.Namespaces {
+		if n.Owner == "x" {
+			if n.OwnerUID != 1005 || !n.Waits() {
+				t.Errorf("%s: owner uid %d, waits %v", n.Workload, n.OwnerUID, n.Waits())
+			}
+			owned++
+		}
+	}
+	if owned != 1 || len(p.UserRules) != 0 {
+		t.Errorf("%d namespaces owned by x, want 1; per-user rules %+v, want none", owned, p.UserRules)
+	}
+	// A second workload of the same user would be the same identity.
+	d.Workloads["pod2"] = decl.Workload{Node: decl.On("n2"), Kind: decl.KindNetns, User: "x"}
+	_, err = Compile(d, f, "n2")
+	wantErr(t, err, "share uid 1005: one user is one identity on a node")
 }
 
 func TestPolicyElements(t *testing.T) {
@@ -491,7 +514,7 @@ func TestPolicyElements(t *testing.T) {
 			t.Errorf("n1 uid flows: missing %+v in %+v", want, p.Policy.UIDFlows)
 		}
 	}
-	if len(p.Policy.UIDFlows) != 5 || len(p.Policy.Flows) != 1 || !has(p.Policy.Flows, flow("web", 0, "app", "tcp", 3000)) {
+	if len(p.Policy.UIDFlows) != 6 || len(p.Policy.Flows) != 1 || !has(p.Policy.Flows, flow("web", 0, "app", "tcp", 3000)) {
 		t.Errorf("n1: %d uid flows, flows %+v", len(p.Policy.UIDFlows), p.Policy.Flows)
 	}
 

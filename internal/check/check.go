@@ -110,8 +110,44 @@ func (c *checker) forwarding() {
 	c.ok("IPv6 forwarding: on")
 }
 
+// LingerDir: logind's record of the users whose session outlives logging out.
+var LingerDir = "/var/lib/systemd/linger"
+
 func (c *checker) holders() {
 	for _, n := range c.p.Namespaces {
+		if n.OwnerUID != 0 {
+			userns, current, why := c.a.Owned(n)
+			switch {
+			case userns == nil:
+				// As apply up decides: kept as it is while a process is in it.
+				if pid := c.a.InUse(n.Name); pid != "" {
+					c.warn("%s: %s: its namespace is kept as it is while process %s is in it, "+
+						"but new containers cannot join it", n.Workload, why, pid)
+				} else {
+					c.warn("%s: %s: it waits, not on the overlay", n.Workload, why)
+				}
+			case !current:
+				if pid := c.a.InUse(n.Name); pid != "" {
+					c.warn("%s: its namespace is not in user %s's current Podman user namespace, and process %s "+
+						"is still in it: %s waits until that process ends, and new containers cannot join until then",
+						n.Workload, n.Owner, pid, n.Workload)
+				} else {
+					c.warn("%s: its namespace is not in user %s's current Podman user namespace: "+
+						"the watcher re-creates it, or run wlnet apply up", n.Workload, n.Owner)
+				}
+			default:
+				c.ok("%s: in user %s's Podman user namespace", n.Workload, n.Owner)
+			}
+			if userns != nil {
+				_ = userns.Close()
+			}
+			// Without lingering, logging out removes /run/user/<uid>, and
+			// with it what apply finds the user namespace by.
+			if _, err := os.Stat(filepath.Join(LingerDir, n.Owner)); err != nil {
+				c.warn("%s: user %s does not linger (loginctl enable-linger %s): when they log out, "+
+					"their Podman user namespace can no longer be found", n.Workload, n.Owner, n.Owner)
+			}
+		}
 		if n.Runtime == "" {
 			continue
 		}

@@ -20,50 +20,14 @@ set -euo pipefail
 # shellcheck source=lab/lib.sh
 source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 
-FAILS=0
-SUITE=""
-RESULTS=()   # suite<TAB>status<TAB>text, for the JUnit report
-pass() { printf '  ok    %s\n' "$*"; RESULTS+=("$SUITE"$'\t'ok$'\t'"$*"); }
-fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); RESULTS+=("$SUITE"$'\t'fail$'\t'"$*"); }
-skip() { printf '  skip  %s\n' "$*"; RESULTS+=("$SUITE"$'\t'skip$'\t'"$*"); }
-
-# junit <file>: the results as JUnit XML. A failed check's text (which
-# carries the details) is both its name and its failure message.
-junit() {
-  python3 - "$1" "${RESULTS[@]}" <<'EOF'
-import sys
-from xml.sax.saxutils import escape, quoteattr
-out, rows = sys.argv[1], [r.split("\t", 2) for r in sys.argv[2:]]
-suites = {}
-for suite, status, text in rows:
-    suites.setdefault(suite, []).append((status, text))
-with open(out, "w") as f:
-    f.write('<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="e2e">\n')
-    for suite, cases in suites.items():
-        fails = sum(s == "fail" for s, _ in cases)
-        skips = sum(s == "skip" for s, _ in cases)
-        f.write(f'  <testsuite name={quoteattr(suite)} tests="{len(cases)}" failures="{fails}" skipped="{skips}">\n')
-        for status, text in cases:
-            name = quoteattr(text.split("\n", 1)[0][:200])
-            f.write(f'    <testcase classname={quoteattr("e2e." + suite)} name={name}>')
-            if status == "fail":
-                f.write(f'<failure message={name}>{escape(text)}</failure>')
-            elif status == "skip":
-                f.write('<skipped/>')
-            f.write('</testcase>\n')
-        f.write('  </testsuite>\n')
-    f.write('</testsuites>\n')
-EOF
-}
-as()   { local node="$1" uid="$2"; shift 2; lab exec "$node" -- setpriv --reuid "$uid" --regid "$uid" --clear-groups "$@"; }
-# nft named counter / kernel ICMPv6 statistic inside a node
-counter() { lab exec "$1" -- nft list counter inet wlnet "$2" | awk '/packets/ { print $2 }'; }
+# Icmp6InEchos inside a node.
 inechos() { lab exec "$1" -- awk '$1 == "Icmp6InEchos" { print $2 }' /proc/net/snmp6; }
 
 TMP=""
 cleanup() {
   if [[ ${KEEP:-0} != 1 ]]; then
     [[ ${DOCKER_LAB:-0} == 1 ]] && docker_down
+    [[ -n $TMP ]] && pause_down "$TMP"
     lab down >/dev/null 2>&1 || true
     [[ -n $TMP ]] && rm -rf "$TMP"
   else
@@ -154,27 +118,27 @@ run_transport() {
   web="$(addr_of web)"; app="$(addr_of app)"; n2="$(addr_of n2)"
 
   got="$(lab exec n1 -- ip -6 route get "$n2" uid 1001 | grep -o 'src [^ ]*' | cut -d' ' -f2)"
-  if [[ $got == "$web" ]] && as n1 1001 ping -6 -c1 -W2 "$n2" >/dev/null 2>&1; then
+  if [[ $got == "$web" ]] && as_wl n1 1001 ping -6 -c1 -W2 "$n2" >/dev/null 2>&1; then
     pass "web's user, unbound: leaves with web's address and gets replies"
   else
     fail "web's user, unbound: source $got (want $web)"
   fi
 
-  if as n1 1001 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1; then
+  if as_wl n1 1001 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1; then
     pass "web's user may use web's address"
   else
     fail "web's user cannot use web's address"
   fi
 
   before="$(counter n1 spoof_drops)"
-  if ! as n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1 &&
+  if ! as_wl n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1 &&
      [[ $(counter n1 spoof_drops) -gt $before ]]; then
     pass "app's user using web's address: dropped (spoof_drops)"
   else
     fail "app's user could use web's address"
   fi
 
-  if as n1 1002 ping -6 -c1 -W2 -I "$web" "$app" >/dev/null 2>&1; then
+  if as_wl n1 1002 ping -6 -c1 -W2 -I "$web" "$app" >/dev/null 2>&1; then
     pass "same-node traffic exempt from address anti-spoofing"
   else
     fail "same-node traffic dropped"
@@ -210,7 +174,7 @@ run_transport() {
   # outside the overlay prefix, so the main table decides.
   local outside="fd00:b::1" src
   src="$(lab exec n1 -- ip -6 route get "$outside" uid 1001 | grep -o 'src [^ ]*' | cut -d' ' -f2)"
-  if [[ $src == "${n1u6}" ]] && as n1 1001 ping -6 -c1 -W2 "$outside" >/dev/null 2>&1; then
+  if [[ $src == "${n1u6}" ]] && as_wl n1 1001 ping -6 -c1 -W2 "$outside" >/dev/null 2>&1; then
     pass "web's user reaches a non-overlay address through the host's routing, from the node's address"
   else
     fail "web's user to a non-overlay address: source $src (want $n1u6), or no reply"
@@ -425,7 +389,7 @@ EOF
   fi
   overlay_apply "$TMP" "$mode" n1 >/dev/null
   if [[ $(counter n1 spoof_drops) -ge $drops && $drops -gt 0 ]] &&
-     ! as n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1 &&
+     ! as_wl n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1 &&
      [[ $(counter n1 spoof_drops) -gt $drops ]]; then
     pass "flushed table: apply up restores the identity filter, counters carried over ($drops+)"
   else
@@ -435,14 +399,14 @@ EOF
   # Tampering without touching a rule: one set element gives app's address
   # to another uid. check reports it, and apply up removes it.
   lab exec n1 -- nft add element inet wlnet addr_owner "{ $app . 1005 }"
-  if as n1 1005 ping -6 -c1 -W2 -I "$app" "$n2" >/dev/null 2>&1 &&
+  if as_wl n1 1005 ping -6 -c1 -W2 -I "$app" "$n2" >/dev/null 2>&1 &&
      grep -q 'WARN  ruleset: the table differs from what apply loaded' <<<"$(node_check n1 || true)"; then
     pass "wlnet check: a policy changed by one set element (no rule touched) is reported"
   else
     fail "wlnet check missed an added set element"
   fi
   overlay_apply "$TMP" "$mode" n1 >/dev/null
-  if ! as n1 1005 ping -6 -c1 -W2 -I "$app" "$n2" >/dev/null 2>&1 &&
+  if ! as_wl n1 1005 ping -6 -c1 -W2 -I "$app" "$n2" >/dev/null 2>&1 &&
      grep -q 'ok    ruleset: as loaded by apply' <<<"$(node_check n1 || true)"; then
     pass "added set element: apply up takes it back"
   else
@@ -465,7 +429,7 @@ EOF
       sleep 0.25
       if grep -q 'ok    ruleset: as loaded by apply' <<<"$(node_check n1 || true)"; then restored=yes; break; fi
     done
-    if [[ $restored == yes ]] && ! as n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1; then
+    if [[ $restored == yes ]] && ! as_wl n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1; then
       pass "watch: after nft $how, the overlay's table is back within seconds (anti-spoofing working)"
     else
       fail "watch: after nft $how, table not restored; log: $(tr '\n' ' ' <"$TMP/watch-n1.log")"
@@ -486,7 +450,7 @@ EOF
     done
   fi
   if [[ $retried == yes ]] && grep -q "workload web: routing table $wtable" "$TMP/fail-up.err" &&
-     grep -q 'apply up succeeded again' "$TMP/watch-n1.log"; then
+     grep -q 'apply up complete again' "$TMP/watch-n1.log"; then
     pass "watch: a failed apply up (a table another tool holds) is retried; web's rule is back once it is free"
   else
     fail "watch: failed apply not retried ($retried); apply: $(cat "$TMP/fail-up.err"); log: $(tr '\n' ' ' <"$TMP/watch-n1.log")"
@@ -562,14 +526,116 @@ EOF
   fi
 
   local f
-  for f in "$TMP"/l-*.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
+  for f in "$TMP"/l-*.pid; do
+    if [[ -e $f ]]; then kill "$(<"$f")" 2>/dev/null || true; fi
+    rm -f "$f"
+  done
 
   listener_checks
   freebind_checks
+  owned_checks
 
   if [[ ${DOCKER_LAB:-0} == 1 ]]; then docker_checks
   else skip "netns_from: adopting a real Docker container's namespace (needs root and a Docker daemon)"; fi
   if [[ $mode == byo ]]; then byo_checks; fi
+}
+
+# pod, a rootless Podman user's namespace (uid $POD_UID). wlnet creates it
+# in the user namespace of the user's pause process (pause_up's stand-in),
+# and creates it again when the pause process is replaced. The user joins it
+# unprivileged, user namespace first, as rootless Podman's runtime does.
+# Without a pause process, pod waits.
+owned_checks() {
+  local out="$TMP/$mode/n2" ns=wln-n2.pod pod pf
+  pod="$(addr_of pod)"; pf="$(pause_pidfile "$TMP")"
+  owned() {   # pod's namespace is in the current pause process's user namespace
+    lab exec n2 -- python3 -c '
+import fcntl, os, sys
+u = os.fstat(fcntl.ioctl(os.open(sys.argv[1], os.O_RDONLY), 0xb701))   # NS_GET_USERNS
+p = os.stat(sys.argv[2])
+sys.exit(0 if (u.st_dev, u.st_ino) == (p.st_dev, p.st_ino) else 1)' "/run/netns/$ns" "/proc/$(<"$pf")/ns/user"
+  }
+  serves() {  # a server the user runs in pod's namespace answers web (a declared flow)
+    lab exec n2 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/l-pod.pid" \
+      setpriv --reuid "$POD_UID" --regid "$POD_UID" --clear-groups \
+      nsenter -t "$(<"$pf")" -U --preserve-credentials --net="/run/netns/$ns" \
+      python3 -c "$PROBE_PY" listen tcp "$pod" 8080 >/dev/null 2>&1 &
+    local ok=1
+    wait_listen n2 "ns:$ns" tcp 8080 2>/dev/null && probe n1 1001 tcp "$pod" 8080 && ok=0
+    kill "$(<"$TMP/l-pod.pid")" 2>/dev/null || true
+    rm -f "$TMP/l-pod.pid"
+    return "$ok"
+  }
+
+  if owned && serves; then
+    pass "pod: its namespace in its user's Podman user namespace; the user joins it unprivileged, and serves web"
+  else
+    fail "pod: not in its user's Podman user namespace, or not serving"
+  fi
+
+  pause_up "$TMP"
+  node_overlay "$TMP" n2 "$out" apply up
+  if owned && serves; then
+    pass "pod: the pause process recreated (podman system migrate, a reboot): apply up creates the namespace again in the new user namespace"
+  else
+    fail "pod: after the pause process was recreated, not in the new user namespace, or not serving"
+  fi
+
+  # The user can write anything to pause.pid. A bad value must only make
+  # pod wait, never fail the node's apply. Tried: the user's own shell (in
+  # the host's user namespace), and a path instead of a number.
+  local shell bogus=ok
+  lab exec n2 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/l-shell.pid" \
+    setpriv --reuid "$POD_UID" --regid "$POD_UID" --clear-groups sleep 60 >/dev/null 2>&1 &
+  for _ in $(seq 20); do [[ -s $TMP/l-shell.pid ]] && break; sleep 0.1; done
+  shell="$(<"$TMP/l-shell.pid")"
+  pause_down "$TMP"; mkdir -p "$(dirname "$pf")"
+  for bad in "$shell" "../../$POD_UID/x"; do
+    echo "$bad" >"$pf"
+    if ! node_overlay "$TMP" n2 "$out" apply up 2>"$TMP/pod-bad.err" ||
+       ! grep -q "waiting: pod" "$TMP/state/n2/incomplete" ||
+       ! lab exec n1 -- ping -6 -c1 -W2 "$(addr_of api)" >/dev/null 2>&1; then
+      bogus="pause.pid '$bad': $(cat "$TMP/pod-bad.err")"
+    fi
+  done
+  kill "$shell" 2>/dev/null || true
+  rm -f "$TMP/l-shell.pid"
+  [[ $bogus == ok ]] && pass "pod: a pause.pid naming the user's own shell, or a path, makes pod wait; the rest of n2 is applied" ||
+    fail "pod: $bogus"
+
+  # With a process (a container) in pod's namespace, losing pause.pid (a
+  # user without lingering logs out) leaves pod wired.
+  pause_up "$TMP"
+  node_overlay "$TMP" n2 "$out" apply up
+  lab exec n2 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/l-inpod.pid" \
+    ip netns exec "$ns" sleep 60 >/dev/null 2>&1 &
+  for _ in $(seq 20); do [[ -s $TMP/l-inpod.pid ]] && break; sleep 0.1; done
+  local pause; pause="$(<"$pf")"
+  rm -f "$pf"
+  node_overlay "$TMP" n2 "$out" apply up 2>"$TMP/pod-kept.err"
+  echo "$pause" >"$pf"   # back, for pause_down to end it
+  if grep -q "kept as it is: process" "$TMP/pod-kept.err" &&
+     lab exec n1 -- ping -6 -c1 -W2 "$pod" >/dev/null 2>&1; then
+    pass "pod: its pause.pid gone (logging out without lingering) while a container is in it: kept wired"
+  else
+    fail "pod: not kept with a process in it: $(cat "$TMP/pod-kept.err")"
+  fi
+  kill "$(<"$TMP/l-inpod.pid")" 2>/dev/null || true
+  rm -f "$TMP/l-inpod.pid"
+
+  pause_down "$TMP"
+  node_overlay "$TMP" n2 "$out" apply up 2>"$TMP/pod-wait.err"
+  local waits=no
+  grep -q "pod: user dev has no Podman user namespace yet" "$TMP/pod-wait.err" &&
+    grep -q "waiting: pod" "$TMP/state/n2/incomplete" &&
+    grep -q "pod: user dev has no Podman user namespace" <<<"$(node_check n2 || true)" && waits=yes
+  pause_up "$TMP"
+  node_overlay "$TMP" n2 "$out" apply up
+  if [[ $waits == yes ]] && owned && serves && [[ ! -e $TMP/state/n2/incomplete ]]; then
+    pass "pod: without a pause process it waits (notice, recorded for the watcher, reported by check); wired once there is one"
+  else
+    fail "pod: waiting $waits ($(cat "$TMP/pod-wait.err")); wired again: $(owned && echo yes || echo no)"
+  fi
 }
 
 # Identity binds sources, not listeners: another uid can listen on a stopped
@@ -774,8 +840,11 @@ docker_checks() {
 
   docker restart -t 0 "$HOLDER" >/dev/null
   apply_n2
+  # One veth per namespace in n2's plan, so the old holder's is gone.
+  local veths
+  veths="$(python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))["Namespaces"]))' "$out/etc/wlnet/plan.json")"
   if adopted && reach_db &&
-     [[ $(lab exec n2 -- ip -o link show | grep -c ' wlnv') -eq 3 ]]; then   # db, api, agent.n2
+     [[ $(lab exec n2 -- ip -o link show | grep -c ' wlnv') -eq $veths ]]; then
     pass "holder restarted: apply up moves db to its new namespace, the old veth gone"
   else
     fail "holder restarted: not re-adopted"
@@ -914,7 +983,7 @@ main() {
     run_transport "$m"
   done
 
-  if [[ -n ${E2E_JUNIT:-} ]]; then junit "$E2E_JUNIT"; fi
+  if [[ -n ${E2E_JUNIT:-} ]]; then junit "$E2E_JUNIT" e2e; fi
   echo
   if [[ $FAILS -eq 0 ]]; then echo "e2e: all checks passed"
   else echo "e2e: $FAILS check(s) failed"; exit 1; fi

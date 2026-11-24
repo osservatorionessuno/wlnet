@@ -57,7 +57,7 @@ func discoverer(t *testing.T) (*Discoverer, *fake) {
 	}}
 	key := filepath.Join(t.TempDir(), "wireguard.key")
 	return &Discoverer{Run: f, KeyFile: key, LookupUID: func(name string) (int, error) {
-		if uid, ok := map[string]int{"www-data": 33, "app": 1002}[name]; ok {
+		if uid, ok := map[string]int{"www-data": 33, "app": 1002, "dev": 1004}[name]; ok {
 			return uid, nil
 		}
 		return 0, errors.New("unknown user " + name)
@@ -78,9 +78,17 @@ func TestDiscover(t *testing.T) {
 		f.Underlay6.String() != "fd00:a::11/64" || f.Gateway6.String() != "fd00:a::1" {
 		t.Fatalf("network facts: %+v", f)
 	}
-	// Only the users n1's process workloads declare.
+	// Only the users that n1's workloads declare are looked up.
 	if len(f.Users) != 2 || f.Users["www-data"] != 33 || f.Users["app"] != 1002 {
 		t.Fatalf("users: %v", f.Users)
+	}
+	// On n2, a rootless workload's owner is looked up too.
+	r2, err := x.Discover(lab(t), "n2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r2.Facts.Users) != 1 || r2.Facts.Users["dev"] != 1004 {
+		t.Fatalf("n2 users: %v", r2.Facts.Users)
 	}
 	if f.WireGuardPublicKey != pub {
 		t.Fatalf("key: %q", f.WireGuardPublicKey)

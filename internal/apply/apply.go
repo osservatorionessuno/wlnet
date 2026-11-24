@@ -26,6 +26,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/osservatorionessuno/wlnet/internal/decl"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
@@ -77,6 +78,7 @@ type Applier struct {
 	StateDir string // what apply remembers between runs (/run/wlnet)
 	NetnsDir string // named network namespaces (/run/netns)
 	Proc     string // /proc
+	RunUser  string // users' runtime directories (/run/user): rootless Podman's pause PID
 	Run      Runner
 	Log      io.Writer // notices: workloads left unwired, and why
 }
@@ -84,7 +86,7 @@ type Applier struct {
 // New returns an Applier for the host's standard paths.
 func New(dir string) *Applier {
 	return &Applier{Dir: dir, StateDir: "/run/wlnet", NetnsDir: "/run/netns", Proc: "/proc",
-		Run: Exec{}, Log: os.Stderr}
+		RunUser: "/run/user", Run: Exec{}, Log: os.Stderr}
 }
 
 // Load reads the plan, refusing one of another format version.
@@ -140,27 +142,44 @@ func (a *Applier) notice(format string, args ...any) {
 	}
 }
 
-// Up applies p and records whether it failed: the watcher retries a failed
-// apply (a route whose next hop was not up yet, at boot), which nothing else
-// would until the next event or deploy.
+// Up applies p and records whether it is incomplete: it failed, or left a
+// workload waiting, such as a rootless user without a Podman user namespace.
+// The watcher retries an incomplete apply.
 func (a *Applier) Up(p *plan.Plan) error {
-	err := a.up(p)
-	f := filepath.Join(a.StateDir, "failed")
-	if err == nil {
-		_ = os.Remove(f)
-	} else if os.MkdirAll(a.StateDir, 0o755) == nil {
-		_ = os.WriteFile(f, []byte(err.Error()+"\n"), 0o644)
+	var waiting []string
+	err := a.up(p, &waiting)
+	why := ""
+	switch {
+	case err != nil:
+		why = err.Error()
+	case len(waiting) > 0:
+		why = waitingFor + strings.Join(waiting, ", ")
 	}
+	a.record(why)
 	return err
 }
 
-// Failed: the last apply up failed and nothing has succeeded since.
-func (a *Applier) Failed() bool {
-	_, err := os.Stat(filepath.Join(a.StateDir, "failed"))
-	return err == nil
+// record keeps why an apply up was incomplete, for the watcher; "" clears it.
+func (a *Applier) record(why string) {
+	f := filepath.Join(a.StateDir, "incomplete")
+	if why == "" {
+		_ = os.Remove(f)
+	} else if os.MkdirAll(a.StateDir, 0o755) == nil {
+		_ = os.WriteFile(f, []byte(why+"\n"), 0o644)
+	}
 }
 
-func (a *Applier) up(p *plan.Plan) error {
+// waitingFor prefixes the record of an apply that is incomplete only
+// because rootless workloads wait.
+const waitingFor = "waiting: "
+
+// Incomplete returns why the last apply up was incomplete, or "".
+func (a *Applier) Incomplete() string {
+	b, _ := os.ReadFile(filepath.Join(a.StateDir, "incomplete"))
+	return strings.TrimSpace(string(b))
+}
+
+func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 	unlock, err := a.lock()
 	if err != nil {
 		return err
@@ -187,7 +206,8 @@ func (a *Applier) up(p *plan.Plan) error {
 	if err != nil {
 		return err
 	}
-	wired, err := a.namespaces(p)
+	wired, w, err := a.namespaces(p)
+	*waiting = w
 	if err != nil {
 		return err
 	}
@@ -256,7 +276,7 @@ func (a *Applier) greet(p *plan.Plan) {
 func (a *Applier) userTables(p *plan.Plan, wired []string) error {
 	unwired := map[string]bool{}
 	for _, n := range p.Namespaces {
-		if n.Runtime != "" && !slices.Contains(wired, n.Workload) {
+		if n.Waits() && !slices.Contains(wired, n.Workload) {
 			unwired[n.Link] = true
 		}
 	}
@@ -556,46 +576,49 @@ func (a *Applier) verifyLink(wg *plan.WireGuard) error {
 // namespaces wires every netns workload and removes this node's stale
 // namespaces. It returns the adopted and rootless workloads it wired, whose
 // routes are applied only then.
-func (a *Applier) namespaces(p *plan.Plan) ([]string, error) {
+func (a *Applier) namespaces(p *plan.Plan) (wired, waiting []string, err error) {
 	if len(p.Namespaces) > 0 {
 		// Forwarding is host-wide and can stop router advertisements being
 		// accepted on the underlay, so it is checked, never set.
 		if !a.Forwarding() {
-			return nil, errors.New("namespaced workloads need IPv6 forwarding: set net.ipv6.conf.all.forwarding=1 " +
+			return nil, nil, errors.New("namespaced workloads need IPv6 forwarding: set net.ipv6.conf.all.forwarding=1 " +
 				"(and accept_ra=2 on the underlay interface if it relies on router advertisements)")
 		}
 	}
-	var wired []string
 	planned := map[string]bool{}
 	for _, n := range p.Namespaces {
 		planned[n.Name] = true
-		if n.Runtime == "" {
-			if _, err := os.Stat(filepath.Join(a.NetnsDir, n.Name)); err != nil {
-				if err := a.ip("netns", "add", n.Name); err != nil {
-					return nil, err
-				}
+		ok := true
+		switch {
+		case n.Runtime != "":
+			ok, err = a.adopt(n)
+		case n.OwnerUID != 0:
+			var waits bool
+			if ok, waits = a.own(n); waits {
+				waiting = append(waiting, n.Workload)
 			}
-			if err := a.wire(p, n); err != nil {
-				return nil, err
+		default:
+			if _, statErr := os.Stat(filepath.Join(a.NetnsDir, n.Name)); statErr != nil {
+				err = a.ip("netns", "add", n.Name)
 			}
-			continue
 		}
-		ok, err := a.adopt(n)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if !ok {
 			continue
 		}
 		if err := a.wire(p, n); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		wired = append(wired, n.Workload)
+		if n.Waits() {
+			wired = append(wired, n.Workload)
+		}
 	}
 
 	out, err := a.Run.Run("ip", "netns", "list")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	prefix := plan.NamespacePrefix + p.Node + "."
 	for _, line := range strings.Split(out, "\n") {
@@ -603,7 +626,142 @@ func (a *Applier) namespaces(p *plan.Plan) ([]string, error) {
 			a.retire(f[0])
 		}
 	}
-	return wired, nil
+	return wired, waiting, nil
+}
+
+// own makes n's namespace one inside its owner's Podman user namespace, so
+// that user's rootless containers can join it (--network ns:). The pause
+// process holds that user namespace; when it is recreated (a reboot,
+// podman system migrate), the old network namespace can no longer be
+// joined, and is created again in place. It reports whether n is there to
+// wire, and whether n waits: for a usable Podman user namespace, or for the
+// processes still in a stale namespace to end. Nothing the user controls
+// (their pause.pid, their processes) fails the apply: only n waits.
+func (a *Applier) own(n plan.Namespace) (ok, waits bool) {
+	userns, current, why := a.Owned(n)
+	if userns == nil {
+		// A user without lingering who logs out loses /run/user/<uid>, but
+		// their containers keep running.
+		if pid := a.InUse(n.Name); pid != "" {
+			a.notice("%s: %s; kept as it is: process %s is in it", n.Workload, why, pid)
+			return true, false
+		}
+		a.notice("%s: %s; wired once there is one", n.Workload, why)
+		a.unplug(n.Name)
+		return false, true
+	}
+	defer func() { _ = userns.Close() }()
+	if current {
+		return true, false
+	}
+	if pid := a.InUse(n.Name); pid != "" {
+		a.notice("%s: user %s's Podman user namespace changed, but process %s is still in the old one: "+
+			"kept until it is empty, and new containers cannot join until then", n.Workload, n.Owner, pid)
+		return true, true
+	}
+	a.unwire(n.Name) // none yet, or a stale one: its user namespace is gone
+	pid, release, err := hold(userns)
+	if err == nil {
+		defer release()
+		err = a.ip("netns", "attach", n.Name, pid)
+	}
+	if err != nil {
+		a.notice("%s: no namespace in user %s's Podman user namespace: %v", n.Workload, n.Owner, err)
+		return false, true
+	}
+	return true, false
+}
+
+// Owned opens n's owner's Podman user namespace through the pause process
+// and reports whether n's namespace is in it; the caller closes it. With
+// none usable it returns nil and why. All checks run on the open handle, so
+// a reused pause PID cannot swap the namespace.
+func (a *Applier) Owned(n plan.Namespace) (userns *os.File, current bool, why string) {
+	none := fmt.Sprintf("user %s has no Podman user namespace yet", n.Owner)
+	b, err := os.ReadFile(filepath.Join(a.RunUser, strconv.Itoa(n.OwnerUID), "libpod/tmp/pause.pid"))
+	if err != nil {
+		return nil, false, none + " (no pause process)"
+	}
+	pid := strings.TrimSpace(string(b))
+	if _, err := strconv.ParseUint(pid, 10, 32); err != nil {
+		return nil, false, fmt.Sprintf("%s (its pause.pid holds %q, not a process)", none, pid)
+	}
+	f, err := os.Open(filepath.Join(a.Proc, pid, "ns/user"))
+	if err != nil {
+		return nil, false, none + " (its pause process is gone)"
+	}
+	id := handleID(f)
+	switch uid, err := usernsOwner(f); {
+	case err != nil || uid != n.OwnerUID:
+		_ = f.Close()
+		return nil, false, fmt.Sprintf("%s (process %s is not in a user namespace of theirs)", none, pid)
+	case id == NamespaceID(filepath.Join(a.Proc, "self/ns/user")):
+		_ = f.Close()
+		return nil, false, fmt.Sprintf("%s (process %s is in the host's user namespace)", none, pid)
+	}
+	return f, nsOwner(filepath.Join(a.NetnsDir, n.Name)) == id, ""
+}
+
+// handleID identifies the namespace of an open nsfs file.
+func handleID(f *os.File) NSID {
+	var st syscall.Stat_t
+	if syscall.Fstat(int(f.Fd()), &st) != nil {
+		return NSID{}
+	}
+	return NSID{uint64(st.Dev), st.Ino}
+}
+
+// usernsOwner returns the uid owning a user namespace (NS_GET_OWNER_UID).
+// It is a variable for tests.
+var usernsOwner = func(f *os.File) (int, error) {
+	const nsGetOwnerUID = 0xb704
+	var uid uint32
+	if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), nsGetOwnerUID, uintptr(unsafe.Pointer(&uid))); errno != 0 {
+		return 0, errno
+	}
+	return int(uid), nil
+}
+
+// nsOwner returns the user namespace owning the network namespace at path
+// (NS_GET_USERNS). It is a variable for tests.
+var nsOwner = func(path string) NSID {
+	f, err := os.Open(path)
+	if err != nil {
+		return NSID{}
+	}
+	defer func() { _ = f.Close() }()
+	const nsGetUserNS = 0xb701
+	fd, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), nsGetUserNS, 0)
+	if errno != 0 {
+		return NSID{}
+	}
+	u := os.NewFile(fd, "userns")
+	defer func() { _ = u.Close() }()
+	return handleID(u)
+}
+
+// hold starts a process in a new network namespace inside userns for ip
+// netns attach to name, so ip netns sets up /run/netns and ip netns del
+// undoes it cleanly. release ends the process. It is a variable for tests.
+var hold = func(userns *os.File) (pid string, release func(), err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+	cmd := exec.CommandContext(ctx, "nsenter", "--user=/proc/self/fd/3", "--", "unshare", "-n", "sleep", "60")
+	cmd.ExtraFiles = []*os.File{userns}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return "", nil, err
+	}
+	release = func() { cancel(); _ = cmd.Wait() }
+	pid = strconv.Itoa(cmd.Process.Pid)
+	self := NamespaceID("/proc/self/ns/net")
+	for range 100 {
+		if id := NamespaceID("/proc/" + pid + "/ns/net"); id != (NSID{}) && id != self {
+			return pid, release, nil
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	release()
+	return "", nil, errors.New("the holder did not enter a new network namespace")
 }
 
 // Forwarding reports whether IPv6 forwarding is on.
@@ -743,15 +901,15 @@ func (a *Applier) unwire(name string) {
 // namespace nothing can wire again.
 func (a *Applier) retire(name string) {
 	a.unplug(name)
-	if pid := a.inUse(name); pid != "" {
+	if pid := a.InUse(name); pid != "" {
 		a.notice("namespace %s kept: process %s is in it", name, pid)
 		return
 	}
 	_ = a.ip("netns", "del", name)
 }
 
-// inUse returns a process in the named namespace, or "".
-func (a *Applier) inUse(name string) string {
+// InUse returns a process in the named namespace, or "".
+func (a *Applier) InUse(name string) string {
 	id := NamespaceID(filepath.Join(a.NetnsDir, name))
 	if id == (NSID{}) {
 		return ""
@@ -848,7 +1006,7 @@ func (a *Applier) Down(node string) error {
 	_ = a.ip("link", "del", plan.WireGuardLink)
 	_ = a.ip("link", "del", plan.DummyLink)
 	_, _ = a.Run.Run("nft", "delete", "table", "inet", plan.Table)
-	for _, f := range []string{"wlnet.nft", "ruleset.sha256", "node", "failed"} {
+	for _, f := range []string{"wlnet.nft", "ruleset.sha256", "node", "incomplete"} {
 		_ = os.Remove(filepath.Join(a.StateDir, f))
 	}
 	return nil

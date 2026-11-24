@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# Shared by e2e.sh and bench.sh: build the overlay, compile testdata/lab for
-# every node and bring up a fresh lab with the generated apply script run in
-# each node. Sourced, not executed.
+# Shared by e2e.sh, adversarial.sh and bench.sh: build wlnet, compile
+# testdata/lab for every node and bring up a fresh lab with wlnet apply run
+# in each node; record the checks' results. Sourced, not executed.
 
 LIB_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$LIB_HERE/.." && pwd)"
@@ -89,6 +89,7 @@ overlay_lab_up() {
 
   if [[ $mode == byo ]]; then byo_link_up "$tmp" "$mode" || return 1; fi
   if [[ ${DOCKER_LAB:-0} == 1 ]]; then holder_up || return 1; fi
+  pause_up "$tmp" || return 1
   overlay_apply "$tmp" "$mode" "${NODES[@]}" || return 1
   if [[ $mode == routed ]]; then
     cat "$tmp"/routed/*/etc/wlnet/provider-routes.txt 2>/dev/null | grep -v '^#' |
@@ -149,7 +150,31 @@ overlay_apply() {
 node_overlay() {
   local tmp="$1" node="$2" out="$3" cmd="$4"
   shift 4
-  lab exec "$node" -- "$tmp/wlnet" "$cmd" -d "$out/etc/wlnet" -state "$tmp/state/$node" "$@"
+  lab exec "$node" -- "$tmp/wlnet" "$cmd" -d "$out/etc/wlnet" -state "$tmp/state/$node" \
+    -run-user "$tmp/run-user" "$@"
+}
+
+# pause_up <tmp> stands in for the Podman pause process of the rootless user
+# behind testdata's pod workload on n2: a process of that user holding a
+# user namespace of its own (unshare -U), its PID written where Podman keeps
+# it under <tmp>/run-user (node_overlay's -run-user). pause_down ends it.
+POD_UID=1004
+pause_pidfile() { echo "$1/run-user/$POD_UID/libpod/tmp/pause.pid"; }
+pause_up() {
+  local f; f="$(pause_pidfile "$1")"
+  pause_down "$1"
+  mkdir -p "$(dirname "$f")"
+  lab exec n2 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$f" \
+    setpriv --reuid "$POD_UID" --regid "$POD_UID" --clear-groups unshare -U -r sleep infinity >/dev/null 2>&1 &
+  disown "$!"   # it outlives the caller's jobs: a bare wait must not wait for it
+  for _ in $(seq 30); do [[ -s $f ]] && return 0; sleep 0.1; done
+  echo "pause_up: the stand-in did not start" >&2; return 1
+}
+pause_down() {
+  local f; f="$(pause_pidfile "$1")"
+  # Tests write bogus values here, so a failed kill is not fatal.
+  if [[ -s $f ]]; then kill "$(<"$f")" 2>/dev/null || true; fi
+  rm -f "$f"
 }
 
 # overlay_addr <tmp> <mode> <name>: overlay address of a node or workload.
@@ -257,3 +282,44 @@ wait_listen() {
 
 # probe <node> <who> tcp|udp <addr> <port> [src]: succeeds if reached.
 probe() { as_wl "$1" "$2" python3 -c "$PROBE_PY" probe "$3" "$4" "$5" ${6:+"$6"} >/dev/null 2>&1; }
+
+# Check results, printed and kept for the JUnit report. SUITE names the
+# group of the checks that follow.
+FAILS=0
+SUITE=""
+RESULTS=()   # suite<TAB>status<TAB>text
+pass() { printf '  ok    %s\n' "$*"; RESULTS+=("$SUITE"$'\t'ok$'\t'"$*"); }
+fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); RESULTS+=("$SUITE"$'\t'fail$'\t'"$*"); }
+skip() { printf '  skip  %s\n' "$*"; RESULTS+=("$SUITE"$'\t'skip$'\t'"$*"); }
+
+# junit <file> <name>: the results as JUnit XML. A failed check's text
+# (which carries the details) is both its name and its failure message.
+junit() {
+  python3 - "$1" "$2" "${RESULTS[@]}" <<'EOF'
+import sys
+from xml.sax.saxutils import escape, quoteattr
+out, run, rows = sys.argv[1], sys.argv[2], [r.split("\t", 2) for r in sys.argv[3:]]
+suites = {}
+for suite, status, text in rows:
+    suites.setdefault(suite, []).append((status, text))
+with open(out, "w") as f:
+    f.write(f'<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name={quoteattr(run)}>\n')
+    for suite, cases in suites.items():
+        fails = sum(s == "fail" for s, _ in cases)
+        skips = sum(s == "skip" for s, _ in cases)
+        f.write(f'  <testsuite name={quoteattr(suite)} tests="{len(cases)}" failures="{fails}" skipped="{skips}">\n')
+        for status, text in cases:
+            name = quoteattr(text.split("\n", 1)[0][:200])
+            f.write(f'    <testcase classname={quoteattr(run + "." + suite)} name={name}>')
+            if status == "fail":
+                f.write(f'<failure message={name}>{escape(text)}</failure>')
+            elif status == "skip":
+                f.write('<skipped/>')
+            f.write('</testcase>\n')
+        f.write('  </testsuite>\n')
+    f.write('</testsuites>\n')
+EOF
+}
+
+# counter <node> [name]: packets of an nft named counter in a node.
+counter() { lab exec "$1" -- nft list counter inet wlnet "${2:-spoof_drops}" | awk '/packets/ { print $2 }'; }

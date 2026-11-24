@@ -2,6 +2,7 @@ package apply
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -130,7 +131,7 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	}}
 	var log bytes.Buffer
 	a := &Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
-		NetnsDir: filepath.Join(root, "run/netns"), Proc: proc, Run: run, Log: &log}
+		NetnsDir: filepath.Join(root, "run/netns"), Proc: proc, RunUser: filepath.Join(root, "run/user"), Run: run, Log: &log}
 	run.netns, run.proc = a.NetnsDir, proc
 	if err := os.MkdirAll(a.NetnsDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -291,22 +292,159 @@ func TestForeignUserTable(t *testing.T) {
 	run.lacks(t, "ip -force -6 -batch "+a.StateDir+"/tables/"+table+".batch")
 }
 
-func TestFailureRecorded(t *testing.T) {
-	// A failed apply is recorded for the watcher to retry; a successful
-	// one clears it, and so does down (a stopped overlay stays stopped).
+func TestIncompleteRecorded(t *testing.T) {
+	// A failed apply is recorded for the watcher to retry. A complete one
+	// clears the record, and so does down, so a stopped overlay stays
+	// stopped.
 	a, p, run, _ := setup(t, "n1", nil)
 	run.fail = []string{"ip -force -6 -batch " + a.Dir + "/routes.batch"}
-	if err := a.Up(p); err == nil || !a.Failed() {
-		t.Fatalf("a failed apply must be recorded: err %v, failed %v", err, a.Failed())
+	if err := a.Up(p); err == nil || !strings.Contains(a.Incomplete(), "routes.batch") {
+		t.Fatalf("a failed apply must be recorded: err %v, incomplete %q", err, a.Incomplete())
 	}
 	run.fail = nil
-	if err := a.Up(p); err != nil || a.Failed() {
-		t.Fatalf("a successful apply must clear it: err %v, failed %v", err, a.Failed())
+	if err := a.Up(p); err != nil || a.Incomplete() != "" {
+		t.Fatalf("a complete apply must clear it: err %v, incomplete %q", err, a.Incomplete())
 	}
 	run.fail = []string{"ip -force -6 -batch " + a.Dir + "/routes.batch"}
 	_ = a.Up(p)
-	if err := a.Down(p.Node); err != nil || a.Failed() {
-		t.Fatalf("down must clear it: err %v, failed %v", err, a.Failed())
+	if err := a.Down(p.Node); err != nil || a.Incomplete() != "" {
+		t.Fatalf("down must clear it: err %v, incomplete %q", err, a.Incomplete())
+	}
+}
+
+func TestOwnedNamespace(t *testing.T) {
+	// pod's namespace belongs to a rootless Podman user. It is created in
+	// that user's Podman user namespace (the pause process's) once there is
+	// one, and again whenever the pause process is recreated.
+	a, p, run, log := setup(t, "n2", nil)
+	uid := os.Getuid() // the test's own files stand in for the user's
+	var pod plan.Namespace
+	for i := range p.Namespaces {
+		if p.Namespaces[i].Workload == "pod" {
+			p.Namespaces[i].OwnerUID = uid
+			pod = p.Namespaces[i]
+		}
+	}
+	// The plan is on disk too, where the watcher's check reads it.
+	b, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(a.Dir, "plan.json"), string(b))
+	podNS := filepath.Join(a.NetnsDir, pod.Name)
+	owners := map[string]NSID{} // network namespace -> its user namespace
+	ownerUID := uid             // the owner of every user namespace
+	held := 0
+	defer func(o func(string) NSID, u func(*os.File) (int, error), h func(*os.File) (string, func(), error)) {
+		nsOwner, usernsOwner, hold = o, u, h
+	}(nsOwner, usernsOwner, hold)
+	nsOwner = func(path string) NSID { return owners[path] }
+	usernsOwner = func(*os.File) (int, error) { return ownerUID, nil }
+	hold = func(*os.File) (string, func(), error) {
+		held++
+		pid := fmt.Sprint(5000 + held)
+		writeFile(t, filepath.Join(a.Proc, pid, "ns/net"), "")
+		return pid, func() {}, nil
+	}
+	pauseFile := filepath.Join(a.RunUser, fmt.Sprint(uid), "libpod/tmp/pause.pid")
+	pausePID := func(pid string) NSID {
+		writeFile(t, pauseFile, pid+"\n")
+		writeFile(t, filepath.Join(a.Proc, pid, "ns/user"), "")
+		return NamespaceID(filepath.Join(a.Proc, pid, "ns/user"))
+	}
+	up := func() {
+		t.Helper()
+		log.Reset()
+		run.calls = nil
+		if err := a.Up(p); err != nil {
+			t.Fatalf("pod's state must never fail the apply: %v", err)
+		}
+	}
+	waits := func(why string) {
+		t.Helper()
+		if !strings.Contains(log.String(), why) || a.Incomplete() != "waiting: pod" {
+			t.Errorf("want pod waiting (%q): notice %q, incomplete %q", why, log.String(), a.Incomplete())
+		}
+		run.lacks(t, "ip link add "+pod.Link, "ip -force -6 -batch "+a.Dir+"/routes-pod.batch")
+		run.has(t, "ip -n wln-n2.api -6 route replace", "ip -force -6 -batch "+a.Dir+"/routes.batch")
+	}
+
+	// With no pause process yet, pod waits and the rest is applied.
+	up()
+	waits("pod: user dev has no Podman user namespace yet (no pause process)")
+
+	// The user's pause.pid is controlled by the user, so a value that is
+	// not a number, or a process outside their user namespaces, only makes
+	// pod wait.
+	writeFile(t, pauseFile, "../../run/user/x\n")
+	up()
+	waits(`its pause.pid holds "../../run/user/x", not a process`)
+	pausePID("4141")
+	ownerUID = uid + 1
+	up()
+	waits("process 4141 is not in a user namespace of theirs")
+	ownerUID = uid
+
+	// With a pause process of theirs, a namespace is created in its user
+	// namespace, named by ip netns attach, wired, and its routes applied.
+	userns := pausePID("4242")
+	run.fail = []string{"ip link show " + pod.Link} // no veth yet: wire creates it
+	up()
+	run.ordered(t, "ip netns attach "+pod.Name+" 5001", "ip link add "+pod.Link,
+		"ip -force -6 -batch "+a.Dir+"/routes-pod.batch")
+	if a.Incomplete() != "" {
+		t.Errorf("incomplete %q after wiring pod", a.Incomplete())
+	}
+
+	// A namespace already in that user namespace is kept as is.
+	owners[podNS] = userns
+	up()
+	run.lacks(t, "ip netns attach", "ip netns del "+pod.Name)
+	if a.ownersChanged() {
+		t.Error("the watcher would re-apply with pod current")
+	}
+
+	// A namespace with a process (a container) in it is never torn down,
+	// neither when the pause.pid goes (logging out without lingering) nor
+	// when the pause process changes. pod then waits for it to end.
+	writeFile(t, filepath.Join(a.Proc, "777/ns/net"), "")
+	if err := os.Remove(podNS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(a.Proc, "777/ns/net"), podNS); err != nil {
+		t.Fatal(err)
+	}
+	owners[podNS] = userns
+	if err := os.Remove(pauseFile); err != nil {
+		t.Fatal(err)
+	}
+	up()
+	run.lacks(t, "ip -n "+pod.Name+" link del wln0", "ip netns del "+pod.Name)
+	if !strings.Contains(log.String(), "kept as it is: process 777 is in it") {
+		t.Errorf("notice: %q", log.String())
+	}
+	pausePID("4343")
+	up()
+	run.lacks(t, "ip netns del "+pod.Name, "ip netns attach")
+	if !strings.Contains(log.String(), "process 777 is still in the old one") || a.Incomplete() != "waiting: pod" {
+		t.Errorf("notice %q, incomplete %q", log.String(), a.Incomplete())
+	}
+	if a.ownersChanged() {
+		t.Error("the watcher would re-apply while a process holds the stale namespace")
+	}
+
+	// Once the containers stop, the watcher notices, and pod is created
+	// again in the new user namespace, in place.
+	if err := os.RemoveAll(filepath.Join(a.Proc, "777")); err != nil {
+		t.Fatal(err)
+	}
+	if !a.ownersChanged() {
+		t.Error("the watcher misses a stale namespace now empty")
+	}
+	up()
+	run.ordered(t, "ip netns del "+pod.Name, "ip netns attach "+pod.Name+" 5002", "ip link add "+pod.Link)
+	if a.Incomplete() != "" {
+		t.Errorf("incomplete %q after re-creating pod", a.Incomplete())
 	}
 }
 

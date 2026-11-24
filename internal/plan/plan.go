@@ -138,7 +138,17 @@ type Namespace struct {
 	// adopted from (netns_from). Unset, apply creates it.
 	Runtime   string `json:",omitempty"`
 	Container string `json:",omitempty"`
+	// Owner and OwnerUID name a rootless Podman user, inside whose Podman
+	// user namespace apply creates the namespace so their containers can
+	// join it. Unset, it is root's.
+	Owner    string `json:",omitempty"`
+	OwnerUID int    `json:",omitempty"`
 }
+
+// Waits reports whether the namespace, and its routes, are wired only once
+// the container it is adopted from or its owner's Podman user namespace
+// exists.
+func (n Namespace) Waits() bool { return n.Runtime != "" || n.OwnerUID != 0 }
 
 type Spoof struct {
 	Workload string

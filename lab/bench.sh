@@ -87,7 +87,7 @@ set_variant() {
   esac
 }
 
-as_web() { lab exec n1 -- setpriv --reuid 1001 --regid 1001 --clear-groups "$@"; }
+as_web() { as_wl n1 1001 "$@"; }
 
 measure() {   # prints: gbps cpu_pct rr_per_s latency_us crr_per_s, or STALL
   # Bounded: a variant dropping legitimate traffic would hang the tools.

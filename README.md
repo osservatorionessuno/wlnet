@@ -2,12 +2,11 @@
 
 wlnet gives each workload on a few Linux machines its own IPv6 address,
 which nothing else can send from, and lets through only the connections
-you declare. It works for Docker, other runtimes that join a network
-namespace by path, and plain processes, with no control server, database
-or protocol between machines. The network is compiled from files kept in
-git, and each machine applies its own part. A small watcher on each
-machine keeps its table as compiled; stopping it breaks nothing except
-drift repair.
+you declare. It works for Docker, rootless containers and plain
+processes, with no control server, database or protocol between
+machines. The network is compiled from files kept in git, and each
+machine applies its own part. A small watcher on each machine keeps its
+table as compiled; stopping it breaks nothing except drift repair.
 
 The overlay is IPv6 only, with a private prefix; workloads reach the
 internet as they already do. It runs over WireGuard or over plain
@@ -33,9 +32,8 @@ Known limits:
   guarantees than those with a namespace of their own.
 - Renaming a workload changes its address.
 
-Planned next: an egress filter that closes the `CAP_NET_RAW` gap,
-rootless containers in namespaces of their own, and a choice of init
-integration (systemd, OpenRC or none) at compile time.
+Planned next: an egress filter that closes the `CAP_NET_RAW` gap, and a
+choice of init integration (systemd, OpenRC or none) at compile time.
 
 ## Development
 

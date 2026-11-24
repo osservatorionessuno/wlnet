@@ -146,7 +146,10 @@ type Workload struct {
 	// "*" declares one instance per node, named <workload>.<node>.
 	Node NodeSelector `yaml:"node"`
 	Kind Kind         `yaml:"kind"`
-	User string       `yaml:"user"` // process: the identity the address is bound to
+	// User is, for process, the identity the address is bound to. For
+	// netns, it is the rootless Podman user whose user namespace owns the
+	// namespace, unset for root's.
+	User string `yaml:"user"`
 	// Source (process only): "bound" when the application makes its
 	// connections leave from its ULA itself (its own bind setting), so it
 	// needs no per-user routing rule. Unset: the overlay adds one.
@@ -418,8 +421,8 @@ func (d *Declarations) Validate() error {
 				add("%s: kind %s needs user (the identity its address is bound to)", where, w.Kind)
 			}
 		case KindNetns:
-			if w.User != "" {
-				add("%s: user does not apply to kind %s (identity is its veth)", where, w.Kind)
+			if w.User != "" && w.NetnsFrom != "" {
+				add("%s: user and netns_from exclude each other: an adopted namespace is its container's", where)
 			}
 		default:
 			add("%s: kind %q, want process or netns", where, w.Kind)
