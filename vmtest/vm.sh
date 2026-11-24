@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The trial's machines on this computer: QEMU virtual machines from the
+# The test machines on this computer: QEMU virtual machines from the
 # distributions' own cloud images, rootless (KVM if /dev/kvm is usable).
 #
-#   trial/vm.sh up       download images (checksums verified), start the machines
-#   trial/vm.sh status   machines, their SSH ports, whether cloud-init finished
-#   trial/vm.sh ssh NAME [CMD...]
-#   trial/vm.sh down     stop them and delete their disks (images are kept)
-#   trial/vm.sh hosts    the inventory trial/run.sh reads
+#   vmtest/vm.sh up       download images (checksums verified), start the machines
+#   vmtest/vm.sh status   machines, their SSH ports, whether cloud-init finished
+#   vmtest/vm.sh ssh NAME [CMD...]
+#   vmtest/vm.sh down     stop them and delete their disks (images are kept)
+#   vmtest/vm.sh hosts    the inventory vmtest/run.sh reads
 #
 # Each machine has two interfaces:
 #   - "mgmt": QEMU user networking, for SSH (forwarded from 127.0.0.1) and
@@ -15,28 +15,28 @@
 #     on the loopback), with 192.168.77.1N/24 and fd77::1N/64: what the
 #     overlay runs over, a private network as a cloud would give.
 #
-# State: ${TRIAL_DIR:-~/.cache/wlnet-trial}: images/ (kept), run/ (disks,
-# seeds, logs, the trial's own SSH key).
+# State: ${VMTEST_DIR:-~/.cache/wlnet-vmtest}: images/ (kept), run/ (disks,
+# seeds, logs, their own SSH key).
 set -euo pipefail
 
-DIR="${TRIAL_DIR:-$HOME/.cache/wlnet-trial}"
+DIR="${VMTEST_DIR:-$HOME/.cache/wlnet-vmtest}"
 IMAGES="$DIR/images" RUN="$DIR/run"
-MCAST="${TRIAL_MCAST:-230.77.0.1:7701}"
-SSH_BASE="${TRIAL_SSH_BASE:-2270}"
+MCAST="${VMTEST_MCAST:-230.77.0.1:7701}"
+SSH_BASE="${VMTEST_SSH_BASE:-2270}"
 
 # name  distro  index  image-url  checksum-url  checksum-kind
 MACHINES=(
   "debian debian 1 https://cloud.debian.org/images/cloud/trixie/latest/debian-13-generic-amd64.qcow2 https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS sha512"
   "ubuntu ubuntu 2 https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img https://cloud-images.ubuntu.com/noble/current/SHA256SUMS sha256"
-  "fedora fedora 3 fedora https://download.fedoraproject.org/pub/fedora/linux/releases/${TRIAL_FEDORA:-45}/Cloud/x86_64/images/ sha256"
+  "fedora fedora 3 fedora https://download.fedoraproject.org/pub/fedora/linux/releases/${VMTEST_FEDORA:-45}/Cloud/x86_64/images/ sha256"
 )
 
 die() { echo "vm: $*" >&2; exit 1; }
 need() { local t; for t in "$@"; do command -v "$t" >/dev/null || die "missing $t"; done; }
 
-# fetch_image NAME URL SUMS KIND: the image, verified against the
-# distribution's checksum file. Fedora's file name has a build number: it is
-# read from the checksum file of the release's image directory.
+# fetch_image NAME URL SUMS KIND: download the image and verify it against
+# the distribution's checksum file. Fedora's file name has a build number,
+# so it is read from the release's image directory listing.
 fetch_image() {
   local name="$1" url="$2" sums="$3" kind="$4" file want got
   mkdir -p "$IMAGES"
@@ -62,9 +62,9 @@ fetch_image() {
   echo "$base $kind $got" >"$file.ok"
 }
 
-# seed NAME DISTRO INDEX: the cloud-init seed: the trial's key, a sudo user,
-# the packages a machine of that kind runs, and the underlay's addresses on
-# the interface with its MAC (names differ between distributions).
+# seed NAME DISTRO INDEX: the cloud-init seed with the machines' key, a sudo
+# user, the distro's packages, and the underlay's addresses on the interface
+# matched by MAC (interface names differ between distributions).
 seed() {
   local name="$1" distro="$2" i="$3" d="$RUN/$1"
   mkdir -p "$d/seed"
@@ -78,13 +78,13 @@ seed() {
             extra='  - systemctl enable --now firewalld' ;;
   esac
   cat >"$d/seed/meta-data" <<EOF
-instance-id: trial-$name
+instance-id: vmtest-$name
 local-hostname: $name
 EOF
   cat >"$d/seed/user-data" <<EOF
 #cloud-config
 users:
-  - name: trial
+  - name: vmtest
     sudo: "ALL=(ALL) NOPASSWD:ALL"
     shell: /bin/bash
     ssh_authorized_keys: [ "$(<"$RUN/id_ed25519.pub")" ]
@@ -92,7 +92,7 @@ package_update: true
 packages: [ ${pkgs// /, } ]
 runcmd:
 $extra
-  - touch /var/lib/trial-ready
+  - touch /var/lib/vmtest-ready
 EOF
   cat >"$d/seed/network-config" <<EOF
 version: 2
@@ -115,7 +115,7 @@ start() {
   local name="$1" i="$3" d="$RUN/$1" accel=()
   qemu-img create -q -f qcow2 -F qcow2 -b "$IMAGES/$name.qcow2" "$d/disk.qcow2" 12G
   [[ -r /dev/kvm && -w /dev/kvm ]] && accel=(-enable-kvm -cpu host)
-  qemu-system-x86_64 "${accel[@]}" -name "trial-$name" -m 2048 -smp 2 \
+  qemu-system-x86_64 "${accel[@]}" -name "vmtest-$name" -m 2048 -smp 2 \
     -drive "file=$d/disk.qcow2,if=virtio" -drive "file=$d/seed.iso,if=virtio,media=cdrom" \
     -netdev "user,id=mgmt,hostfwd=tcp:127.0.0.1:$((SSH_BASE + i))-:22" \
     -device "virtio-net-pci,netdev=mgmt,mac=52:54:00:77:0$i:01" \
@@ -129,14 +129,14 @@ ssh_to() {
   local name="$1"; shift
   local i; i="$(index "$name")"
   ssh -q -i "$RUN/id_ed25519" -p "$((SSH_BASE + i))" -o IdentitiesOnly=yes -o StrictHostKeyChecking=no \
-    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR trial@127.0.0.1 "$@"
+    -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -o LogLevel=ERROR vmtest@127.0.0.1 "$@"
 }
 index() { local m; for m in "${MACHINES[@]}"; do read -r n _ i _ <<<"$m"; [[ $n == "$1" ]] && { echo "$i"; return; }; done; die "no machine $1"; }
 
 cmd_up() {
   need qemu-system-x86_64 qemu-img xorriso curl ssh ssh-keygen
   mkdir -p "$RUN"
-  [[ -s $RUN/id_ed25519 ]] || ssh-keygen -q -t ed25519 -N '' -C wlnet-trial -f "$RUN/id_ed25519"
+  [[ -s $RUN/id_ed25519 ]] || ssh-keygen -q -t ed25519 -N '' -C wlnet-vmtest -f "$RUN/id_ed25519"
   local m name distro i url sums kind
   for m in "${MACHINES[@]}"; do
     read -r name distro i url sums kind <<<"$m"
@@ -157,10 +157,10 @@ cmd_up() {
     read -r name _ <<<"$m"
     local t
     for t in $(seq 120); do
-      ssh_to "$name" test -e /var/lib/trial-ready 2>/dev/null && { echo "vm: $name ready"; break; }
+      ssh_to "$name" test -e /var/lib/vmtest-ready 2>/dev/null && { echo "vm: $name ready"; break; }
       sleep 5
     done
-    ssh_to "$name" test -e /var/lib/trial-ready 2>/dev/null || die "$name: not ready after 10 minutes (see $RUN/$name/console.log)"
+    ssh_to "$name" test -e /var/lib/vmtest-ready 2>/dev/null || die "$name: not ready after 10 minutes (see $RUN/$name/console.log)"
   done
 }
 
@@ -181,20 +181,20 @@ cmd_status() {
     state=stopped
     if [[ -s $RUN/$name/qemu.pid ]] && kill -0 "$(<"$RUN/$name/qemu.pid")" 2>/dev/null; then
       state=running
-      ssh_to "$name" test -e /var/lib/trial-ready 2>/dev/null && state=ready
+      ssh_to "$name" test -e /var/lib/vmtest-ready 2>/dev/null && state=ready
     fi
     printf '%-8s %-8s ssh 127.0.0.1:%s\n' "$name" "$state" "$((SSH_BASE + i))"
   done
 }
 
-# hosts: one line per machine: name ssh-target ssh-port ssh-key
-# underlay-mac underlay4 underlay6: what trial/run.sh needs, and all a
+# hosts: one line per machine, "name ssh-target ssh-port ssh-key
+# underlay-mac underlay4 underlay6": what vmtest/run.sh needs, and all a
 # cloud inventory would have to provide.
 cmd_hosts() {
   local m name i
   for m in "${MACHINES[@]}"; do
     read -r name _ i _ <<<"$m"
-    echo "$name trial@127.0.0.1 $((SSH_BASE + i)) $RUN/id_ed25519 52:54:00:77:0$i:02 192.168.77.1$i/24 fd77::1$i/64"
+    echo "$name vmtest@127.0.0.1 $((SSH_BASE + i)) $RUN/id_ed25519 52:54:00:77:0$i:02 192.168.77.1$i/24 fd77::1$i/64"
   done
 }
 

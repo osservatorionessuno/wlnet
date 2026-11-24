@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+# The overlay on real distributions: deployed the way an operator would,
+# then checked for what the lab cannot show: the distributions' own
+# firewalls, container runtimes, network managers and service managers.
+#
+#   vmtest/run.sh [wireguard|routed]       (default: wireguard)
+#
+# Machines: an inventory file named by VMTEST_HOSTS (default: what
+# vmtest/vm.sh hosts prints), one line per machine:
+#   name ssh-target ssh-port ssh-key underlay-mac underlay4/len underlay6/len
+# The first three machines are used; their names become the node names.
+# The first needs Docker, the third Podman (and pasta).
+#
+#   - deploy: the binary and units, wlnet facts, compile per machine,
+#     /etc/wlnet placed, the units enabled; workloads: a namespaced service
+#     on every machine (svc-<name>), a process workload on the second
+#     (proc-<name>), a Docker holder's namespace on the first (db-<name>), a
+#     rootless Podman user's (pod-<name>) and a rootful Podman container's
+#     (rootful-<name>) on the third;
+#   - firewalls: wlnet check, every machine reaching every other's overlay
+#     address, declared and undeclared flows, first with each machine's
+#     firewall as installed, then with the allowances docs/adopting.md gives;
+#   - the watcher putting the table back after a stock nftables restart;
+#   - Docker: the co-tenant check (another container on the holder's
+#     bridge forging a source) with bridge filtering off;
+#   - rootless Podman: Quadlet's Network=ns:, pasta attached (and where its
+#     process lives), podman system migrate and how long the watcher takes;
+#   - each machine's network manager reapplying the underlay interface: do
+#     the overlay's routes and rules survive?
+# The first firewall round is expected to fail where a firewall drops
+# overlay traffic: its failures are findings.
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MODE="${1:-wireguard}"
+[[ $MODE == wireguard || $MODE == routed ]] || { echo "usage: run.sh [wireguard|routed]" >&2; exit 2; }
+W="$(mktemp -d "${TMPDIR:-/tmp}/wlnet-vmtest.XXXXXX")"
+trap 'rm -rf "$W"' EXIT
+
+section() { printf '== %s  (%d:%02d)\n' "$*" $((SECONDS / 60)) $((SECONDS % 60)); }
+pass() { printf '  ok    %s\n' "$*"; }
+fail() { printf '  FAIL  %s\n' "$*"; FAILS=$((FAILS + 1)); }
+info() { printf '        %s\n' "$*"; }
+FAILS=0
+
+if [[ -n ${VMTEST_HOSTS:-} ]]; then cp "$VMTEST_HOSTS" "$W/hosts"
+else "$ROOT/vmtest/vm.sh" hosts >"$W/hosts"; fi
+declare -A TARGET PORT KEY MAC U4 IFACE
+NODES=()
+while read -r name target port key mac u4 _; do   # underlay6: wlnet facts finds it
+  [[ -z $name || $name == \#* ]] && continue
+  NODES+=("$name"); TARGET[$name]=$target PORT[$name]=$port KEY[$name]=$key
+  MAC[$name]=$mac U4[$name]=$u4
+done <"$W/hosts"
+[[ ${#NODES[@]} -ge 3 ]] || { echo "run: need 3 machines, have ${#NODES[@]}" >&2; exit 2; }
+NODES=("${NODES[@]:0:3}")
+
+# One SSH connection per machine, shared by every command. %C is a hash,
+# which keeps the socket path short.
+SSHOPTS=(-o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR
+  -o ControlMaster=auto -o "ControlPath=${XDG_RUNTIME_DIR:-/tmp}/wlnet-vmtest-%C" -o ControlPersist=60)
+on() {   # on NODE CMD...: as root on NODE; the arguments arrive as given
+  local n="$1"; shift
+  ssh -q -i "${KEY[$n]}" -p "${PORT[$n]}" "${SSHOPTS[@]}" -o ConnectTimeout=5 -n "${TARGET[$n]}" "cd / && $(printf '%q ' sudo "$@")"
+}
+put() {  # put NODE LOCAL REMOTE
+  scp -q -i "${KEY[$1]}" -P "${PORT[$1]}" "${SSHOPTS[@]}" "$2" "${TARGET[$1]}:$3"
+}
+
+section "$MODE on ${NODES[*]}"
+for n in "${NODES[@]}"; do
+  info "$n: $(on "$n" sh -c '. /etc/os-release; echo "$PRETTY_NAME, kernel $(uname -r), nft $(nft --version | cut -d" " -f2)"')"
+done
+
+section "deploy"
+(cd "$ROOT" && CGO_ENABLED=0 go build -o "$W/wlnet" ./cmd/wlnet) || { fail "build"; exit 1; }
+for n in "${NODES[@]}"; do
+  put "$n" "$W/wlnet" /tmp/wlnet
+  for u in "$ROOT"/dist/systemd/*.service; do put "$n" "$u" "/tmp/${u##*/}"; done
+  on "$n" sh -c 'install -m 0755 /tmp/wlnet /usr/bin/wlnet && install -m 0644 /tmp/wlnet*.service /etc/systemd/system/ && systemctl daemon-reload'
+  IFACE[$n]="$(on "$n" ip -o link | grep -i "${MAC[$n]}" | awk -F': ' '{ print $2 }' | cut -d@ -f1)"
+  [[ -n ${IFACE[$n]} ]] || { fail "$n: no interface with ${MAC[$n]}"; exit 1; }
+  on "$n" sysctl -qw net.ipv6.conf.all.forwarding=1
+done
+p="${NODES[1]}"
+on "$p" sh -c 'id procuser >/dev/null 2>&1 || useradd -r -M -s /usr/sbin/nologin procuser'
+
+D="${NODES[0]}" F="${NODES[2]}"
+IMG=docker.io/library/busybox:1.36
+check_flow() {   # check_flow DESC FROM-NODE FROM-WHO DST PORT allow|deny
+  local got; got="$(reach "$2" "$3" "$(addr "$4")" "$5" "$([[ $6 == deny ]] && echo 1 || echo 2)")"
+  if [[ ($6 == allow && $got =~ ^[0-9]+$) || ($6 == deny && $got == err*) ]]; then pass "$1: $6"
+  else fail "$1: want $6, got $got"; fi
+}
+
+section "the runtimes"
+# Docker with its IPv6 filtering (ip6tables) on; before Docker 27 that
+# needs experimental.
+on "$D" sh -c 'c="{\"ipv6\": true, \"fixed-cidr-v6\": \"fd00:d0c::/64\", \"ip6tables\": true, \"experimental\": true}"
+  # Restarted too when its chain is gone: a stock nftables restart (the
+  # watcher check, below) flushes the rules of Docker, and only Docker restores them.
+  if [ "$(cat /etc/docker/daemon.json 2>/dev/null)" != "$c" ] || ! ip6tables -S DOCKER-USER >/dev/null 2>&1; then
+    mkdir -p /etc/docker && echo "$c" >/etc/docker/daemon.json && systemctl restart docker || exit 1
+  fi
+  { docker image inspect '"$IMG"' >/dev/null 2>&1 || docker pull -q '"$IMG"' >/dev/null; } &&
+  docker rm -f holder db cotenant >/dev/null 2>&1;
+  docker run -d --name holder --restart unless-stopped '"$IMG"' sleep 1d >/dev/null &&
+  docker run -d --name db --network container:holder '"$IMG"' httpd -f -p "[::]:8080" >/dev/null' \
+  && info "$D: Docker with IPv6 filtering; a holder on Docker's bridge, db in its namespace" \
+  || fail "$D: Docker setup"
+# A lingering rootless Podman user, its pause process started.
+on "$F" sh -c 'id poduser >/dev/null 2>&1 || useradd -m poduser; loginctl enable-linger poduser;
+  u=$(id -u poduser); for i in $(seq 30); do [ -d /run/user/$u ] && break; sleep 1; done
+  p() { runuser -u poduser -- env XDG_RUNTIME_DIR=/run/user/$u podman "$@"; }
+  { p image exists '"$IMG"' || p pull -q '"$IMG"' >/dev/null; } && p unshare true &&
+  { podman image exists '"$IMG"' || podman pull -q '"$IMG"' >/dev/null; }' \
+  && info "$F: rootless user poduser (lingering), its pause process started; busybox pulled" \
+  || fail "$F: Podman setup"
+
+{
+  cat <<EOF
+overlay: { prefix: "fd3c:91a7:52e4::/48", domain: wln }
+transport: { mode: $MODE$([[ $MODE == routed ]] && echo ", underlay: private") }
+policy: { mode: enforce }
+nodes:
+EOF
+  i=1; for n in "${NODES[@]}"; do echo "  $n: { index: $i }"; i=$((i + 1)); done
+  echo "workloads:"
+  for n in "${NODES[@]}"; do echo "  svc-$n: { node: $n, kind: netns, ports: { http: 8080 } }"; done
+  echo "  proc-$p: { node: $p, kind: process, user: procuser, ports: { http: 8081 } }"
+  echo "  db-${NODES[0]}: { node: ${NODES[0]}, kind: netns, netns_from: \"docker:holder\", ports: { http: 8080 } }"
+  echo "  pod-${NODES[2]}: { node: ${NODES[2]}, kind: netns, user: poduser, ports: { http: 8080 } }"
+  echo "  rootful-${NODES[2]}: { node: ${NODES[2]}, kind: netns, ports: { http: 8080 } }"
+  echo "flows:"
+  echo "  - { from: svc-${NODES[1]}, to: [db-${NODES[0]}:http, rootful-${NODES[2]}:http] }"
+  echo "  - { from: svc-${NODES[0]}, to: [pod-${NODES[2]}:http] }"
+  cat <<EOF
+  - { from: svc-${NODES[0]}, to: [svc-${NODES[1]}:http] }
+  - { from: svc-${NODES[1]}, to: [svc-${NODES[2]}:http] }
+  - { from: proc-$p, to: [svc-${NODES[0]}:http] }
+  - { from: svc-${NODES[2]}, to: [proc-$p:http] }
+EOF
+} >"$W/decl.yml"
+
+echo "nodes:" >"$W/facts.yml"
+for n in "${NODES[@]}"; do
+  put "$n" "$W/decl.yml" /tmp/decl.yml
+  out="$(on "$n" wlnet facts -d /tmp/decl.yml -n "$n" -genkey -interface "${IFACE[$n]}" -underlay "${U4[$n]}" 2>&1)" ||
+    { fail "$n: wlnet facts: $out"; exit 1; }
+  grep '^# warning' <<<"$out" | sed "s/^# /$n: /" | while read -r l; do info "$l"; done
+  sed -n '/^nodes:/,$p' <<<"$out" | tail -n +2 >>"$W/facts.yml"
+done
+
+for n in "${NODES[@]}"; do
+  "$W/wlnet" compile -d "$W/decl.yml" -f "$W/facts.yml" -n "$n" -o "$W/out-$n" >/dev/null ||
+    { fail "$n: compile"; exit 1; }
+  tar -C "$W/out-$n" --owner=0 --group=0 -cf "$W/$n.tar" etc
+  put "$n" "$W/$n.tar" /tmp/wlnet-files.tar
+  on "$n" sh -c 'tar -C / --no-same-owner --no-overwrite-dir -xf /tmp/wlnet-files.tar && systemctl enable -q wlnet.service wlnet-watch.service && systemctl restart wlnet.service wlnet-watch.service' \
+    && pass "$n: applied" || fail "$n: apply: $(on "$n" journalctl -u wlnet.service -n 5 --no-pager -o cat)"
+done
+on "$F" sh -c 'podman rm -f rootful >/dev/null 2>&1; podman run -d --name rootful --network "ns:/run/netns/wln-$1.rootful-$1" '"$IMG"' httpd -f -p "[::]:8080" >/dev/null' sh "$F" \
+  && pass "$F: rootful Podman accepts --network ns: for a namespace the overlay created" || fail "$F: rootful podman run --network ns:"
+U="$(on "$F" id -u poduser)"
+asuser() { on "$F" runuser -u poduser -- env XDG_RUNTIME_DIR="/run/user/$U" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$U/bus" "$@"; }
+on "$F" sh -c 'd=/home/poduser/.config/containers/systemd; mkdir -p "$d" && cat >"$d/pod.container" <<EOF
+[Container]
+Image='"$IMG"'
+Exec=httpd -f -p [::]:8080
+Network=ns:/run/netns/wln-$1.pod-$1
+[Service]
+Restart=on-failure
+RestartSec=5
+EOF
+chown -R poduser: /home/poduser/.config' sh "$F"
+asuser systemctl --user daemon-reload
+if asuser systemctl --user start pod.service; then
+  pass "$F: Quadlet's Network=ns: starts the rootless container in pod-$F's namespace"
+else
+  fail "$F: Quadlet: $(asuser journalctl --user -u pod -n 5 --no-pager -o cat 2>&1)"
+fi
+addr() { awk -v n="$1.wln" '$2 == n { print $1 }' "$W/out-${NODES[0]}/etc/wlnet/hosts"; }
+
+# Servers in every namespace and as the process workload's user. Their PIDs
+# go in /run/vmtest-http-*.pid so a rerun stops the old ones.
+SERVE_PY='import http.server, socket, sys
+class S(http.server.ThreadingHTTPServer): address_family = socket.AF_INET6
+S((sys.argv[1], int(sys.argv[2])), http.server.SimpleHTTPRequestHandler).serve_forever()'
+serve() {   # serve NODE TAG ADDR PORT CMD-PREFIX...
+  local n="$1" tag="$2" a="$3" port="$4"; shift 4
+  on "$n" sh -c 'f=/run/vmtest-http-$1.pid; [ -s "$f" ] && kill "$(cat "$f")" 2>/dev/null; shift
+    setsid "$@" </dev/null >/dev/null 2>&1 & echo $! >"$f"' sh "$tag" "$@" python3 -c "$SERVE_PY" "$a" "$port"
+}
+for n in "${NODES[@]}"; do serve "$n" "svc-$n" :: 8080 ip netns exec "wln-$n.svc-$n"; done
+serve "$p" "proc-$p" "$(addr "proc-$p")" 8081 setpriv --reuid=procuser --regid=procuser --clear-groups
+sleep 1
+
+# reach FROM-NODE FROM-WHO DST PORT [TIMEOUT]: an HTTP request from a
+# namespace (ns:NAME) or as a user, timeout 2 s by default. Prints the HTTP
+# status or err.
+reach() {
+  local n="$1" who="$2" dst="$3" port="$4" t="${5:-2}" pre=()
+  case "$who" in
+    ns:*) pre=(ip netns exec "${who#ns:}") ;;
+    *)    pre=(setpriv --reuid="$who" --regid="$who" --clear-groups) ;;
+  esac
+  on "$n" "${pre[@]}" python3 -c 'import sys, urllib.request, urllib.error
+try: print(urllib.request.urlopen("http://[%s]:%s/" % (sys.argv[1], sys.argv[2]), timeout=float(sys.argv[3])).status)
+except urllib.error.HTTPError as e: print(e.code)   # an answer: reached
+except Exception as e: print("err: %s" % e)' "$dst" "$port" "$t" 2>&1
+}
+
+checks() {   # the round's checks; $1 names the round
+  local round="$1" n m got
+  section "$round"
+  for n in "${NODES[@]}"; do
+    got="$(on "$n" wlnet check 2>&1)"
+    if grep -q WARN <<<"$got"; then
+      fail "$n: wlnet check:"; grep WARN <<<"$got" | while read -r l; do info "$l"; done
+    else pass "$n: wlnet check clean"; fi
+  done
+  for n in "${NODES[@]}"; do
+    local bad=()
+    for m in "${NODES[@]}"; do
+      [[ $n == "$m" ]] && continue
+      on "$n" ping -6 -c1 -W2 "$(addr "$m")" >/dev/null 2>&1 || bad+=("$m")
+    done
+    [[ ${#bad[@]} -eq 0 ]] && pass "$n reaches every other machine's overlay address" || fail "$n does not reach: ${bad[*]}"
+  done
+  local a=${NODES[0]} b=${NODES[1]} c=${NODES[2]}
+  while read -r desc n who dst port want; do check_flow "$desc" "$n" "$who" "$dst" "$port" "$want"; done <<EOF
+svc-$a->svc-$b(declared) $a ns:wln-$a.svc-$a svc-$b 8080 allow
+svc-$b->svc-$c(declared) $b ns:wln-$b.svc-$b svc-$c 8080 allow
+proc-$p->svc-$a(declared,process) $p procuser svc-$a 8080 allow
+svc-$c->proc-$p(declared,to-process) $c ns:wln-$c.svc-$c proc-$p 8081 allow
+svc-$c->svc-$a(undeclared) $c ns:wln-$c.svc-$c svc-$a 8080 deny
+svc-$b->db-$a(declared,docker) $b ns:wln-$b.svc-$b db-$a 8080 allow
+svc-$c->db-$a(undeclared,docker) $c ns:wln-$c.svc-$c db-$a 8080 deny
+svc-$b->rootful-$c(declared,podman) $b ns:wln-$b.svc-$b rootful-$c 8080 allow
+svc-$a->pod-$c(declared,rootless) $a ns:wln-$a.svc-$a pod-$c 8080 allow
+svc-$b->pod-$c(undeclared,rootless) $b ns:wln-$b.svc-$b pod-$c 8080 deny
+EOF
+}
+
+# Turns the networkd setting docs/operations.md gives on (1) or off (0).
+# networkd reads it on restart, and the overlay is re-applied after.
+NETWORKD_CONF=/etc/systemd/networkd.conf.d/wlnet.conf
+networkd_keep() {   # networkd_keep NODE 1|0
+  on "$1" sh -c 'systemctl is-active -q systemd-networkd || exit 0
+    if [ "$2" = 1 ]; then mkdir -p "${1%/*}" && printf "[Network]\nManageForeignRoutes=no\nManageForeignRoutingPolicyRules=no\n" >"$1"
+    else rm -f "$1"; fi
+    systemctl restart systemd-networkd && sleep 1 && systemctl reload wlnet.service' sh "$NETWORKD_CONF" "$2"
+}
+
+# Round 1 starts from each firewall's own defaults, so allowances left by
+# earlier runs are undone.
+for n in "${NODES[@]}"; do
+  networkd_keep "$n" 0
+  on "$n" sh -c 'if systemctl is-active -q firewalld; then firewall-cmd -q --reload
+    elif command -v ufw >/dev/null; then ufw --force reset >/dev/null && ufw allow 22/tcp >/dev/null && ufw --force enable >/dev/null; fi
+    if command -v ip6tables >/dev/null && ip6tables -S DOCKER-USER >/dev/null 2>&1; then ip6tables -F DOCKER-USER; ip6tables -A DOCKER-USER -j RETURN; fi'
+done
+checks "round 1: the distributions' firewalls as installed"
+
+section "allowances from docs/adopting.md, the networkd setting from docs/operations.md"
+for n in "${NODES[@]}"; do
+  networkd_keep "$n" 1
+  fw="$(on "$n" sh -c 'if systemctl is-active -q firewalld; then echo firewalld; elif ufw status 2>/dev/null | grep -q "Status: active"; then echo ufw; elif systemctl is-active -q docker; then echo docker; else echo none; fi')"
+  case "$fw" in
+    ufw)
+      on "$n" sh -c 'ufw allow 51820/udp >/dev/null && ufw allow in on wlnwg >/dev/null &&
+        ufw route allow in on wlnwg >/dev/null && ufw route allow out on wlnwg >/dev/null &&
+        ufw route allow in on wlnv+ >/dev/null && ufw route allow out on wlnv+ >/dev/null' \
+        && info "$n: ufw: allowed 51820/udp, input on wlnwg, routing to and from wlnwg and wlnv+" \
+        || fail "$n: ufw refused the allowances"
+      [[ $MODE == routed ]] && on "$n" ufw allow in on "${IFACE[$n]}" to fd3c:91a7:52e4::/48 >/dev/null ;;
+    firewalld)
+      # The overlay prefix as a source of the trusted zone covers every
+      # overlay packet on any interface (the transport, the workloads'
+      # veths), including interfaces created later.
+      on "$n" sh -c 'firewall-cmd -q --zone=trusted --add-source=fd3c:91a7:52e4::/48 &&
+        if [ "$1" = wireguard ]; then firewall-cmd -q --add-port=51820/udp; fi' sh "$MODE" \
+        && info "$n: firewalld: the overlay prefix as a source of the trusted zone$([[ $MODE == wireguard ]] && echo "; 51820/udp") (runtime only)" \
+        || fail "$n: firewalld refused the allowances" ;;
+    docker)
+      on "$n" sh -c 'ip6tables -I DOCKER-USER -i wlnwg -j ACCEPT; ip6tables -I DOCKER-USER -o wlnwg -j ACCEPT;
+        ip6tables -I DOCKER-USER -i wlnv+ -j ACCEPT; ip6tables -I DOCKER-USER -o wlnv+ -j ACCEPT' 2>/dev/null \
+        && info "$n: docker: DOCKER-USER accepts wlnwg and wlnv+ both ways" \
+        || info "$n: docker: no ip6tables DOCKER-USER chain (Docker's IPv6 filtering off?)"
+      [[ $MODE == routed ]] && on "$n" sh -c 'ip6tables -I DOCKER-USER -i "$1" -d fd3c:91a7:52e4::/48 -j ACCEPT; ip6tables -I DOCKER-USER -o "$1" -s fd3c:91a7:52e4::/48 -j ACCEPT' sh "${IFACE[$n]}" ;;
+    none) info "$n: no firewall found" ;;
+  esac
+done
+checks "round 2: with the allowances"
+
+section "the watcher: a stock nftables restart"
+d="${NODES[0]}"
+if on "$d" test -e /etc/nftables.conf && on "$d" grep -q 'flush ruleset' /etc/nftables.conf; then
+  # Pings from another machine every 0.1 s across the restart: the loss
+  # measures how long the machine was off the overlay.
+  on "${NODES[1]}" ping -6 -n -i 0.1 -c 100 -W 1 "$(addr "$d")" >"$W/ping" 2>&1 &
+  sleep 2
+  on "$d" systemctl restart nftables
+  ok=no
+  for _ in $(seq 60); do
+    sleep 0.5
+    on "$d" nft list table inet wlnet >/dev/null 2>&1 && { ok=yes; break; }
+  done
+  wait
+  [[ $ok == yes ]] || fail "$d: table not restored: $(on "$d" journalctl -u wlnet-watch -n 5 --no-pager -o cat)"
+  got="$(grep -o '[0-9]* received' "$W/ping" | cut -d' ' -f1)"
+  lost=$((100 - ${got:-0}))
+  [[ $lost -le 3 ]] && pass "$d: systemctl restart nftables (flush ruleset): the table is back, $lost of 100 pings lost (0.1 s apart)" ||
+    fail "$d: systemctl restart nftables: $lost of 100 pings lost (0.1 s apart): off the overlay for about $((lost / 10)) s"
+  [[ $(reach "${NODES[0]}" "ns:wln-${NODES[0]}.svc-${NODES[0]}" "$(addr "svc-${NODES[1]}")" 8080) == 200 ]] &&
+    pass "the declared flow works again" || fail "the declared flow after the restart"
+else
+  info "$d: no stock /etc/nftables.conf with flush ruleset"
+fi
+
+
+section "Docker: a co-tenant on the holder's bridge"
+# Another container on the holder's bridge writes a frame to the holder's
+# MAC, to db's address, forged as svc-<second>; Docker's default CAP_NET_RAW
+# is enough. Sent without the namespace's filter, then with it. Bridge
+# filtering is off so nothing on the host drops it first.
+PACKET_PY="$(sed -n "/^PACKET_PY='/,/^'/p" "$ROOT/lab/lib.sh" | sed '1s/^PACKET_PY=.//;$d')"
+on "$D" sh -c 'docker run -d --name cotenant '"$IMG"' sleep 1d >/dev/null'
+hmac="$(on "$D" docker inspect -f '{{range .NetworkSettings.Networks}}{{.MacAddress}}{{end}}' holder)"
+cpid="$(on "$D" docker inspect -f '{{.State.Pid}}' cotenant)"
+cotenant() {   # cotenant TAG: send, and report whether db heard it, and foreign_drops' growth
+  local tag="$1" before after heard
+  before="$(on "$D" ip netns exec "wln-$D.db-$D" nft list counter inet wlnet_ns foreign_drops 2>/dev/null | awk '/packets/ { print $2 }')"
+  on "$D" sh -c 'ip netns exec "$1" timeout 3 python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind((sys.argv[1], 9999)); s.settimeout(2)
+try: print(s.recvfrom(64)[0].decode())
+except OSError: pass" "$2" >/tmp/vmtest-heard 2>&1 &
+    sleep 0.5; nsenter -t "$3" -n setpriv --bounding-set -all,+chown,+dac_override,+fowner,+fsetid,+kill,+setgid,+setuid,+setpcap,+net_bind_service,+net_raw,+sys_chroot,+mknod,+audit_write,+setfcap \
+      python3 -c "$4" eth0 "$5" "$2" 9999 "$6" "$7" >/dev/null 2>&1; wait' sh "wln-$D.db-$D" "$(addr "db-$D")" "$cpid" "$PACKET_PY" \
+      "$(addr "svc-${NODES[1]}")" "$tag" "$hmac"
+  heard="$(on "$D" cat /tmp/vmtest-heard)"
+  after="$(on "$D" ip netns exec "wln-$D.db-$D" nft list counter inet wlnet_ns foreign_drops 2>/dev/null | awk '/packets/ { print $2 }')"
+  echo "heard=${heard:-nothing} foreign_drops=+$(( ${after:-0} - ${before:-0} ))"
+}
+on "$D" sh -c 'modprobe br_netfilter 2>/dev/null; sysctl -qw net.bridge.bridge-nf-call-ip6tables=0'
+on "$D" ip netns exec "wln-$D.db-$D" nft delete table inet wlnet_ns
+r1="$(cotenant unfiltered)"
+on "$D" systemctl reload wlnet.service
+r2="$(cotenant filtered)"
+info "without the namespace's filter: $r1; with it: $r2"
+[[ $r1 == heard=unfiltered* ]] && pass "co-tenant: a forged frame reaches the namespace without its filter" || fail "co-tenant: not delivered even unfiltered ($r1): the check proves nothing"
+[[ $r2 == heard=nothing* && $r2 != *foreign_drops=+0* ]] && pass "co-tenant: dropped by the namespace's filter (foreign_drops)" || fail "co-tenant: with the filter: $r2"
+
+section "rootless Podman: pasta, podman system migrate"
+# pasta attached as the user; its process's namespace inspected as root.
+pause="$(on "$F" cat "/run/user/$U/libpod/tmp/pause.pid")"
+on "$F" sh -c 'runuser -u poduser -- setsid pasta -q --config-net --userns "/proc/$1/ns/user" --netns "/run/netns/wln-$2.pod-$2" </dev/null >/dev/null 2>&1 &' sh "$pause" "$F"
+sleep 2
+ppid="$(on "$F" pgrep -u poduser -f '^pasta ' | head -1)"   # its binary may be pasta.avx2
+if [[ -n $ppid ]]; then
+  pns="$(on "$F" readlink "/proc/$ppid/ns/net")"; hns="$(on "$F" readlink /proc/1/ns/net)"; wns="$(on "$F" readlink "/run/netns/wln-$F.pod-$F" 2>/dev/null || on "$F" stat -L -c 'net:[%i]' "/run/netns/wln-$F.pod-$F")"
+  info "pasta's process: $pns; the host's: $hns; pod-$F's: $wns"
+  [[ $pns == "$hns" ]] && pass "pasta's process stays in the host's network namespace: it does not hold pod-$F's" ||
+    fail "pasta's process is not in the host's namespace ($pns)"
+  on "$F" ip netns exec "wln-$F.pod-$F" ip -6 route show default | grep -q . && pass "pasta gives pod-$F a default route; the overlay's route stays: $(on "$F" ip netns exec "wln-$F.pod-$F" ip -6 route get "$(addr "svc-$D")" | grep -o 'dev [^ ]*')" ||
+    fail "pasta: no default route in pod-$F"
+else
+  fail "pasta did not start"
+fi
+
+# podman system migrate starts a new pause process; the watcher must
+# re-create the namespace, then the unit starts again.
+asuser podman system migrate >/dev/null 2>&1
+asuser podman unshare true   # the new pause process: from here, the watcher's time
+t0=$(date +%s)
+ok=no
+for _ in $(seq 75); do
+  sleep 2
+  # wlnet check exits 1 on any warning, so match its output, not its status.
+  [[ $(on "$F" wlnet check 2>&1) == *"ok    pod-$F: in user poduser"* ]] && { ok=yes; break; }
+done
+[[ $ok == yes ]] && pass "after podman system migrate, a new pause process; the watcher re-created pod-$F's namespace within $(( $(date +%s) - t0 )) s" ||
+  fail "after migrate: $(on "$F" wlnet check 2>&1 | grep "pod-$F")"
+asuser systemctl --user restart pod.service || true
+sleep 2
+check_flow "svc-$D->pod-$F after the migrate (the unit restarted)" "$D" "ns:wln-$D.svc-$D" "pod-$F" 8080 allow
+
+section "network managers reapplying the underlay interface"
+counts() { on "$1" sh -c 'echo "routes $(ip -6 route show table all proto 47 | wc -l), rules $(ip -6 rule show | grep -cE "proto (47|wlnet)")"'; }
+reapply() {  # reapply NODE: the network manager reconfigures the underlay interface; prints its name
+  on "$1" sh -c 'if systemctl is-active -q NetworkManager; then nmcli device reapply "$1" >/dev/null && echo NetworkManager;
+    elif systemctl is-active -q systemd-networkd; then networkctl reconfigure "$1" && echo systemd-networkd; else echo none; fi' sh "${IFACE[$1]}"
+}
+for n in "${NODES[@]}"; do
+  # As configured by the docs (the networkd setting on): everything kept.
+  before="$(counts "$n")"; mgr="$(reapply "$n")"; sleep 3; after="$(counts "$n")"
+  if [[ $before == "$after" ]]; then pass "$n: $mgr reapplied ${IFACE[$n]}: $after, all kept"
+  else fail "$n: $mgr reapplied ${IFACE[$n]}: before $before, after $after"; on "$n" systemctl reload wlnet.service; fi
+  [[ $mgr == systemd-networkd ]] || continue
+  # Without the setting: what networkd takes (reported), then put back.
+  networkd_keep "$n" 0
+  before="$(counts "$n")"; reapply "$n" >/dev/null; sleep 3; after="$(counts "$n")"
+  info "$n: without the setting, systemd-networkd reapplying ${IFACE[$n]}: before $before, after $after"
+  networkd_keep "$n" 1
+done
+
+echo
+[[ $FAILS -eq 0 ]] && echo "vmtest: all checks passed" || echo "vmtest: $FAILS check(s) failed (round 1 failures are findings)"
