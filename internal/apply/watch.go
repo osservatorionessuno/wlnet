@@ -54,27 +54,22 @@ func (a *Applier) Watch(ctx context.Context) error {
 // distinct reason is logged once. When the apply was complete, or waits only
 // for rootless workloads, an apply would change something only once one of
 // their users' Podman user namespaces did (it appeared, or was recreated by
-// podman system migrate): that is checked, cheaply, every minGap while they
-// wait and every maxGap otherwise, and only then applied. apply down clears
-// the record, so a stopped overlay stays stopped.
+// podman system migrate): that is checked, cheaply, every minGap, and only
+// then applied. A container started while its namespace was stale fails to
+// join; its restart policy brings it in once this has re-wired it. apply
+// down clears the record, so a stopped overlay stays stopped.
 func (a *Applier) retryIncomplete(ctx context.Context) {
 	wait := minGap
 	reported := ""
-	var checked time.Time // the last owner check while complete
 	for ctx.Err() == nil {
 		sleep(ctx, wait)
 		why := a.Incomplete()
 		if why == "" || strings.HasPrefix(why, waitingFor) {
-			// The record is read every minGap: a failed apply up is
-			// retried at once. The owners, only every maxGap while
-			// nothing waits.
+			// The record and the owners, every minGap: a failed apply up
+			// is retried at once, a changed owner re-wired.
 			wait = minGap
 			if why == "" {
 				reported = ""
-				if time.Since(checked) < maxGap {
-					continue
-				}
-				checked = time.Now()
 			}
 			if !a.ownersChanged() {
 				continue
