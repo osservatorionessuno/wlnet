@@ -277,12 +277,6 @@ the largest single cost, so only policy turns it on. Per-user routing
 rules are the one cost that grows linearly. `lab/bench.sh` reproduces the
 measurements.
 
-There is no nftables flowtable. In routed mode it makes forwarded
-traffic faster than no filter at all, but with WireGuard it costs about
-14 more points of throughput. It helps only namespaced workloads, must
-list every veth, including those created after the ruleset loads, and
-its offloaded packets bypass wlnet's counters and chains.
-
 ## Inputs, commands and files
 
 Loading is strict: an unknown key or an out-of-range value is refused
