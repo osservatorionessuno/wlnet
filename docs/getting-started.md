@@ -210,8 +210,8 @@ The database sees the connection come from `app`'s address, and only
   `systemctl reload wlnet`. Addresses come from names, so renaming a
   workload changes its address.
 - **Rootless Podman.** A rootless container is a `netns` workload with
-  `user:` set to its Podman user, and that user must linger
-  (`loginctl enable-linger`). See
+  `user:` set to its Podman user. On systemd hosts that user should
+  linger (`loginctl enable-linger`). See
   [architecture](architecture.md#rootless-podman).
 
 Next, [architecture](architecture.md) explains how it works and lists

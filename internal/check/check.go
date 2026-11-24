@@ -110,8 +110,12 @@ func (c *checker) forwarding() {
 	c.ok("IPv6 forwarding: on")
 }
 
-// LingerDir: logind's record of the users whose session outlives logging out.
-var LingerDir = "/var/lib/systemd/linger"
+// LingerDir is where logind records users whose session outlives logging
+// out. SystemdDir exists only on hosts booted with systemd.
+var (
+	LingerDir  = "/var/lib/systemd/linger"
+	SystemdDir = "/run/systemd/system"
+)
 
 func (c *checker) holders() {
 	for _, n := range c.p.Namespaces {
@@ -141,9 +145,10 @@ func (c *checker) holders() {
 			if userns != nil {
 				_ = userns.Close()
 			}
-			// Without lingering, logging out removes /run/user/<uid>, and
-			// with it what apply finds the user namespace by.
-			if _, err := os.Stat(filepath.Join(LingerDir, n.Owner)); err != nil {
+			// On systemd hosts, without lingering, logging out removes
+			// /run/user/<uid>, and with it what apply finds the user
+			// namespace by. Elsewhere, lingering means nothing.
+			if exists(SystemdDir) && !exists(filepath.Join(LingerDir, n.Owner)) {
 				c.warn("%s: user %s does not linger (loginctl enable-linger %s): when they log out, "+
 					"their Podman user namespace can no longer be found", n.Workload, n.Owner, n.Owner)
 			}
@@ -410,4 +415,9 @@ func walkVerdicts(v any, f func(verdict, target string)) {
 			walkVerdicts(e, f)
 		}
 	}
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }

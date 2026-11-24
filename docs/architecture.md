@@ -222,10 +222,11 @@ rendered files stay what the kernel loads.
 ### The watcher: one loop decides
 
 The likeliest way a machine loses its filter is routine maintenance: a
-stock `/etc/nftables.conf` starts with `flush ruleset`. `wlnet watch`
-follows nftables and Docker events, and polls rootless users' Podman
-namespaces. When the table's digest differs from what `apply` recorded,
-it re-applies at once.
+stock `/etc/nftables.conf` starts with `flush ruleset`, and network
+managers delete routes they did not create. `wlnet watch` follows
+nftables, routing, link and Docker events, and polls rootless users'
+Podman namespaces. When the table's or the routing's digest differs from
+what `apply` recorded, it re-applies at once.
 
 Those sources only signal one loop, which decides and applies. No two
 decisions run at once, and the shared state lives in one place: repairs
@@ -236,10 +237,7 @@ function of what was observed and the time, so they are unit tested on
 their own.
 
 The watcher keeps no plan in memory: every apply reads it from disk.
-Stopping the watcher breaks nothing except drift repair. It does not
-watch routes and rules. A network manager that reconfigures a link it
-manages, such as systemd-networkd, may delete them, so configure it to
-leave foreign routes alone, or run `apply up` again after it acts.
+Stopping the watcher breaks nothing except drift repair.
 
 ### Host firewalls
 
