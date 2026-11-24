@@ -53,7 +53,7 @@ On each machine, `wlnet apply up` makes the kernel match the files.
 `wlnet.service` runs `apply up` at boot and on `systemctl reload wlnet`,
 and `apply down` when stopped. `wlnet-watch.service` runs `watch`. Both
 log to the journal, and `apply` takes a lock so they never apply at
-once. `wlnet check` prints one line per finding, `ok` or `WARN`,
+once. `wlnet check` prints one line per finding, `ok`, `note` or `WARN`,
 and exits 1 on any `WARN`. The firewall's counters (`spoof_drops`,
 `rpf_drops`, `outside_drops`, `entry_drops`, `policy_denied`, and
 `foreign_drops` in each namespace) stay at 0 in normal running, apart
@@ -160,7 +160,7 @@ user can enter every network namespace it owns. The compiler refuses two
 workloads with the same user on a machine. `apply` checks the pause
 process the user's files point to, then works through an open handle,
 never the PID again. When Podman recreates its user namespace, the
-watcher notices and builds the namespace again. Nothing the
+watcher notices within seconds and builds the namespace again. Nothing the
 user controls can make the apply fail for the rest of the machine.
 
 ### The identity layer, and why filters inside namespaces
@@ -218,20 +218,21 @@ than flushed, and WireGuard peers are updated with `wg syncconf`, which
 keeps sessions. The applier shells out to `ip`, `nft` and `wg`, so the
 rendered files stay what the kernel loads.
 
-### The watcher
+### The watcher: one loop decides
 
 The likeliest way a machine loses its filter is routine maintenance: a
 stock `/etc/nftables.conf` starts with `flush ruleset`. `wlnet watch`
-follows nftables events. When the table's digest differs from what
-`apply` recorded, it re-applies at once. A tool that keeps undoing the
-table gets re-applies backed off up to a minute apart, and while they
-wait the overlay is withdrawn.
+follows nftables and Docker events, and polls rootless users' Podman
+namespaces. When the table's digest differs from what `apply` recorded,
+it re-applies at once.
 
-A failed or incomplete `apply up`, such as a route whose next hop is not
-reachable yet at boot, is retried the same way until one succeeds. The
-watcher also follows Docker's events, to wire a restarted holder, and
-checks rootless users' Podman user namespaces, every 5 seconds while a
-workload waits and every minute otherwise.
+Those sources only signal one loop, which decides and applies. No two
+decisions run at once, and the shared state lives in one place: repairs
+in a row, backoff, a pending retry, a withdrawal. While the overlay is
+withdrawn because something keeps undoing the table, nothing brings it
+back early, not a retry and not a container starting. The decisions are a
+function of what was observed and the time, so they are unit tested on
+their own.
 
 The watcher keeps no plan in memory: every apply reads it from disk.
 Stopping the watcher breaks nothing except drift repair. It does not
@@ -325,7 +326,7 @@ Per node, under `nodes:`, merged from each machine's `wlnet facts`:
 wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
 wlnet hosts -d decl.yml [-json]
 wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]
-wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] up|down
+wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] [-retry] up|down
 wlnet watch [-d DIR] [-state DIR] [-run-user DIR]
 wlnet check [-d DIR] [-state DIR] [-run-user DIR]
 ```
@@ -333,19 +334,21 @@ wlnet check [-d DIR] [-state DIR] [-run-user DIR]
 `compile` and `hosts` run anywhere; the others run on a node as root.
 `-d` is the compiled files (default `/etc/wlnet`), `-state` apply's
 state and lock (default `/run/wlnet`). `facts -genkey` creates the
-private key if it is missing, and writes nothing else.
+private key if it is missing, and writes nothing else. `apply -retry up`
+exits 0 on a partial failure, left for `watch` to retry.
 
 ### Files and names on a machine
 
 `/etc/wlnet` holds `plan.json`, the ruleset `wlnet.nft`,
 `wireguard.conf`, the route batches, the hosts fragment `hosts`,
 `provider-routes.txt` in routed mode, and `wireguard.key`, which never
-leaves the machine. Namespaces are at `/run/netns/wln-<node>.<workload>`.
-The interfaces are `wln0`, `wlnwg` and the host veth ends
-`wlnv<8 hex digits>`. Routes and rules carry route protocol 47, a `process`
-workload's routing uses table and rule preference 4700+*n*, and the
-firewall is `table inet wlnet` on the host and `table inet wlnet_ns` in
-each namespace.
+leaves the machine. Namespaces are at `/run/netns/wln-<node>.<workload>`,
+and a rootless workload's also at
+`/run/wlnet/netns/wln-<node>.<workload>`. The interfaces are `wln0`,
+`wlnwg` and the host veth ends `wlnv<8 hex digits>`. Routes and rules
+carry route protocol 47, a `process` workload's routing uses table and rule
+preference 4700+*n*, and the firewall is `table inet wlnet` on the host
+and `table inet wlnet_ns` in each namespace.
 
 ## Related projects
 

@@ -30,10 +30,11 @@ Known limits:
   machine's workloads.
 - Workloads on the host's network (`kind: process`) have weaker
   guarantees than those with a namespace of their own.
-- Renaming a workload changes its address.
+- The WireGuard mesh is full, which suits tens of machines.
+- Renaming or moving a workload changes its address.
 
-Planned next: an egress filter that closes the `CAP_NET_RAW` gap, and
-`.deb` and `.rpm` packages.
+Planned next: an egress filter that closes the `CAP_NET_RAW` gap, an
+optional nftables flowtable, and `.deb` and `.rpm` packages.
 
 ## Development
 
