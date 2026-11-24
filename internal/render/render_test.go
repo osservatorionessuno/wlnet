@@ -141,7 +141,10 @@ func TestIdentityFilter(t *testing.T) {
 		`ip6 saddr fdca:cf60:e073::/48 iifname != "lo" fib saddr . iif oif missing counter name "rpf_drops" drop`,
 		`ip6 daddr fdca:cf60:e073::/48 iifname "lo" accept`,
 		`ip6 daddr fdca:cf60:e073:1::/64 iifname "wlnwg" ip6 saddr @peer_subnets accept`,
-		// Not the whole prefix: a node is no transit router between peers.
+		// Only the node's own subnet, since a node is not a transit router
+		// between peers. ICMPv6 errors are accepted from any source on the
+		// path, because the underlay's router sends "Packet too big".
+		`ip6 daddr fdca:cf60:e073:1::/64 iifname "wlnwg" icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept`,
 		`ip6 daddr fdca:cf60:e073::/48 counter name "entry_drops" drop`,
 		// A workload's veth carries only the overlay: not the host's
 		// services on fe80::1, not whatever a route in the namespace
@@ -191,17 +194,13 @@ func TestNamespaceFiles(t *testing.T) {
 }
 
 func TestUserRules(t *testing.T) {
+	// Per-user tables and rules are built by apply, once it knows which
+	// tables are free, so the rendered batches have none.
 	files := renderLab(t, decl.ModeWireGuard, "n1")
-	contains(t, files, "etc/wlnet/rules.batch",
-		"rule add uidrange 1001-1001 lookup 4700 pref 4700 protocol 47")
-	contains(t, files, "etc/wlnet/routes.batch",
-		"route replace fdca:cf60:e073:3::/64 dev wlnwg src "+web+" table 4700 proto 47")
-	// app's source is bound: no rule.
-	lacks(t, files, "etc/wlnet/rules.batch", "uidrange 1002-1002")
-	lacks(t, files, "etc/wlnet/routes.batch", "src "+app)
-	// Per-user tables hold overlay routes only: anything else falls
-	// through to the main table, the host's own routing.
-	lacks(t, files, "etc/wlnet/routes.batch", "::/0")
+	lacks(t, files, "etc/wlnet/routes.batch", "table 4700", "src "+web)
+	if _, ok := files["etc/wlnet/rules.batch"]; ok {
+		t.Error("rules.batch is rendered: the rules are apply's")
+	}
 }
 
 func TestPolicyChains(t *testing.T) {

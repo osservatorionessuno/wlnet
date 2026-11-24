@@ -55,7 +55,6 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 			routesBatch(p, func(dev string) bool { return dev == n.Link }), 0o644)
 	}
 	put("etc/wlnet/routes.batch", routesBatch(p, func(dev string) bool { return !adoptedLinks[dev] }), 0o644)
-	put("etc/wlnet/rules.batch", rulesBatch(p), 0o644)
 	put("etc/systemd/system/wlnet.service", unit(), 0o644)
 	put("etc/systemd/system/wlnet-watch.service", watchUnit(), 0o644)
 
@@ -173,6 +172,11 @@ table inet wlnet {
 		# router between its peers (in policy log or off, nothing else
 		# would stop it)
 		ip6 daddr %[4]s iifname %[2]q ip6 saddr @peer_subnets accept
+		# ICMPv6 errors about this node's traffic come from whoever is on
+		# the path, the underlay's router included ("Packet too big" is
+		# path MTU discovery): any source. The kernel acts only on one
+		# that quotes a flow it has.
+		ip6 daddr %[4]s iifname %[2]q icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept
 		ip6 daddr %[1]s counter name "entry_drops" drop
 	}
 
@@ -307,25 +311,6 @@ func wireguardConf(wg *plan.WireGuard) *strings.Builder {
 	return &b
 }
 
-func routeLine(b *strings.Builder, r plan.Route) {
-	fmt.Fprintf(b, "# %s\nroute replace %s", r.Comment, r.Dst)
-	if r.Via.IsValid() {
-		fmt.Fprintf(b, " via %s", r.Via)
-	}
-	if r.Dev != "" {
-		fmt.Fprintf(b, " dev %s", r.Dev)
-	}
-	if r.Src.IsValid() {
-		// Without src, traffic would leave with the node's underlay
-		// address: outside the peer's AllowedIPs, and not an overlay identity.
-		fmt.Fprintf(b, " src %s", r.Src)
-	}
-	if r.Table != 0 {
-		fmt.Fprintf(b, " table %d", r.Table)
-	}
-	fmt.Fprintf(b, " proto %d\n", r.Protocol)
-}
-
 // routesBatch renders the routes whose device keep accepts: all but those
 // of adopted namespaces in routes.batch, which apply runs as a whole; each
 // adopted namespace's own in routes-<workload>.batch, run only once wired.
@@ -335,15 +320,7 @@ func routesBatch(p *plan.Plan, keep func(dev string) bool) *strings.Builder {
 	b.WriteString("# `ip -6 -batch`, after flushing every route of proto wlnet.\n")
 	for _, r := range p.Routes {
 		if keep(r.Dev) {
-			routeLine(&b, r)
-		}
-	}
-	for _, u := range p.UserRules {
-		fmt.Fprintf(&b, "\n# table %d: %s (user %s, uid %d)\n", u.Table, u.Workload, u.User, u.UID)
-		for _, r := range u.Routes {
-			if keep(r.Dev) {
-				routeLine(&b, r)
-			}
+			b.WriteString(r.Batch())
 		}
 	}
 	return &b
@@ -357,18 +334,6 @@ func adopted(p *plan.Plan) []plan.Namespace {
 		}
 	}
 	return out
-}
-
-func rulesBatch(p *plan.Plan) *strings.Builder {
-	var b strings.Builder
-	b.WriteString(header)
-	b.WriteString("# `ip -6 -batch`, after flushing every rule of protocol overlay. Sockets of a\n" +
-		"# workload's uid that don't choose a source get the workload's addresses.\n")
-	for _, u := range p.UserRules {
-		fmt.Fprintf(&b, "# %s\nrule add uidrange %d-%d lookup %d pref %d protocol %d\n",
-			u.Workload, u.UID, u.UID, u.Table, u.Table, plan.RouteProtocol)
-	}
-	return &b
 }
 
 func unit() *strings.Builder {

@@ -29,6 +29,7 @@ func adopted(p *plan.Plan) []string {
 }
 
 // Watch keeps the node as planned between deploys, re-applying when
+//   - the last apply up failed, until one succeeds;
 //   - the overlay's table no longer holds what apply loaded: another tool
 //     flushed the ruleset (a stock nftables.service restart does), or the
 //     table was edited; and
@@ -39,8 +40,49 @@ func adopted(p *plan.Plan) []string {
 // effect at the next event. Watch returns when ctx is done.
 func (a *Applier) Watch(ctx context.Context) error {
 	go a.watchRuleset(ctx)
+	go a.retryFailed(ctx)
 	a.watchContainers(ctx)
 	return nil
+}
+
+// retryFailed re-applies while the last apply up failed: a route whose next
+// hop was not reachable yet (at boot), a table another tool holds, a plan
+// that does not load. Some clear by themselves, others once someone fixes
+// them; either way the next attempt finds out. The wait starts at minGap
+// and doubles up to maxGap while it keeps failing, and each distinct failure
+// is logged once, not at every attempt. apply down clears the record, so a
+// stopped overlay stays stopped.
+func (a *Applier) retryFailed(ctx context.Context) {
+	wait := minGap
+	reported := ""
+	for ctx.Err() == nil {
+		sleep(ctx, wait)
+		if !a.Failed() {
+			wait, reported = minGap, ""
+			continue
+		}
+		err := a.upAgain()
+		if err == nil {
+			a.notice("watch: apply up succeeded again")
+			wait, reported = minGap, ""
+			continue
+		}
+		if msg := err.Error(); msg != reported {
+			a.notice("watch: apply up fails, retrying %s to %s apart (logged again only if this changes): %v",
+				minGap, maxGap, err)
+			reported = msg
+		}
+		wait = min(2*wait, maxGap)
+	}
+}
+
+// upAgain loads the plan and applies it, reporting rather than logging.
+func (a *Applier) upAgain() error {
+	p, err := a.Load()
+	if err != nil {
+		return err
+	}
+	return a.Up(p)
 }
 
 // watchRuleset follows nftables' events. Any event may be someone else's

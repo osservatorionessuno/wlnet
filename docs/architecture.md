@@ -53,11 +53,12 @@ On each machine, `wlnet apply up` makes the kernel match the files.
 `wlnet.service` runs `apply up` at boot and on `systemctl reload wlnet`,
 and `apply down` when stopped. `wlnet-watch.service` runs `watch`. Both
 log to the journal, and `apply` takes a lock so they never apply at
-once. `wlnet check` prints one line per finding, `ok` or `WARN`, and
-exits 1 on any `WARN`. The firewall's counters (`spoof_drops`,
-`rpf_drops`, `outside_drops`, `entry_drops` and `policy_denied`) stay at
-0 in normal running, apart from underlay noise in `entry_drops` and
-denied flows in `policy_denied`, which are also logged with the prefix
+once. `wlnet check` prints one line per finding, `ok` or `WARN`,
+and exits 1 on any `WARN`. The firewall's counters (`spoof_drops`,
+`rpf_drops`, `outside_drops`, `entry_drops`, `policy_denied`, and
+`foreign_drops` in each namespace) stay at 0 in normal running, apart
+from underlay noise in `entry_drops` and denied flows in
+`policy_denied`, which are also logged with the prefix
 `wlnet policy denied:`.
 
 Everything wlnet creates is named `wln…`, tagged with route protocol 47,
@@ -108,8 +109,8 @@ the machines are the only hosts, and the compiler warns about it.
 wlnet can use a WireGuard link managed by another tool. It then only
 reads the link, because `wg syncconf` on a shared device would delete
 peers wlnet does not know about. `apply` refuses to start until each
-peer's AllowedIPs carries its `/64`. A hub relaying for others vouches
-for them and could forge their addresses.
+peer's AllowedIPs carries its `/64`. Every machine must be a direct peer:
+a hub relaying for others could forge their addresses.
 
 ### Two attachment tiers
 
@@ -146,7 +147,7 @@ attaches the holder's namespace under the same name and wires it like
 any other. A restarted holder has a new namespace, which the
 watcher sees on Docker's event stream and wires again.
 
-### The identity layer
+### The identity layer, and why filters inside namespaces
 
 Linux accepts a packet for any local address on any interface, so a
 neighbour on the provider's segment could send straight to a workload's
@@ -155,6 +156,12 @@ overlay enters only through the transport, from other machines' `/64`s,
 or from inside the machine. A strict reverse-path check sits in front as
 an extra layer. The kernel's `rp_filter` cannot do this job: it covers
 only IPv4 and checks sources, not destinations.
+
+The same gap exists inside a namespace that also has a runtime network.
+A co-tenant on a Docker bridge could send a packet to the workload's
+overlay address that never crosses the host. So `apply` loads a small
+table inside every namespace it wires, accepting the workload's address
+only through `wln0` and `lo`.
 
 Bindings live in concatenated nftables sets, so each check is one rule
 whatever the number of workloads. The identity layer has no log mode,
@@ -202,8 +209,11 @@ stock `/etc/nftables.conf` starts with `flush ruleset`. `wlnet watch`
 follows nftables events. When the table's digest differs from what
 `apply` recorded, it re-applies at once. A tool that keeps undoing the
 table gets re-applies backed off up to a minute apart, and while they
-wait the overlay is withdrawn. The watcher also follows Docker's events,
-to wire a restarted holder.
+wait the overlay is withdrawn.
+
+A failed `apply up`, such as a route whose next hop is not reachable yet
+at boot, is retried the same way until one succeeds. The watcher also
+follows Docker's events, to wire a restarted holder.
 
 The watcher keeps no plan in memory: every apply reads it from disk.
 Stopping the watcher breaks nothing except drift repair. It does not
@@ -318,7 +328,8 @@ from `/usr/local/bin/wlnet`. Namespaces are at
 `/run/netns/wln-<node>.<workload>`. The interfaces are `wln0`, `wlnwg`
 and the host veth ends `wlnv<8 hex digits>`. Routes and rules carry
 route protocol 47, a `process` workload's routing uses table and rule
-preference 4700+*n*, and the firewall is `table inet wlnet`.
+preference 4700+*n*, and the firewall is `table inet wlnet` on the host
+and `table inet wlnet_ns` in each namespace.
 
 ## Related projects
 

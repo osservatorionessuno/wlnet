@@ -159,8 +159,8 @@ func TestAddressesOnDummy(t *testing.T) {
 func TestWireGuard(t *testing.T) {
 	d, f := lab(t)
 	p := mustCompile(t, d, f, "n1")
-	if p.Trust != "authenticated" || p.MTU != 1440 {
-		t.Fatalf("trust %s mtu %d", p.Trust, p.MTU)
+	if p.MTU != 1440 {
+		t.Fatalf("mtu %d", p.MTU)
 	}
 	if p.WireGuard == nil || len(p.WireGuard.Peers) != 2 {
 		t.Fatalf("peers: %+v", p.WireGuard)
@@ -171,7 +171,7 @@ func TestWireGuard(t *testing.T) {
 		t.Fatalf("peer n3: %+v", n3)
 	}
 	for _, r := range p.Routes {
-		if r.Dev != plan.WireGuardLink || r.Src != addr("fdca:cf60:e073:1::1") || r.Protocol != plan.RouteProtocol {
+		if r.Dev != plan.WireGuardLink || r.Src != addr("fdca:cf60:e073:1::1") {
 			t.Fatalf("route %+v", r)
 		}
 	}
@@ -215,8 +215,8 @@ func TestRoutedOnLinkAndOffLink(t *testing.T) {
 	d, f := lab(t)
 	d.Transport.Mode = decl.ModeRouted
 	p := mustCompile(t, d, f, "n1")
-	if p.Trust != "underlay" || p.MTU != 1500 || p.WireGuard != nil || len(p.Warnings) == 0 {
-		t.Fatalf("routed plan: trust %s mtu %d wg %v warnings %v", p.Trust, p.MTU, p.WireGuard, p.Warnings)
+	if p.MTU != 1500 || p.WireGuard != nil || len(p.Warnings) == 0 {
+		t.Fatalf("routed plan: mtu %d wg %v warnings %v", p.MTU, p.WireGuard, p.Warnings)
 	}
 	routes := map[netip.Prefix]plan.Route{}
 	for _, r := range p.Routes {
@@ -339,7 +339,7 @@ func TestIdentity(t *testing.T) {
 	}
 	for _, u := range p.UserRules {
 		for _, r := range u.Routes {
-			if r.Table != u.Table || r.Protocol != plan.RouteProtocol {
+			if r.Table != u.Table {
 				t.Fatalf("%s route %+v", u.Workload, r)
 			}
 		}

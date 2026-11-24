@@ -23,6 +23,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -139,8 +140,27 @@ func (a *Applier) notice(format string, args ...any) {
 	}
 }
 
-// Up applies the plan.
+// Up applies p and records whether it failed: the watcher retries a failed
+// apply (a route whose next hop was not up yet, at boot), which nothing else
+// would until the next event or deploy.
 func (a *Applier) Up(p *plan.Plan) error {
+	err := a.up(p)
+	f := filepath.Join(a.StateDir, "failed")
+	if err == nil {
+		_ = os.Remove(f)
+	} else if os.MkdirAll(a.StateDir, 0o755) == nil {
+		_ = os.WriteFile(f, []byte(err.Error()+"\n"), 0o644)
+	}
+	return err
+}
+
+// Failed: the last apply up failed and nothing has succeeded since.
+func (a *Applier) Failed() bool {
+	_, err := os.Stat(filepath.Join(a.StateDir, "failed"))
+	return err == nil
+}
+
+func (a *Applier) up(p *plan.Plan) error {
 	unlock, err := a.lock()
 	if err != nil {
 		return err
@@ -163,7 +183,8 @@ func (a *Applier) Up(p *plan.Plan) error {
 	if err := a.dummy(); err != nil {
 		return err
 	}
-	if err := a.transport(p); err != nil {
+	fresh, err := a.transport(p)
+	if err != nil {
 		return err
 	}
 	wired, err := a.namespaces(p)
@@ -180,21 +201,94 @@ func (a *Applier) Up(p *plan.Plan) error {
 
 	// Routes and rules are flushed and re-added, a gap of milliseconds.
 	proto := strconv.Itoa(plan.RouteProtocol)
-	steps := [][]string{
+	for _, s := range [][]string{
 		{"-6", "rule", "flush", "protocol", proto},
 		{"-6", "route", "flush", "table", "all", "proto", proto},
-		{"-6", "-batch", filepath.Join(a.Dir, "routes.batch")},
-	}
-	for _, w := range wired {
-		steps = append(steps, []string{"-6", "-batch", filepath.Join(a.Dir, "routes-"+w+".batch")})
-	}
-	steps = append(steps, []string{"-6", "-batch", filepath.Join(a.Dir, "rules.batch")})
-	for _, s := range steps {
+	} {
 		if err := a.ip(s...); err != nil {
 			return err
 		}
 	}
-	return nil
+	// -force goes on past a bad line, such as a next hop not reachable yet at
+	// boot, so one failure costs only that route.
+	batches := []string{"routes.batch"}
+	for _, w := range wired {
+		batches = append(batches, "routes-"+w+".batch")
+	}
+	var errs []error
+	for _, b := range batches {
+		if err := a.ip("-force", "-6", "-batch", filepath.Join(a.Dir, b)); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", b, err))
+		}
+	}
+	if err := a.userTables(p, wired); err != nil {
+		errs = append(errs, err)
+	}
+	if fresh {
+		a.greet(p)
+	}
+	return errors.Join(errs...)
+}
+
+// greet pings each peer node once. A new WireGuard link has no sessions
+// while peers still send with the old ones, and a peer re-handshakes only
+// after about 15 s unanswered. A queued packet makes this node start the
+// handshake now; no answer is needed.
+func (a *Applier) greet(p *plan.Plan) {
+	var wg sync.WaitGroup
+	for _, peer := range p.WireGuard.Peers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = a.Run.Run("ping", "-6", "-c1", "-W1", "-I", p.NodeAddress.String(), p.PeerAddresses[peer.Node].String())
+		}()
+	}
+	wg.Wait()
+}
+
+// userTables fills each per-user table and adds its rule, one batch per
+// table, built here: only apply knows which adopted namespaces are wired
+// (routes through the others' veths would fail) and which tables are
+// another tool's. The tables are the overlay's by number only: with its own
+// routes flushed, anything left in one is someone else's, and a rule would
+// send that user's traffic through it, so that workload gets no table and
+// no rule, and only it.
+func (a *Applier) userTables(p *plan.Plan, wired []string) error {
+	unwired := map[string]bool{}
+	for _, n := range p.Namespaces {
+		if n.Runtime != "" && !slices.Contains(wired, n.Workload) {
+			unwired[n.Link] = true
+		}
+	}
+	dir := filepath.Join(a.StateDir, "tables")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	var errs []error
+	for _, u := range p.UserRules {
+		t := strconv.Itoa(u.Table)
+		if out, err := a.Run.Run("ip", "-6", "route", "show", "table", t); err == nil && strings.TrimSpace(out) != "" {
+			errs = append(errs, fmt.Errorf("workload %s: routing table %s holds routes the overlay did not add, "+
+				"so its rule is not added: its connections leave from the node's address, and receivers, "+
+				"whose flows name %s's address, refuse them", u.Workload, t, u.Workload))
+			continue
+		}
+		var b strings.Builder
+		for _, r := range u.Routes {
+			if !unwired[r.Dev] {
+				b.WriteString(r.Batch())
+			}
+		}
+		b.WriteString(u.Batch())
+		f := filepath.Join(dir, t+".batch")
+		if err := os.WriteFile(f, []byte(b.String()), 0o644); err != nil {
+			return err
+		}
+		if err := a.ip("-force", "-6", "-batch", f); err != nil {
+			errs = append(errs, fmt.Errorf("workload %s's table %s: %w", u.Workload, t, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // errUnrecorded means the ruleset loaded but its digest was not recorded.
@@ -393,24 +487,26 @@ func (a *Applier) dummy() error {
 	return nil
 }
 
-func (a *Applier) transport(p *plan.Plan) error {
+// transport reports whether it created the WireGuard link.
+func (a *Applier) transport(p *plan.Plan) (bool, error) {
 	wg := p.WireGuard
 	if wg == nil || wg.External {
 		_ = a.ip("link", "del", plan.WireGuardLink)
 	}
 	switch {
 	case wg == nil:
-		return nil
+		return false, nil
 	case wg.External:
-		return a.verifyLink(wg)
+		return false, a.verifyLink(wg)
 	}
-	if a.ip("link", "show", plan.WireGuardLink) != nil {
+	fresh := a.ip("link", "show", plan.WireGuardLink) != nil
+	if fresh {
 		if err := a.ip("link", "add", plan.WireGuardLink, "type", "wireguard"); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := a.ip("link", "set", plan.WireGuardLink, "mtu", strconv.Itoa(p.MTU)); err != nil {
-		return err
+		return false, err
 	}
 	// setconf would drop peers' sessions, cutting their traffic until they
 	// re-handshake.
@@ -419,10 +515,10 @@ func (a *Applier) transport(p *plan.Plan) error {
 		{"set", plan.WireGuardLink, "private-key", filepath.Join(a.Dir, "wireguard.key")},
 	} {
 		if _, err := a.Run.Run("wg", args...); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return a.ip("link", "set", plan.WireGuardLink, "up")
+	return fresh, a.ip("link", "set", plan.WireGuardLink, "up")
 }
 
 // verifyLink checks, without changing it, that each peer of an external
@@ -451,7 +547,8 @@ func (a *Applier) verifyLink(wg *plan.WireGuard) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("%s lacks overlay AllowedIPs (node:prefix): %s; add them to those peers "+
-			"in the configuration that manages %s", wg.Link, strings.Join(missing, " "), wg.Link)
+			"in the configuration that manages %s (every node must be a direct peer: a /64 reached "+
+			"through a hub is not its node's)", wg.Link, strings.Join(missing, " "), wg.Link)
 	}
 	return nil
 }
@@ -463,8 +560,7 @@ func (a *Applier) namespaces(p *plan.Plan) ([]string, error) {
 	if len(p.Namespaces) > 0 {
 		// Forwarding is host-wide and can stop router advertisements being
 		// accepted on the underlay, so it is checked, never set.
-		b, err := os.ReadFile(filepath.Join(a.Proc, "sys/net/ipv6/conf/all/forwarding"))
-		if err != nil || strings.TrimSpace(string(b)) != "1" {
+		if !a.Forwarding() {
 			return nil, errors.New("namespaced workloads need IPv6 forwarding: set net.ipv6.conf.all.forwarding=1 " +
 				"(and accept_ra=2 on the underlay interface if it relies on router advertisements)")
 		}
@@ -504,27 +600,50 @@ func (a *Applier) namespaces(p *plan.Plan) ([]string, error) {
 	prefix := plan.NamespacePrefix + p.Node + "."
 	for _, line := range strings.Split(out, "\n") {
 		if f := strings.Fields(line); len(f) > 0 && strings.HasPrefix(f[0], prefix) && !planned[f[0]] {
-			a.unwire(f[0])
+			a.retire(f[0])
 		}
 	}
 	return wired, nil
+}
+
+// Forwarding reports whether IPv6 forwarding is on.
+func (a *Applier) Forwarding() bool {
+	b, err := os.ReadFile(filepath.Join(a.Proc, "sys/net/ipv6/conf/all/forwarding"))
+	return err == nil && strings.TrimSpace(string(b)) == "1"
+}
+
+// HolderPID returns the PID of the container n adopts, or "" if it is not
+// running.
+func (a *Applier) HolderPID(n plan.Namespace) string {
+	out, err := a.Run.Run(n.Runtime, "inspect", "-f", "{{.State.Pid}}", n.Container)
+	if pid := strings.TrimSpace(out); err == nil && pid != "0" {
+		return pid
+	}
+	return ""
 }
 
 // adopt points the namespace's name at its container's current namespace,
 // releasing a restarted container's old one. It reports whether there is
 // something to wire.
 func (a *Applier) adopt(n plan.Namespace) (bool, error) {
-	out, err := a.Run.Run(n.Runtime, "inspect", "-f", "{{.State.Pid}}", n.Container)
-	pid := strings.TrimSpace(out)
-	if err != nil || pid == "" || pid == "0" {
+	pid := a.HolderPID(n)
+	if pid == "" {
 		a.notice("%s: %s container %s is not running; wired by apply up once it runs", n.Workload, n.Runtime, n.Container)
 		a.unwire(n.Name)
 		return false, nil
 	}
-	if Inode(filepath.Join(a.NetnsDir, n.Name)) != Inode(filepath.Join(a.Proc, pid, "ns/net")) {
+	if cur := NamespaceID(filepath.Join(a.Proc, pid, "ns/net")); cur == (NSID{}) ||
+		NamespaceID(filepath.Join(a.NetnsDir, n.Name)) != cur {
 		a.unwire(n.Name)
-		if err := a.ip("netns", "attach", n.Name, pid); err != nil {
-			return false, err
+		// The container may stop or its PID be reused between inspect and
+		// attach, so the result is checked against a fresh inspect.
+		attachErr := a.ip("netns", "attach", n.Name, pid)
+		if attachErr != nil || a.HolderPID(n) != pid ||
+			NamespaceID(filepath.Join(a.NetnsDir, n.Name)) != NamespaceID(filepath.Join(a.Proc, pid, "ns/net")) {
+			a.notice("%s: %s container %s stopped or changed while being adopted; wired by the next apply up",
+				n.Workload, n.Runtime, n.Container)
+			a.unwire(n.Name)
+			return false, nil
 		}
 	}
 	if a.ip("link", "show", n.Link) != nil && a.ip("-n", n.Name, "link", "show", plan.NamespaceLink) == nil {
@@ -534,19 +653,6 @@ func (a *Applier) adopt(n plan.Namespace) (bool, error) {
 		return false, nil
 	}
 	return true, nil
-}
-
-// Inode identifies a network namespace (nsfs) through any path to it; 0 if
-// there is none.
-func Inode(path string) uint64 {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
-		return st.Ino
-	}
-	return 0
 }
 
 // wire gives a namespace its veth, address and overlay route. Only the
@@ -571,15 +677,110 @@ func (a *Applier) wire(p *plan.Plan, n plan.Namespace) error {
 	if err := a.syncAddrs(n.Name, plan.NamespaceLink, []string{netip.PrefixFrom(n.Addr, 128).String()}); err != nil {
 		return err
 	}
-	return a.ip("-n", n.Name, "-6", "route", "replace", p.Identity.OverlayPrefix.String(),
-		"via", "fe80::1", "dev", plan.NamespaceLink, "src", n.Addr.String())
+	if err := a.ip("-n", n.Name, "-6", "route", "replace", p.Identity.OverlayPrefix.String(),
+		"via", "fe80::1", "dev", plan.NamespaceLink, "src", n.Addr.String()); err != nil {
+		return err
+	}
+	return a.strongHost(n)
 }
 
-// unwire removes a namespace's veth and its name. A namespace apply created
-// goes with its name; an adopted one stays with its container.
-func (a *Applier) unwire(name string) {
+// strongHost loads a filter inside the namespace that accepts the overlay
+// address only through the overlay link or loopback. Linux accepts a packet
+// for any local address on any interface, so a namespace that also has a
+// runtime's network would take overlay traffic from it with forged sources.
+// Removing the filter takes CAP_NET_ADMIN in the namespace, and only weakens
+// the workload's own protection.
+func (a *Applier) strongHost(n plan.Namespace) error {
+	dir := filepath.Join(a.StateDir, "netns")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f := filepath.Join(dir, n.Name+".nft")
+	if err := os.WriteFile(f, []byte(strongHostRuleset(n.Addr)), 0o644); err != nil {
+		return err
+	}
+	_, err := a.Run.Run("ip", "netns", "exec", n.Name, "nft", "-f", f)
+	return err
+}
+
+func strongHostRuleset(addr netip.Addr) string {
+	return fmt.Sprintf(`table inet %[1]s {}
+delete table inet %[1]s
+
+table inet %[1]s {
+	counter foreign_drops {}
+
+	chain input {
+		type filter hook input priority -150; policy accept;
+
+		# the overlay address only through the overlay
+		ip6 daddr %[2]s iifname != { "%[3]s", "lo" } counter name "foreign_drops" drop
+	}
+}
+`, NamespaceTable, addr, plan.NamespaceLink)
+}
+
+// NamespaceTable is the table apply keeps inside each wired namespace.
+const NamespaceTable = "wlnet_ns"
+
+// unplug removes a namespace's veth and filter, keeping its name so the
+// next apply up wires it again.
+func (a *Applier) unplug(name string) {
+	_, _ = a.Run.Run("ip", "netns", "exec", name, "nft", "delete", "table", "inet", NamespaceTable)
+	_ = os.Remove(filepath.Join(a.StateDir, "netns", name+".nft"))
 	_ = a.ip("-n", name, "link", "del", plan.NamespaceLink)
+}
+
+// unwire unplugs a namespace and drops its name, for adopted namespaces
+// whose container restarted or stopped.
+func (a *Applier) unwire(name string) {
+	a.unplug(name)
 	_ = a.ip("netns", "del", name)
+}
+
+// retire unplugs a namespace apply no longer wires and drops its name only
+// if no process is in it, since its processes would otherwise be left in a
+// namespace nothing can wire again.
+func (a *Applier) retire(name string) {
+	a.unplug(name)
+	if pid := a.inUse(name); pid != "" {
+		a.notice("namespace %s kept: process %s is in it", name, pid)
+		return
+	}
+	_ = a.ip("netns", "del", name)
+}
+
+// inUse returns a process in the named namespace, or "".
+func (a *Applier) inUse(name string) string {
+	id := NamespaceID(filepath.Join(a.NetnsDir, name))
+	if id == (NSID{}) {
+		return ""
+	}
+	entries, _ := os.ReadDir(a.Proc)
+	for _, e := range entries {
+		if e.Name()[0] < '0' || e.Name()[0] > '9' {
+			continue
+		}
+		if NamespaceID(filepath.Join(a.Proc, e.Name(), "ns/net")) == id {
+			return e.Name()
+		}
+	}
+	return ""
+}
+
+// NSID identifies a namespace by its nsfs device and inode.
+type NSID struct{ Dev, Ino uint64 }
+
+// NamespaceID returns the namespace at path, or the zero NSID.
+func NamespaceID(path string) NSID {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return NSID{}
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return NSID{uint64(st.Dev), st.Ino}
+	}
+	return NSID{}
 }
 
 // syncAddrs leaves dev in namespace ns (the host for "") with exactly want
@@ -620,7 +821,10 @@ func (a *Applier) Node() string {
 }
 
 // Down removes everything the overlay owns on node, found by the ownership
-// markers alone.
+// markers alone, except the names of namespaces a process is still in: a
+// workload in one is wired again by the next up (systemctl restart runs
+// down, then up). The names of the others go: an adopted one would keep a
+// stopped container's namespace alive, a created one is created again.
 func (a *Applier) Down(node string) error {
 	if node == "" {
 		return errors.New("node unknown: no plan and no record of an earlier apply up; pass -node")
@@ -637,14 +841,14 @@ func (a *Applier) Down(node string) error {
 		prefix := plan.NamespacePrefix + node + "."
 		for _, line := range strings.Split(out, "\n") {
 			if f := strings.Fields(line); len(f) > 0 && strings.HasPrefix(f[0], prefix) {
-				a.unwire(f[0])
+				a.retire(f[0])
 			}
 		}
 	}
 	_ = a.ip("link", "del", plan.WireGuardLink)
 	_ = a.ip("link", "del", plan.DummyLink)
 	_, _ = a.Run.Run("nft", "delete", "table", "inet", plan.Table)
-	for _, f := range []string{"wlnet.nft", "ruleset.sha256", "node"} {
+	for _, f := range []string{"wlnet.nft", "ruleset.sha256", "node", "failed"} {
 		_ = os.Remove(filepath.Join(a.StateDir, f))
 	}
 	return nil

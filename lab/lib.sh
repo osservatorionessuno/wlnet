@@ -44,7 +44,7 @@ holder_up() {
   docker rm -f "$HOLDER" >/dev/null 2>&1 || true
   docker run -d --name "$HOLDER" --network none "$LAB_IMAGE" sleep 1d >/dev/null
 }
-docker_down() { docker rm -f "$HOLDER" "$HOLDER-app" >/dev/null 2>&1 || true; }
+docker_down() { docker rm -f "$HOLDER" "$HOLDER-app" "$HOLDER-cotenant" >/dev/null 2>&1 || true; }
 
 # overlay_build <tmp>: build <tmp>/wlnet.
 overlay_build() { (cd "$ROOT" && go build -o "$1/wlnet" ./cmd/wlnet); }
@@ -195,6 +195,35 @@ as_wl() {
     *)    lab exec "$node" -- setpriv --reuid "$who" --regid "$who" --clear-groups "$@" ;;
   esac
 }
+
+# Docker's default capability set: no net_admin, no sys_admin.
+# shellcheck disable=SC2034 # used by the scripts sourcing this file
+DOCKER_CAPS=-all,+chown,+dac_override,+fowner,+fsetid,+kill,+setgid,+setuid,+setpcap,+net_bind_service,+net_raw,+sys_chroot,+mknod,+audit_write,+setfcap
+
+# PACKET_PY DEV SRC DST PORT TAG [MAC]: send one UDP datagram as a whole
+# IPv6 packet on DEV through an AF_PACKET socket, to MAC on Ethernet devices.
+# shellcheck disable=SC2034 # used by the scripts sourcing this file
+PACKET_PY='
+import socket, struct, sys
+dev, src, dst, port, tag = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5].encode()
+mac = bytes.fromhex(sys.argv[6].replace(":", "")) if len(sys.argv) > 6 else None
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16: s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+try:
+    a, b = socket.inet_pton(socket.AF_INET6, src), socket.inet_pton(socket.AF_INET6, dst)
+    n = 8 + len(tag); udp = struct.pack("!HHHH", 40000, port, n, 0) + tag
+    c = csum(a + b + struct.pack("!I3xB", n, 17) + udp) or 0xffff
+    udp = udp[:6] + struct.pack("!H", c) + udp[8:]
+    pkt = struct.pack("!IHBB", 6 << 28, n, 17, 64) + a + b + udp
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x86DD))
+    s.sendto(pkt, (dev, 0x86DD, 0, 0, mac) if mac else (dev, 0x86DD))
+    print("sent")
+except OSError as e:
+    print("send-refused" if e.errno == 1 else "error:%s" % e)
+'
 
 # probe_listen <pidfile> <node> <who> tcp|udp <addr> <port>: background
 # listener. The pidfile is written by the lab's root, not the workload user

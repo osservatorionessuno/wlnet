@@ -7,7 +7,9 @@
 package plan
 
 import (
+	"fmt"
 	"net/netip"
+	"strings"
 
 	"github.com/osservatorionessuno/wlnet/internal/decl"
 )
@@ -51,14 +53,13 @@ type Plan struct {
 	Version   int
 	Node      string
 	Transport decl.Mode
-	// Trust is derived from the transport: "authenticated" (wireguard) or
-	// "underlay" (routed: anything on the underlay can spoof).
-	Trust string
 	// NodeSubnet is the overlay /64 this node owns, NodeAddress its own
 	// address in it (interface ID ::1).
 	NodeSubnet  netip.Prefix
 	NodeAddress netip.Addr
-	MTU         int
+	// PeerAddresses holds every other node's overlay address, by node.
+	PeerAddresses map[string]netip.Addr
+	MTU           int
 
 	Links     []Link
 	WireGuard *WireGuard
@@ -170,14 +171,42 @@ type Address struct {
 
 type Route struct {
 	// Node is the peer whose /64 this is, on routes to other nodes.
-	Node     string `json:",omitempty"`
-	Dst      netip.Prefix
-	Via      netip.Addr // zero: directly on Dev
-	Dev      string     // empty with Via set: the interface holding Via's subnet
-	Src      netip.Addr // preferred source; keeps replies inside AllowedIPs
-	Table    int        // 0: main
-	Protocol int
-	Comment  string
+	Node    string `json:",omitempty"`
+	Dst     netip.Prefix
+	Via     netip.Addr // zero: directly on Dev
+	Dev     string     // empty with Via set: the interface holding Via's subnet
+	Src     netip.Addr // preferred source; keeps replies inside AllowedIPs
+	Table   int        // 0: main
+	Comment string
+}
+
+// Batch is the route as `ip -6 -batch` input, with its comment.
+func (r Route) Batch() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s\nroute replace %s", r.Comment, r.Dst)
+	if r.Via.IsValid() {
+		fmt.Fprintf(&b, " via %s", r.Via)
+	}
+	if r.Dev != "" {
+		fmt.Fprintf(&b, " dev %s", r.Dev)
+	}
+	if r.Src.IsValid() {
+		// Without src, traffic would leave with the node's underlay
+		// address, outside the peer's AllowedIPs.
+		fmt.Fprintf(&b, " src %s", r.Src)
+	}
+	if r.Table != 0 {
+		fmt.Fprintf(&b, " table %d", r.Table)
+	}
+	fmt.Fprintf(&b, " proto %d\n", RouteProtocol)
+	return b.String()
+}
+
+// Batch is the rule as `ip -6 -batch` input. Sockets of the uid that do not
+// choose a source get the workload's address from Table.
+func (u UserRule) Batch() string {
+	return fmt.Sprintf("# %s\nrule add uidrange %d-%d lookup %d pref %d protocol %d\n",
+		u.Workload, u.UID, u.UID, u.Table, u.Table, RouteProtocol)
 }
 
 type WireGuard struct {
@@ -202,8 +231,7 @@ type Workload struct {
 	Node    string
 	Host    string // name in the hosts file: Name, or Name.Node for a multi-node workload
 	Kind    decl.Kind
-	Address netip.Addr // ULA: identity, overlay traffic
-	Pinned  bool
+	Address netip.Addr  // ULA: identity, overlay traffic
 	User    string      // process
 	UID     int         // process (fact)
 	Source  decl.Source // process: bound means no per-user rule

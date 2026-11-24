@@ -128,6 +128,25 @@ run_transport() {
     else
       fail "MTU $mtu not exact on n1 -> n3"
     fi
+  else
+    # Path MTU discovery through the underlay's router: its link to n3's
+    # segment shrinks to 1400. Its Packet Too Big comes from an address
+    # outside the overlay to an overlay destination, and must still reach n1,
+    # which then caches the smaller path MTU.
+    local far u3 rdev before pmtu
+    far="$(addr_of n3)"
+    u3="$(lab exec n3 -- ip -6 -br addr show dev eth0 scope global | awk '{ sub("/.*", "", $3); print $3 }')"
+    rdev="$(lab exec router -- ip -6 route get "$u3" | grep -o 'dev [^ ]*' | cut -d' ' -f2)"
+    lab exec router -- ip link set "$rdev" mtu 1400
+    before="$(counter n1 entry_drops)"
+    lab exec n1 -- ping -6 -c1 -W2 -M "do" -s 1452 "$far" >/dev/null 2>&1 || true
+    pmtu="$(lab exec n1 -- ip -6 route get "$far" | grep -o 'mtu [0-9]*' | cut -d' ' -f2 || true)"
+    lab exec router -- ip link set "$rdev" mtu 1500
+    if [[ $pmtu == 1400 && $(counter n1 entry_drops) == "$before" ]]; then
+      pass "path MTU: the underlay router's Packet Too Big reaches n1, which caches 1400 towards n3"
+    else
+      fail "path MTU: n1's cached MTU towards n3 is ${pmtu:-none} (want 1400); entry_drops $before -> $(counter n1 entry_drops)"
+    fi
   fi
 
   # web (uid 1001) and app (uid 1002) run on n1, see testdata/lab/facts.yml.
@@ -222,6 +241,33 @@ run_transport() {
     fail "api's veth: a foreign source address got through"
   fi
 
+  # The veth carries only the overlay. A host service on [::] must not be
+  # reachable through fe80::1 (policy never sees that traffic), nor the
+  # node's other addresses through a default route the namespace's root adds.
+  local ul2 cl='
+import socket, sys
+s = socket.socket(socket.AF_INET6); s.settimeout(2)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2]), 0, socket.if_nametoindex("wln0") if sys.argv[1].startswith("fe80") else 0)); print("connected")
+except OSError as e: print(e)'
+  ul2="$(lab exec n2 -- ip -6 -br addr show dev eth0 scope global | awk '{ sub("/.*", "", $3); print $3 }')"
+  lab exec n2 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/hostsvc.pid" \
+    python3 -c 'import socket; s = socket.socket(socket.AF_INET6); s.bind(("::", 2222)); s.listen(8)
+while True: s.accept()[0].close()' >/dev/null 2>&1 &
+  wait_listen n2 0 tcp 2222
+  before="$(counter n2 outside_drops)"
+  local via_ll via_route
+  via_ll="$(inns python3 -c "$cl" fe80::1 2222)"
+  inns ip -6 route add default via fe80::1 dev wln0 src "$api"
+  via_route="$(inns python3 -c "$cl" "$ul2" 2222)"
+  inns ip -6 route del default
+  kill "$(<"$TMP/hostsvc.pid")" 2>/dev/null || true
+  if [[ $via_ll != connected && $via_route != connected && $(counter n2 outside_drops) -gt $before ]]; then
+    pass "api's veth carries only the overlay: no host service through fe80::1, no node address through a default route (outside_drops)"
+  else
+    fail "api reached the host outside the overlay: through fe80::1 $via_ll, through a default route $via_route"
+  fi
+
   # Re-applying must not disturb traffic in either direction, and a peer's
   # WireGuard session must survive it. The ping binds api's address because
   # the foreign one added above is still there when it starts, and would be
@@ -254,6 +300,24 @@ run_transport() {
     fail "stale namespace handling"
   fi
   lab exec n2 -- ip netns del wln-n1.keep
+
+  # A service restart (down, then up) must not orphan a running workload.
+  # down keeps the name of a namespace a process is in, with a notice, and
+  # up wires the same namespace again.
+  lab exec n2 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/inapi.pid" \
+    ip netns exec "$ns" sleep 120 >/dev/null 2>&1 &
+  for _ in $(seq 20); do [[ -s $TMP/inapi.pid ]] && break; sleep 0.1; done
+  node_overlay "$TMP" n2 "$out" apply down 2>"$TMP/down.err"
+  local kept=no restarted=no
+  lab exec n2 -- test -e "/run/netns/$ns" && grep -q "namespace $ns kept" "$TMP/down.err" && kept=yes
+  node_overlay "$TMP" n2 "$out" apply up
+  lab exec n2 -- nsenter -t "$(<"$TMP/inapi.pid")" -n ping -6 -c1 -W2 "$n1a" >/dev/null 2>&1 && restarted=yes
+  kill "$(<"$TMP/inapi.pid")" 2>/dev/null || true
+  if [[ $kept == yes && $restarted == yes ]]; then
+    pass "down then up (a service restart): api's namespace, a process in it, kept by down and wired again by up"
+  else
+    fail "down then up: name kept $kept ($(cat "$TMP/down.err")); the process in api's namespace reaches n1: $restarted"
+  fi
 
   lab exec n2 -- sysctl -qw net.ipv6.conf.all.forwarding=0
   if ! node_overlay "$TMP" n2 "$out" apply up 2>"$TMP/fwd.err" &&
@@ -310,7 +374,7 @@ EOF
   fi
 
   # wlnet check, with every server up: nothing to report on n1 and n3.
-  local out1 out3
+  local out1="" out3=""
   if out1="$(node_check n1)" && out3="$(node_check n3)" &&
      grep -q 'web:http (tcp 8080): listening' <<<"$out1" &&
      grep -q 'cache:metrics (udp 9121): listening' <<<"$out3" && grep -q 'agent.n3:scrape (tcp 9100): listening' <<<"$out3"; then
@@ -407,6 +471,26 @@ EOF
       fail "watch: after nft $how, table not restored; log: $(tr '\n' ' ' <"$TMP/watch-n1.log")"
     fi
   done
+
+  # A failed apply up is retried by the watcher. web's per-user table holds
+  # a route the overlay did not add: apply up adds no rule for web and
+  # fails. Once the route is gone, the watcher alone brings web's rule back.
+  local wtable="4700" retried=no
+  lab exec n1 -- ip -6 route add fd00:dead::/64 dev lo table "$wtable"
+  node_overlay "$TMP" n1 "$TMP/$mode/n1" apply up 2>"$TMP/fail-up.err" && retried=no-failure
+  lab exec n1 -- ip -6 route del fd00:dead::/64 dev lo table "$wtable"
+  if [[ $retried == no ]]; then
+    for _ in $(seq 60); do
+      sleep 0.25
+      lab exec n1 -- ip -6 rule show | grep -q "lookup $wtable" && { retried=yes; break; }
+    done
+  fi
+  if [[ $retried == yes ]] && grep -q "workload web: routing table $wtable" "$TMP/fail-up.err" &&
+     grep -q 'apply up succeeded again' "$TMP/watch-n1.log"; then
+    pass "watch: a failed apply up (a table another tool holds) is retried; web's rule is back once it is free"
+  else
+    fail "watch: failed apply not retried ($retried); apply: $(cat "$TMP/fail-up.err"); log: $(tr '\n' ' ' <"$TMP/watch-n1.log")"
+  fi
   kill -- "-$(<"$TMP/watch-n1.pid")" 2>/dev/null || true
   wait "$wpid" 2>/dev/null || true
 
@@ -741,6 +825,43 @@ docker_checks() {
     pass "holder on Docker's network: overlay alongside as declared; Docker's eth0, default route and published port kept"
   else
     fail "holder on Docker's network: $(lab exec n2 -- ip -n wln-n2.db -br addr 2>&1 | tr '\n' ' ')"
+  fi
+
+  # Linux accepts a frame for db's ULA arriving on eth0 with any source,
+  # past every check on the host. Another container on that Docker network,
+  # as root with Docker's default capabilities (CAP_NET_RAW included), writes
+  # one to the holder's MAC, first without the namespace's filter, then with.
+  docker rm -f "$HOLDER-cotenant" >/dev/null 2>&1 || true
+  docker run -d --name "$HOLDER-cotenant" "$LAB_IMAGE" sleep 1d >/dev/null
+  local hmac cpid got_un got_f before
+  hmac="$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.MacAddress}}{{end}}' "$HOLDER")"
+  cpid="$(docker inspect -f '{{.State.Pid}}' "$HOLDER-cotenant")"
+  cotenant_send() {   # cotenant_send TAG: forged as web, to db's ULA, from the co-tenant's eth0
+    nsenter -t "$cpid" -n setpriv --bounding-set "$DOCKER_CAPS" \
+      python3 -c "$PACKET_PY" eth0 "$web" "$db" 9121 "$1" "$hmac" >/dev/null 2>&1
+  }
+  db_hears() {        # db_hears TAG: a datagram TAG reached db's ULA within 2 s
+    local f="$TMP/db-hears"
+    lab exec n2 -- ip netns exec wln-n2.db timeout 2 python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind((sys.argv[1], 9121)); s.settimeout(2)
+try: print(s.recvfrom(64)[0].decode())
+except OSError: pass' "$db" >"$f" 2>/dev/null &
+    local r=$!; sleep 0.5; cotenant_send "$1"; wait "$r" 2>/dev/null
+    grep -qxF "$1" "$f"
+  }
+  foreign_drops() { lab exec n2 -- ip netns exec wln-n2.db nft list counter inet wlnet_ns foreign_drops | awk '/packets/ { print $2 }'; }
+  lab exec n2 -- ip netns exec wln-n2.db nft delete table inet wlnet_ns
+  db_hears unfiltered && got_un=yes || got_un=no
+  apply_n2
+  before="$(foreign_drops)"
+  db_hears filtered && got_f=yes || got_f=no
+  if [[ $got_un == yes && $got_f == no && $(foreign_drops) -gt $before ]]; then
+    pass "a co-tenant on the holder's Docker network forging a source to db's ULA: delivered without the namespace's filter, dropped with it"
+  elif [[ $got_un == no && $got_f == no ]]; then
+    pass "a co-tenant on the holder's Docker network: not delivered even without the namespace's filter (this host's bridge filtering drops it); the filter is not exercised here"
+  else
+    fail "a co-tenant on the holder's Docker network: delivered without the filter $got_un, with it $got_f, foreign_drops $(foreign_drops) (before $before)"
   fi
   docker_down
 }

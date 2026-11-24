@@ -14,7 +14,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -93,29 +92,18 @@ func (c *checker) ruleset() {
 // peers pings every other node's address over the overlay (ICMPv6 always
 // passes policy), which also brings WireGuard sessions up.
 func (c *checker) peers() {
-	nodes := map[string]netip.Addr{}
-	for _, r := range c.p.Routes {
-		if r.Node != "" {
-			nodes[r.Node] = r.Dst.Addr().Next() // <subnet>::1
-		}
-	}
-	names := make([]string, 0, len(nodes))
-	for n := range nodes {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
-		if _, err := c.a.Run.Run("ping", "-6", "-c1", "-W2", nodes[n].String()); err != nil {
-			c.warn("peer %s (%s): unreachable over the overlay", n, nodes[n])
+	for _, n := range slices.Sorted(maps.Keys(c.p.PeerAddresses)) {
+		addr := c.p.PeerAddresses[n]
+		if _, err := c.a.Run.Run("ping", "-6", "-c1", "-W2", addr.String()); err != nil {
+			c.warn("peer %s (%s): unreachable over the overlay", n, addr)
 		} else {
-			c.ok("peer %s (%s): reachable", n, nodes[n])
+			c.ok("peer %s (%s): reachable", n, addr)
 		}
 	}
 }
 
 func (c *checker) forwarding() {
-	b, err := os.ReadFile(filepath.Join(c.a.Proc, "sys/net/ipv6/conf/all/forwarding"))
-	if err != nil || strings.TrimSpace(string(b)) != "1" {
+	if !c.a.Forwarding() {
 		c.warn("IPv6 forwarding: off, but namespaced workloads need it (net.ipv6.conf.all.forwarding=1)")
 		return
 	}
@@ -127,12 +115,11 @@ func (c *checker) holders() {
 		if n.Runtime == "" {
 			continue
 		}
-		out, err := c.a.Run.Run(n.Runtime, "inspect", "-f", "{{.State.Pid}}", n.Container)
-		pid := strings.TrimSpace(out)
+		pid := c.a.HolderPID(n)
 		switch {
-		case err != nil || pid == "" || pid == "0":
+		case pid == "":
 			c.warn("%s: %s holder %s not running: %s is not on the overlay", n.Workload, n.Runtime, n.Container, n.Workload)
-		case apply.Inode(filepath.Join(c.a.NetnsDir, n.Name)) != apply.Inode(filepath.Join(c.a.Proc, pid, "ns/net")):
+		case apply.NamespaceID(filepath.Join(c.a.NetnsDir, n.Name)) != apply.NamespaceID(filepath.Join(c.a.Proc, pid, "ns/net")):
 			c.warn("%s: holder %s runs, but its namespace is not the adopted one: run wlnet apply up", n.Workload, n.Container)
 		default:
 			c.ok("%s: holder %s running and adopted", n.Workload, n.Container)

@@ -3,10 +3,14 @@ package apply
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/osservatorionessuno/wlnet/internal/compile"
 	"github.com/osservatorionessuno/wlnet/internal/decl"
@@ -15,21 +19,36 @@ import (
 	"github.com/osservatorionessuno/wlnet/internal/render"
 )
 
-// fake records commands; those starting with a prefix in fail fail, and out
-// gives a command's output.
+// fake is a runner that records commands. Commands starting with a prefix
+// in fail fail, and out gives a command's output. With netns and proc set,
+// `ip netns attach NAME PID` makes NAME PID's namespace, as it does for real.
 type fake struct {
-	calls []string
-	fail  []string
-	out   map[string]string
+	mu          sync.Mutex // apply runs some commands concurrently
+	calls       []string
+	fail        []string
+	out         map[string]string
+	seq         map[string][]string // outputs for successive calls, before out
+	netns, proc string
 }
 
 func (f *fake) Run(name string, args ...string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	c := name + " " + strings.Join(args, " ")
 	f.calls = append(f.calls, c)
 	for _, p := range f.fail {
 		if strings.HasPrefix(c, p) {
 			return "", errors.New("failed: " + c)
 		}
+	}
+	if q := f.seq[c]; len(q) > 0 {
+		f.seq[c] = q[1:]
+		return q[0], nil
+	}
+	if len(args) == 4 && name == "ip" && args[0] == "netns" && args[1] == "attach" && f.netns != "" {
+		dst := filepath.Join(f.netns, args[2])
+		_ = os.Remove(dst)
+		_ = os.Link(filepath.Join(f.proc, args[3], "ns/net"), dst)
 	}
 	return f.out[c], nil
 }
@@ -112,6 +131,7 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	var log bytes.Buffer
 	a := &Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
 		NetnsDir: filepath.Join(root, "run/netns"), Proc: proc, Run: run, Log: &log}
+	run.netns, run.proc = a.NetnsDir, proc
 	if err := os.MkdirAll(a.NetnsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -149,8 +169,8 @@ func TestUpOrder(t *testing.T) {
 		"ip -6 addr replace fdca:cf60:e073:1::1/128 dev wln0 nodad",
 		"ip -6 rule flush protocol 47",
 		"ip -6 route flush table all proto 47",
-		"ip -6 -batch "+a.Dir+"/routes.batch",
-		"ip -6 -batch "+a.Dir+"/rules.batch",
+		"ip -force -6 -batch "+a.Dir+"/routes.batch",
+		"ip -force -6 -batch "+a.StateDir+"/tables/4700.batch",
 	)
 	// n1 has no namespaces: no forwarding needed, nothing created.
 	run.lacks(t, "ip netns add")
@@ -211,12 +231,23 @@ func TestCreatedNamespace(t *testing.T) {
 		"ip -6 addr replace fe80::1/64 dev wlnv673e8dc0 nodad",
 		"ip -n wln-n2.api -6 addr replace fdca:cf60:e073:2:673e:8dc0:9028:d2e2/128 dev wln0 nodad",
 		"ip -n wln-n2.api -6 route replace fdca:cf60:e073::/48 via fe80::1 dev wln0 src fdca:cf60:e073:2:673e:8dc0:9028:d2e2",
-		"ip -6 -batch "+a.Dir+"/routes.batch",
+		"ip netns exec wln-n2.api nft -f "+a.StateDir+"/netns/wln-n2.api.nft",
+		"ip -force -6 -batch "+a.Dir+"/routes.batch",
 	)
+	// Inside the namespace, its address is reachable only through wln0, not
+	// through a runtime's network it may also have.
+	nsf, err := os.ReadFile(filepath.Join(a.StateDir, "netns/wln-n2.api.nft"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `ip6 daddr fdca:cf60:e073:2:673e:8dc0:9028:d2e2 iifname != { "wln0", "lo" } counter name "foreign_drops" drop`; !strings.Contains(string(nsf), want) {
+		t.Errorf("namespace filter lacks %q:\n%s", want, nsf)
+	}
 	// Only the overlay is routed; only wln0 is touched in a namespace.
 	run.lacks(t, "ip -n wln-n2.api -6 route replace default", "ip -n wln-n2.api link del eth0")
 	// This node's stale namespace goes; others' and planned ones stay.
-	run.has(t, "ip -n wln-n2.gone link del wln0", "ip netns del wln-n2.gone")
+	run.has(t, "ip netns exec wln-n2.gone nft delete table inet wlnet_ns",
+		"ip -n wln-n2.gone link del wln0", "ip netns del wln-n2.gone")
 	run.lacks(t, "ip netns del wln-n1.keep", "ip netns del wln-n2.api")
 
 	// An existing namespace is reused.
@@ -226,6 +257,106 @@ func TestCreatedNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	run.lacks(t, "ip netns add wln-n2.api")
+}
+
+func TestBadRouteCostsOnlyItself(t *testing.T) {
+	// When a route batch has a failing line (a next hop not reachable yet,
+	// at boot), every other batch still runs, the rules included, and the
+	// failure is reported.
+	a, p, run, _ := setup(t, "n1", nil)
+	run.fail = []string{"ip -force -6 -batch " + a.Dir + "/routes.batch"}
+	err := a.Up(p)
+	if err == nil || !strings.Contains(err.Error(), "routes.batch") {
+		t.Fatalf("want the failing batch reported, got %v", err)
+	}
+	run.has(t, "ip -force -6 -batch "+a.StateDir+"/tables/4700.batch")
+}
+
+func TestForeignUserTable(t *testing.T) {
+	// A per-user table already holds a route the overlay did not add:
+	// a rule would send that user's traffic through it. That workload gets
+	// no table and no rule, reported with what it means; the rest goes in.
+	a, p, run, _ := setup(t, "n1", nil)
+	if len(p.UserRules) == 0 {
+		t.Fatal("the lab plan has no per-user rules on n1")
+	}
+	table := fmt.Sprint(p.UserRules[0].Table)
+	run.out["ip -6 route show table "+table] = "default via fe80::99 dev eth9 proto static\n"
+	err := a.Up(p)
+	if err == nil || !strings.Contains(err.Error(), "workload web: routing table "+table) ||
+		!strings.Contains(err.Error(), "refuse them") {
+		t.Fatalf("want the foreign table reported with its effect, got %v", err)
+	}
+	run.has(t, "ip -force -6 -batch "+a.Dir+"/routes.batch")
+	run.lacks(t, "ip -force -6 -batch "+a.StateDir+"/tables/"+table+".batch")
+}
+
+func TestFailureRecorded(t *testing.T) {
+	// A failed apply is recorded for the watcher to retry; a successful
+	// one clears it, and so does down (a stopped overlay stays stopped).
+	a, p, run, _ := setup(t, "n1", nil)
+	run.fail = []string{"ip -force -6 -batch " + a.Dir + "/routes.batch"}
+	if err := a.Up(p); err == nil || !a.Failed() {
+		t.Fatalf("a failed apply must be recorded: err %v, failed %v", err, a.Failed())
+	}
+	run.fail = nil
+	if err := a.Up(p); err != nil || a.Failed() {
+		t.Fatalf("a successful apply must clear it: err %v, failed %v", err, a.Failed())
+	}
+	run.fail = []string{"ip -force -6 -batch " + a.Dir + "/routes.batch"}
+	_ = a.Up(p)
+	if err := a.Down(p.Node); err != nil || a.Failed() {
+		t.Fatalf("down must clear it: err %v, failed %v", err, a.Failed())
+	}
+}
+
+func TestUserTables(t *testing.T) {
+	// Each per-user table and its rule come from one batch apply builds:
+	// the node's overlay routes with the workload's source, then the rule.
+	a, p, _, _ := setup(t, "n1", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(filepath.Join(a.StateDir, "tables/4700.batch"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := p.UserRules[0].Routes[0].Src.String()
+	for _, want := range []string{
+		"route replace fdca:cf60:e073:3::/64 dev wlnwg src " + web + " table 4700 proto 47",
+		"rule add uidrange 1001-1001 lookup 4700 pref 4700 protocol 47",
+	} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("table batch lacks %q:\n%s", want, b)
+		}
+	}
+	// Only overlay routes, so anything else falls through to the main
+	// table, the host's own routing.
+	if strings.Contains(string(b), "::/0") {
+		t.Errorf("a default route in a per-user table:\n%s", b)
+	}
+	// app binds its source, so it gets no table and no rule.
+	if len(p.UserRules) != 1 {
+		t.Errorf("want only web's rule, got %+v", p.UserRules)
+	}
+}
+
+func TestGreetAfterNewLink(t *testing.T) {
+	// A link apply creates has no sessions, while peers still send with the
+	// old ones. One ping per peer starts the handshakes at once.
+	a, p, run, _ := setup(t, "n1", nil)
+	run.fail = []string{"ip link show wlnwg"}
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.has(t, "ping -6 -c1 -W1 -I fdca:cf60:e073:1::1 fdca:cf60:e073:2::1",
+		"ping -6 -c1 -W1 -I fdca:cf60:e073:1::1 fdca:cf60:e073:3::1")
+	// A link that was already there keeps its sessions and is not greeted.
+	run.fail, run.calls = nil, nil
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.lacks(t, "ping")
 }
 
 func TestForwardingOff(t *testing.T) {
@@ -251,7 +382,7 @@ func TestAdoptedNamespace(t *testing.T) {
 		t.Errorf("notice: %q", log.String())
 	}
 	run.has(t, "ip netns del wln-n2.db", "ip -n wln-n2.api -6 route replace")
-	run.lacks(t, "ip netns attach", "ip -6 -batch "+a.Dir+"/routes-db.batch")
+	run.lacks(t, "ip netns attach", "ip -force -6 -batch "+a.Dir+"/routes-db.batch")
 
 	// A running holder is adopted, its routes after the main batch.
 	a, p, run, _ = setup(t, "n2", nil)
@@ -264,16 +395,14 @@ func TestAdoptedNamespace(t *testing.T) {
 	run.ordered(t,
 		"ip netns attach wln-n2.db 4242",
 		"ip link add wlnv2c2b843e type veth peer name wln0 netns wln-n2.db",
-		"ip -6 -batch "+a.Dir+"/routes.batch",
-		"ip -6 -batch "+a.Dir+"/routes-db.batch",
-		"ip -6 -batch "+a.Dir+"/rules.batch",
+		"ip netns exec wln-n2.db nft -f "+a.StateDir+"/netns/wln-n2.db.nft",
+		"ip -force -6 -batch "+a.Dir+"/routes.batch",
+		"ip -force -6 -batch "+a.Dir+"/routes-db.batch",
 	)
 	run.lacks(t, "ip netns add wln-n2.db")
 
-	// Already adopted (the name is the holder's namespace): kept.
-	if err := os.Link(filepath.Join(a.Proc, "4242/ns/net"), filepath.Join(a.NetnsDir, "wln-n2.db")); err != nil {
-		t.Fatal(err)
-	}
+	// An already adopted namespace (the attach above made the name the
+	// holder's) is kept.
 	run.calls = nil
 	if err := a.Up(p); err != nil {
 		t.Fatal(err)
@@ -300,7 +429,7 @@ func TestAdoptedNamespace(t *testing.T) {
 	if !strings.Contains(log.String(), "already has an interface wln0, not the overlay's") {
 		t.Errorf("notice: %q", log.String())
 	}
-	run.lacks(t, "ip link add wlnv2c2b843e", "ip -6 -batch "+a.Dir+"/routes-db.batch")
+	run.lacks(t, "ip link add wlnv2c2b843e", "ip -force -6 -batch "+a.Dir+"/routes-db.batch")
 }
 
 func TestExternalLink(t *testing.T) {
@@ -332,16 +461,65 @@ func TestExternalLink(t *testing.T) {
 	}
 }
 
+func TestAdoptRace(t *testing.T) {
+	// The holder restarts between inspect and attach, so the PID the name
+	// was attached to is no longer the container's. Nothing is wired.
+	a, p, run, log := setup(t, "n2", nil)
+	inspect := "docker inspect -f {{.State.Pid}} wln-db-ns"
+	run.seq = map[string][]string{inspect: {"4242\n", "4343\n"}}
+	writeFile(t, filepath.Join(a.Proc, "4242/ns/net"), "")
+	writeFile(t, filepath.Join(a.Proc, "4343/ns/net"), "")
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	// After the attach, the PID is asked again and the name dropped.
+	at := run.index("ip netns attach wln-n2.db 4242")
+	if at < 0 || !slices.Contains(run.calls[at:], inspect) || !slices.Contains(run.calls[at:], "ip netns del wln-n2.db") {
+		t.Errorf("after the attach, want the container asked again and the name dropped: %v", run.calls[max(at, 0):])
+	}
+	run.lacks(t, "ip link add wlnv2c2b843e", "ip -force -6 -batch "+a.Dir+"/routes-db.batch")
+	if !strings.Contains(log.String(), "stopped or changed while being adopted") {
+		t.Errorf("notice: %q", log.String())
+	}
+}
+
+func TestAdoptHolderGone(t *testing.T) {
+	// The holder stops between inspect and attach, so the attach fails.
+	// Only db waits for the next apply, and everything else is applied.
+	a, p, run, log := setup(t, "n2", nil)
+	run.out["docker inspect -f {{.State.Pid}} wln-db-ns"] = "4242\n"
+	run.fail = []string{"ip netns attach"}
+	if err := a.Up(p); err != nil {
+		t.Fatalf("a holder gone mid-apply must not fail the apply: %v", err)
+	}
+	if !strings.Contains(log.String(), "stopped or changed while being adopted") {
+		t.Errorf("notice: %q", log.String())
+	}
+	run.lacks(t, "ip link add wlnv2c2b843e")
+	run.has(t, "ip -n wln-n2.api -6 route replace", "ip -force -6 -batch "+a.Dir+"/routes.batch")
+}
+
 func TestDown(t *testing.T) {
-	a, p, run, _ := setup(t, "n2", nil)
+	a, p, run, log := setup(t, "n2", nil)
 	run.out["ip netns list"] = "wln-n2.api\nwln-n2.db\nwln-n1.keep\n"
 	writeFile(t, filepath.Join(a.StateDir, "node"), "n2")
+	// api has a process in it, so its name stays and the next up wires the
+	// same namespace. db's is unused, so it goes.
+	writeFile(t, filepath.Join(a.Proc, "4242/ns/net"), "")
+	if err := os.Link(filepath.Join(a.Proc, "4242/ns/net"), filepath.Join(a.NetnsDir, "wln-n2.api")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(a.NetnsDir, "wln-n2.db"), "")
 	if err := a.Down(p.Node); err != nil {
 		t.Fatal(err)
 	}
 	run.has(t, "ip -6 rule flush protocol 47", "ip -6 route flush table all proto 47",
-		"ip netns del wln-n2.api", "ip netns del wln-n2.db", "ip link del wln0", "nft delete table inet wlnet")
-	run.lacks(t, "ip netns del wln-n1.keep")
+		"ip -n wln-n2.api link del wln0", "ip netns exec wln-n2.api nft delete table inet wlnet_ns",
+		"ip netns del wln-n2.db", "ip link del wln0", "nft delete table inet wlnet")
+	run.lacks(t, "ip netns del wln-n2.api", "ip netns del wln-n1.keep")
+	if !strings.Contains(log.String(), "namespace wln-n2.api kept: process 4242 is in it") {
+		t.Errorf("notice: %q", log.String())
+	}
 	if a.Node() != "" {
 		t.Error("the state must go with the table")
 	}
@@ -410,6 +588,49 @@ func TestDrifted(t *testing.T) {
 	run.fail = []string{"nft -j list table inet"}
 	if !a.drifted() {
 		t.Error("a deleted table is drift")
+	}
+}
+
+func TestRepair(t *testing.T) {
+	a, p, run, log := setup(t, "n2", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Unix(1000, 0)
+	var waited []time.Duration
+	r := &repairer{a: a, gap: minGap, now: func() time.Time { return clock },
+		wait: func(d time.Duration) { waited = append(waited, d); clock = clock.Add(d) }}
+	withdrawn := "ip -6 addr flush dev wln0 scope global"
+
+	// First drift: re-applied at once, nothing withdrawn.
+	run.calls = nil
+	r.repair()
+	run.has(t, "nft -f")
+	run.lacks(t, withdrawn)
+	if len(waited) != 0 {
+		t.Errorf("waited %v before the first repair", waited)
+	}
+
+	// Again a second later: something keeps undoing the table. The overlay
+	// is withdrawn before the wait, never left up without its filter.
+	clock = clock.Add(time.Second)
+	run.calls = nil
+	r.repair()
+	run.ordered(t, withdrawn, "nft -f")
+	if len(waited) != 1 || waited[0] != minGap-time.Second || r.gap != 2*minGap {
+		t.Errorf("waited %v, gap %v: want %v, then %v", waited, r.gap, minGap-time.Second, 2*minGap)
+	}
+	if !strings.Contains(log.String(), "overlay withdrawn") {
+		t.Errorf("notice: %q", log.String())
+	}
+
+	// After a quiet gap: at once again, and the gap resets.
+	clock = clock.Add(maxGap)
+	run.calls, waited = nil, nil
+	r.repair()
+	run.lacks(t, withdrawn)
+	if len(waited) != 0 || r.gap != minGap {
+		t.Errorf("after a quiet gap: waited %v, gap %v", waited, r.gap)
 	}
 }
 

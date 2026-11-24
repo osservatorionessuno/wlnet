@@ -117,6 +117,14 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		NodeSubnet:  subnets[node],
 		NodeAddress: withIID(subnets[node], 1),
 	}
+	for n, s := range subnets {
+		if n != node {
+			if p.PeerAddresses == nil {
+				p.PeerAddresses = map[string]netip.Addr{}
+			}
+			p.PeerAddresses[n] = withIID(s, 1)
+		}
+	}
 
 	workloads, err := allocate(d, subnets)
 	if err != nil {
@@ -127,7 +135,6 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 
 	switch d.Transport.Mode {
 	case decl.ModeRouted:
-		p.Trust = "underlay"
 		p.MTU = orDefault(self.MTU, defaultUnderlayMTU)
 		if d.Transport.MTU != 0 {
 			p.MTU = d.Transport.MTU
@@ -162,7 +169,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			if self.Underlay6.Contains(pf.Underlay6.Addr()) {
 				p.Routes = append(p.Routes, plan.Route{
 					Dst: dst, Via: pf.Underlay6.Addr(), Dev: self.Interface, Src: p.NodeAddress, Node: peer,
-					Protocol: plan.RouteProtocol, Comment: peer + " (on-link)",
+					Comment: peer + " (on-link)",
 				})
 				continue
 			}
@@ -175,7 +182,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			}
 			p.Routes = append(p.Routes, plan.Route{
 				Dst: dst, Via: self.Gateway6, Dev: self.Interface, Src: p.NodeAddress, Node: peer,
-				Protocol: plan.RouteProtocol, Comment: peer + " (off-link, via underlay gateway)",
+				Comment: peer + " (off-link, via underlay gateway)",
 			})
 			p.ProviderRoutes = append(p.ProviderRoutes, plan.Route{
 				Dst: dst, Via: pf.Underlay6.Addr(),
@@ -184,7 +191,6 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		}
 
 	case decl.ModeWireGuard:
-		p.Trust = "authenticated"
 		overhead := wireGuardOverhead4
 		for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
 			if a := f.Nodes[n].Underlay.Addr(); a.Is6() && !a.Is4In6() {
@@ -238,8 +244,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			}
 			wg.Peers = append(wg.Peers, pe)
 			p.Routes = append(p.Routes, plan.Route{
-				Dst: subnets[peer], Dev: wg.Link, Src: p.NodeAddress, Node: peer,
-				Protocol: plan.RouteProtocol, Comment: peer,
+				Dst: subnets[peer], Dev: wg.Link, Src: p.NodeAddress, Node: peer, Comment: peer,
 			})
 		}
 		p.WireGuard = wg
@@ -305,8 +310,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			// Without src the host could pick another workload's address on
 			// wln0, which anti-spoofing would drop.
 			p.Routes = append(p.Routes, plan.Route{
-				Dst: netip.PrefixFrom(w.Address, 128), Dev: w.Link, Src: p.NodeAddress,
-				Protocol: plan.RouteProtocol, Comment: w.Name + " (namespace)",
+				Dst: netip.PrefixFrom(w.Address, 128), Dev: w.Link, Src: p.NodeAddress, Comment: w.Name + " (namespace)",
 			})
 			continue
 		}
@@ -516,7 +520,7 @@ func allocate(d *decl.Declarations, subnets map[string]netip.Prefix) (map[string
 			}
 			used[a] = "workload " + name
 
-			pw := plan.Workload{Name: name, Node: node, Host: host, Kind: w.Kind, Address: a, Pinned: pinned,
+			pw := plan.Workload{Name: name, Node: node, Host: host, Kind: w.Kind, Address: a,
 				User: w.User, Source: w.Source, Ports: map[string]decl.Port{}}
 			for k, v := range w.Ports {
 				pw.Ports[k] = v
