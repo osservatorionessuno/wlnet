@@ -132,7 +132,8 @@ A `process` workload is for what must share the host's network, such as
 a reverse proxy on a public address. Its identity is weaker, because on
 the same machine it rests on the uid rather than the address. An
 application that binds its address itself can declare `source: bound` and
-skip the routing rule.
+skip the routing rule. [Workloads](workloads.md) covers both tiers in
+practice.
 
 ### Docker needs a holder
 
@@ -263,7 +264,8 @@ host's configuration, and containers get their own from their runtime:
 neither a `--network none` holder nor Docker's embedded DNS knows overlay
 names. So names reach containers through the runtime (`--add-host`,
 Compose `extra_hosts:`), or applications are configured with addresses
-from `wlnet hosts -json`.
+from `wlnet hosts -json`. [Workloads](workloads.md#addresses-and-names)
+covers both.
 
 ## Performance
 

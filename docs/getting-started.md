@@ -202,7 +202,7 @@ The database sees the connection come from `app`'s address, and only
 
 - **The internet.** A namespace that wlnet creates has only the overlay
   route. If `app` also needs the internet, give it another network
-  alongside the overlay, such as pasta or its runtime's network. A Docker
+  alongside the overlay, as [workloads](workloads.md) describes. A Docker
   holder can keep its Docker network for that: leave out `--network none`.
 - **Boot order.** Services that use an overlay address should start after
   it, with `After=wlnet.service` and `Wants=wlnet.service` as above.
@@ -211,8 +211,7 @@ The database sees the connection come from `app`'s address, and only
   workload changes its address.
 - **Rootless Podman.** A rootless container is a `netns` workload with
   `user:` set to its Podman user. On systemd hosts that user should
-  linger (`loginctl enable-linger`). See
-  [architecture](architecture.md#rootless-podman).
+  linger (`loginctl enable-linger`). See [workloads](workloads.md).
 
 Next, [architecture](architecture.md) explains how it works and lists
 every key, command and flag.

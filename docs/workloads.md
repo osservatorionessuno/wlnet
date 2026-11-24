@@ -1,0 +1,241 @@
+# Workloads
+
+A workload is anything wlnet gives an overlay address: a service, a
+container, a process. There are two kinds, and a `netns` workload gets
+its namespace in one of three ways.
+
+| declared as | the workload runs in | its identity |
+|---|---|---|
+| `kind: netns` | a namespace wlnet creates, joined by path | its interface |
+| `kind: netns`, `netns_from` | a running Docker container's namespace, adopted | its interface |
+| `kind: netns`, `user` | a namespace wlnet creates inside a rootless Podman user's user namespace | its interface and that user |
+| `kind: process` | the host's network, its address bound to a Unix user | the user that sent the packet |
+
+Prefer `netns`: nothing else can send from a namespaced workload's
+address. Use `process` only for software that must share the host's
+network. Every key is in [architecture](architecture.md#declarations-declyml).
+
+## What every netns workload gets
+
+Inside its namespace, next to whatever else is there, the workload gets
+an interface `wln0` with its address and one route, to the overlay
+prefix. There is no default route. The host end of the pair is
+`wlnv<8 hex digits>`, and the host checks every packet arriving there:
+
+- the source must be the workload's address (`spoof_drops`);
+- the destination must be on the overlay, so the pair never reaches the
+  host's own services or the internet (`outside_drops`).
+
+Inside, a small table accepts the workload's address only through
+`wln0`, so another network in the namespace cannot deliver forged
+packets to it (`foreign_drops`).
+
+A machine with netns workloads needs IPv6 forwarding
+(`net.ipv6.conf.all.forwarding=1`, plus `accept_ra=2` on an underlay
+interface that uses router advertisements). `apply up` refuses without
+it.
+
+### The internet
+
+The overlay carries only traffic between workloads. For the internet,
+add another network next to `wln0`, such as a Docker bridge or pasta.
+What it publishes bypasses the overlay's identity and policy.
+
+## netns: a namespace wlnet creates
+
+```yaml
+backup: { node: node2, kind: netns, ports: { http: 8080 } }
+```
+
+`apply up` creates and wires `/run/netns/wln-node2.backup`. It exists
+before the workload starts and survives its restarts. The workload
+joins it by path.
+
+With systemd (242 or later):
+
+```ini
+[Unit]
+After=wlnet.service
+Wants=wlnet.service
+
+[Service]
+NetworkNamespacePath=/run/netns/wln-node2.backup
+User=backup
+ExecStart=/usr/local/bin/backup-server
+```
+
+Socket activation works with the same line in the socket unit.
+
+With rootful Podman:
+
+```
+podman run -d --name backup --network ns:/run/netns/wln-node2.backup <image>
+```
+
+Anything that enters a namespace by path works too, such as
+`ip netns exec wln-node2.backup setpriv --reuid=backup --regid=backup
+--init-groups /usr/local/bin/backup-server`.
+
+## netns_from: a Docker holder
+
+Docker cannot start a container in a named namespace, only in another
+container's (`--network container:`). So a small holder container keeps
+the namespace, wlnet adopts the holder's, and the application joins the
+holder:
+
+```yaml
+cms: { node: node2, kind: netns, netns_from: "docker:cms-holder", ports: { http: 80 } }
+```
+
+```
+docker run -d --name cms-holder --network none --restart unless-stopped <small image> sleep infinity
+docker run -d --name cms --network container:cms-holder --restart unless-stopped <application>
+```
+
+With Compose:
+
+```yaml
+services:
+  cms-holder:
+    image: <small image>
+    command: sleep infinity
+    network_mode: none
+    restart: unless-stopped
+  cms:
+    image: <application>
+    network_mode: "service:cms-holder"
+    restart: unless-stopped
+```
+
+- The application restarts freely and rejoins the holder.
+- A holder restart is a new namespace. `wlnet watch` sees the holder
+  start and wires the new one. Containers joined to the old namespace
+  must restart to follow it, which is your tooling's job.
+- A holder that is not running leaves its workload unwired with a
+  notice; the watcher wires it when the holder starts.
+- The holder may keep a Docker network and its published ports while
+  an existing service moves over. The
+  end state is `network_mode: none`.
+
+## netns with user: rootless Podman
+
+```yaml
+site: { node: node1, kind: netns, user: deploy, ports: { http: 3000 } }
+```
+
+`apply up` creates the namespace inside the user namespace rootless
+Podman keeps for that user, held by its pause process
+(`/run/user/<uid>/libpod/tmp/pause.pid`). The user's containers join
+it under `/run/wlnet/netns`:
+
+```
+podman run -d --name site --network ns:/run/wlnet/netns/wln-node1.site <image>
+```
+
+Not `/run/netns`: a pause process older than wlnet's first apply cannot
+see it. It sees `/run/wlnet/netns` as long as `/run` is a shared mount,
+as systemd makes it; `wlnet check` warns otherwise.
+
+With Quadlet, in `~/.config/containers/systemd/site.container`:
+
+```ini
+[Container]
+Image=<image>
+Network=ns:/run/wlnet/netns/wln-node1.site
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+```
+
+User units cannot wait for `wlnet.service`; `Restart=on-failure`
+retries until the namespace is wired.
+
+- The user is the workload's identity. A rootless user is root in its
+  own user namespace and can enter any namespace it owns, so one user
+  owns one workload per machine, whatever the kind. The compiler refuses
+  two.
+- The pause process must exist. Podman starts it with the user's first
+  Podman command. For rootless services to start at boot with nobody
+  logged in, the user must linger (`loginctl enable-linger deploy`),
+  which also keeps `/run/user/<uid>` in place. Until a pause process
+  exists, the workload waits unwired with a notice, and the watcher
+  wires it when one appears.
+- A new pause process (after a reboot or `podman system migrate`) means
+  the old namespace can no longer be joined. The watcher creates it
+  again within seconds. If a container is still in the old one, the old
+  one is kept until that container exits, and `wlnet check` names it.
+- A bogus `pause.pid` only makes that workload wait.
+
+Podman's `ns:` mode starts no network of its own. For the internet,
+attach pasta to the namespace as the user:
+
+```
+pasta --config-net --outbound-if6 <public interface> \
+  --userns /proc/<pause pid>/ns/user --netns /run/wlnet/netns/wln-node1.site
+```
+
+`--outbound-if6` binds pasta's host side to the public interface, so
+traffic the container routes through pasta cannot reach the overlay.
+
+## process: the host's network
+
+```yaml
+proxy: { node: node1, kind: process, user: www-data, ports: { https: 8443 } }
+```
+
+The address goes on the host's `wln0` and is bound to a Unix user:
+packets from it must come from that user's sockets.
+
+- One user is one workload per machine, and never root (uid 0 is
+  refused).
+- Most clients do not choose a source address, so wlnet adds a routing
+  rule per user that makes the kernel pick the workload's. An
+  application that binds its address itself declares `source: bound`
+  and gets no rule.
+- Servers listen on the workload's address or on `[::]`, not on
+  `0.0.0.0`, which is IPv4 only.
+- The server must create its own socket as its user. Sockets root
+  creates (systemd socket activation, a root master process with
+  unprivileged workers) send their replies as root, which other
+  machines drop. For a low port, give the service
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE`.
+
+On the same machine, another user can listen on a stopped workload's
+address and answer local clients; remote clients are safe. `wlnet
+check` reports a listener owned by the wrong user, one root created,
+and one on IPv4 only.
+
+## Multi-node workloads
+
+```yaml
+exporter: { node: "*", kind: netns, ports: { metrics: 9100 } }
+```
+
+`"*"` (every node) or a list such as `[node1, node2]` declares one
+instance per node, `exporter.node1` and so on, each with its own
+address. A flow to or from `exporter` covers every instance. It cannot
+pin an address.
+
+## Addresses and names
+
+A workload's address is its node's `/64` plus an interface ID hashed
+from its name. It is known before anything runs (`wlnet hosts` prints
+it) and does not depend on the other workloads. Renaming a workload or
+moving it to another node changes its address. A single-node workload
+can pin one with `address:`.
+
+Each node is named `<node>.<domain>`, each workload
+`<workload>.<domain>`, and each instance of a multi-node workload
+`<workload>.<node>.<domain>`, in the generated hosts file
+`/etc/wlnet/hosts`. wlnet does not install it: merge it into
+`/etc/hosts` on the machines, or give containers `--add-host` or Compose
+`extra_hosts:`.
+
+A name says where a workload is, not that it may be reached. A
+workload reaches another's declared ports only where a flow allows it,
+unless policy is `log` or `off`
+([architecture](architecture.md#policy-on-both-ends)).
