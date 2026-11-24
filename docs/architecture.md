@@ -251,32 +251,3 @@ because bindings and flows live in hashed sets. Connection tracking is
 the largest single cost, so only policy turns it on. Per-user routing
 rules are the one cost that grows linearly. `lab/bench.sh` reproduces the
 measurements.
-
-## Related projects
-
-No other project combines a compiled design without a control plane
-with per-workload identity across Docker, rootless containers and plain
-processes. The closest relatives:
-
-- [Uncloud](https://uncloud.run) has almost the same transport, a
-  WireGuard interface and a subnet per machine, but spreads its
-  configuration through a distributed database at runtime, runs only
-  Docker and has no per-workload policy.
-- [innernet](https://github.com/tonarino/innernet) controls access by
-  address range, but per machine or person, from a server, with no
-  containers.
-- [Flannel](https://github.com/flannel-io/flannel) outside Kubernetes
-  needs etcd, and
-  [Docker's overlay networks](https://docs.docker.com/engine/network/drivers/overlay/)
-  need a swarm. Neither has policy.
-- Netmaker, NetBird, Tailscale and Nebula build WireGuard meshes with
-  access lists, managed by a control plane. Containers join through a
-  routing peer, so identity is per stack.
-- [Nomad](https://developer.hashicorp.com/nomad/docs/networking) keeps a
-  group's namespace in a placeholder container, as Kubernetes does for a
-  pod.
-
-wlnet takes Uncloud's address plan, with an IPv6 `/64` per machine
-instead of an IPv4 `/24`, innernet's address ranges as access-control
-primitives, the holder namespace of Kubernetes and Nomad, and Calico's
-point-to-point veths with a link-local next hop.
