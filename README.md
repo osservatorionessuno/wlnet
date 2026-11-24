@@ -1,19 +1,72 @@
 # wlnet
 
-wlnet gives each workload on a few Linux machines its own IPv6 address,
-which nothing else can send from, and lets through only the connections
-you declare. It works for Docker, rootless containers and plain
-processes, with no control server, database or protocol between
-machines. The network is compiled from files kept in git, and each
-machine applies its own part. A small watcher on each machine keeps its
-table as compiled; stopping it breaks nothing except drift repair.
+wlnet gives the workloads on a few Linux machines a private IPv6 network.
+Every workload gets its own address that nothing else can send from, and
+only the connections you declare get through. It works for containers
+(Docker, rootless Podman) and plain services, with no orchestrator or
+control plane. The network is declared in files kept in git and compiled
+into plain configuration that each machine applies.
 
-The overlay is IPv6 only, with a private prefix; workloads reach the
-internet as they already do. It runs over WireGuard or over plain
-routing on a network you trust, and checks each flow on both ends. A
-pure compiler turns declarations and facts into a plan per machine,
-rendered to files that `wlnet apply` loads with `ip`, `nft` and `wg`.
-[Architecture](docs/architecture.md) explains how it is built and why.
+## What you get
+
+- **An address and a name per workload**, known from the declarations
+  before anything is installed (`wlnet hosts`), the names in a generated
+  hosts file.
+- **Source addresses you can trust.** Each machine drops what its
+  workloads send from an address that is not theirs.
+- **Policy as a list of flows**, checked by the sending machine and again
+  by the receiving one. Anything not declared is refused.
+- **WireGuard or plain routing** between machines, including over a
+  WireGuard mesh you already run.
+- **No server or protocol between machines.** A small watcher on each
+  machine puts the network back when something removes it.
+
+## What it is not
+
+It is not an orchestrator: it does not start, place or restart
+workloads. It is not a way to the internet, which workloads reach as they
+already do. The overlay is IPv6 only, so applications must listen and
+connect over IPv6.
+
+## Example
+
+The declarations for the whole network:
+
+```yaml
+overlay: { prefix: "fdca:cf60:e073::/48", domain: wln }
+transport: { mode: wireguard }
+policy: { mode: enforce }
+
+nodes:
+  node1: { index: 1 }
+  node2: { index: 2 }
+
+workloads:
+  site:   { node: node1, kind: netns, user: deploy,  # rootless Podman
+            ports: { http: 3000 } }
+  db:     { node: node2, kind: netns,                # Docker
+            netns_from: "docker:db-holder", ports: { sql: 5432 } }
+  backup: { node: node2, kind: netns }               # a systemd service
+
+flows:
+  - { from: site, to: [db:sql] }
+  - { from: backup, to: [db:sql] }
+```
+
+Each machine reports its underlay address, WireGuard key and workload
+uids with `wlnet facts`. Merge those into `facts.yml`, then on each
+machine:
+
+```
+wlnet compile -d decl.yml -f facts.yml -n node2 -o /   # writes /etc/wlnet
+systemctl start wlnet                                   # runs wlnet apply up
+```
+
+Now `site` and `backup` can reach `db` on port 5432, and nothing else
+can. The Podman container joins with
+`--network ns:/run/wlnet/netns/wln-node1.site`, the database with
+`--network container:db-holder`, and the service with
+`NetworkNamespacePath=/run/netns/wln-node2.backup`.
 
 ## Status
 
@@ -36,6 +89,26 @@ Known limits:
 Planned next: an egress filter that closes the `CAP_NET_RAW` gap, an
 optional nftables flowtable, and `.deb` and `.rpm` packages.
 
+## Install
+
+Each machine needs nftables, iproute2 and, for WireGuard,
+wireguard-tools. Build with Go 1.26 or later:
+
+```
+go build -o wlnet ./cmd/wlnet
+install -m 0755 wlnet /usr/bin/wlnet
+install -m 0644 dist/systemd/*.service /etc/systemd/system/
+systemctl enable wlnet.service wlnet-watch.service
+```
+
+Your deployment tool places the compiled files under `/etc/wlnet`, and
+`systemctl reload wlnet` applies them.
+
+## Documentation
+
+- [Architecture](docs/architecture.md): how it is built, the reasons
+  behind the main decisions, and every key, command and name.
+
 ## Development
 
 ```
@@ -53,30 +126,6 @@ for each transport and checks reachability, forged sources, flows and
 repairs. Run as root with Docker (`sudo make e2e`), it also adopts real
 containers. `lab/adversarial.sh` tries each way a local principal could
 send from an address it does not own.
-
-The lab needs iproute2, util-linux, wireguard-tools, nftables, tcpdump,
-unprivileged user namespaces and, for `e2e.sh`, a subordinate uid and
-gid range for your user. `bench.sh` also needs iperf3 and netperf.
-
-To compile the lab's declarations without a lab:
-
-```
-go build -o bin/wlnet ./cmd/wlnet
-bin/wlnet compile -d testdata/lab/decl.yml -f testdata/lab/facts.yml -n n1 -plan
-bin/wlnet hosts -d testdata/lab/decl.yml -json
-```
-
-On a machine, the binary goes in `/usr/bin/wlnet`, the units from
-`dist/systemd/` in `/etc/systemd/system/`, and the compiled files in
-`/etc/wlnet`:
-
-```
-wlnet facts -d decl.yml -n n1 -genkey   # this machine's facts
-wlnet apply up                          # filter, links, namespaces, addresses, routes
-wlnet apply down                        # remove what the overlay owns
-wlnet watch                             # re-apply when the table is lost or edited
-wlnet check                             # what apply cannot see
-```
 
 ## License
 
