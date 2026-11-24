@@ -19,7 +19,7 @@ lint:
 	golangci-lint run ./...
 
 shellcheck:
-	shellcheck -S warning lab/*.sh
+	shellcheck -S warning lab/*.sh vmtest/*.sh
 
 # gotestsum when installed (JUnit report), plain go test otherwise.
 test:
