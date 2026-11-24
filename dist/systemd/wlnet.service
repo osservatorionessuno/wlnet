@@ -1,0 +1,17 @@
+# Shipped with the wlnet binary (a package, or copied by hand with it to
+# /usr/bin/wlnet). The compiled files it applies are in /etc/wlnet.
+[Unit]
+Description=wlnet: identity filter, links, addresses, routes
+# WireGuard endpoints and routed-mode next hops are on the underlay.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/wlnet apply up
+ExecReload=/usr/bin/wlnet apply up
+ExecStop=/usr/bin/wlnet apply down
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,12 @@
+# Shipped with the wlnet binary, next to wlnet.service.
+[Unit]
+Description=wlnet: keep the node as planned (a lost or edited table, a failed apply, an adopted container, a rootless user's Podman)
+After=wlnet.service docker.service
+Wants=wlnet.service
+
+[Service]
+ExecStart=/usr/bin/wlnet watch
+Restart=always
+
+[Install]
+WantedBy=multi-user.target

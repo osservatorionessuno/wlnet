@@ -42,9 +42,9 @@ never leaves the machine.
 
 `wlnet compile` turns declarations and facts into one machine's files: a
 plan (`plan.json`), an nftables table, a WireGuard peer list, route
-batches, a hosts fragment and two systemd units. It is a pure function,
-so a diff of the compiled output is a review of the change. Copying the
-files to machines is the job of whatever deploy tool you already use.
+batches and a hosts fragment. It is a pure function, so a diff of the
+compiled output is a review of the change. Copying the files to machines
+is the job of whatever deploy tool you already use.
 
 On each machine, `wlnet apply up` makes the kernel match the files.
 `wlnet watch` runs all the time and keeps it that way between deploys.
@@ -340,14 +340,12 @@ private key if it is missing, and writes nothing else.
 `/etc/wlnet` holds `plan.json`, the ruleset `wlnet.nft`,
 `wireguard.conf`, the route batches, the hosts fragment `hosts`,
 `provider-routes.txt` in routed mode, and `wireguard.key`, which never
-leaves the machine. `compile` also writes `wlnet.service` and
-`wlnet-watch.service` for `/etc/systemd/system`, which run the binary
-from `/usr/local/bin/wlnet`. Namespaces are at
-`/run/netns/wln-<node>.<workload>`. The interfaces are `wln0`, `wlnwg`
-and the host veth ends `wlnv<8 hex digits>`. Routes and rules carry
-route protocol 47, a `process` workload's routing uses table and rule
-preference 4700+*n*, and the firewall is `table inet wlnet` on the host
-and `table inet wlnet_ns` in each namespace.
+leaves the machine. Namespaces are at `/run/netns/wln-<node>.<workload>`.
+The interfaces are `wln0`, `wlnwg` and the host veth ends
+`wlnv<8 hex digits>`. Routes and rules carry route protocol 47, a `process`
+workload's routing uses table and rule preference 4700+*n*, and the
+firewall is `table inet wlnet` on the host and `table inet wlnet_ns` in
+each namespace.
 
 ## Related projects
 

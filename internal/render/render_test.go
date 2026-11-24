@@ -78,10 +78,9 @@ const (
 func TestModes(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n1")
 	for path, mode := range map[string]uint32{
-		"etc/wlnet/plan.json":              0o644,
-		"etc/wlnet/wireguard.conf":         0o600,
-		"etc/wlnet/wlnet.nft":              0o644,
-		"etc/systemd/system/wlnet.service": 0o644,
+		"etc/wlnet/plan.json":      0o644,
+		"etc/wlnet/wireguard.conf": 0o600,
+		"etc/wlnet/wlnet.nft":      0o644,
 	} {
 		if files[path].Mode != mode {
 			t.Errorf("%s: mode %o, want %o", path, files[path].Mode, mode)
@@ -89,7 +88,7 @@ func TestModes(t *testing.T) {
 	}
 }
 
-func TestPlanAndUnits(t *testing.T) {
+func TestPlan(t *testing.T) {
 	files := renderLab(t, decl.ModeWireGuard, "n1")
 	var p plan.Plan
 	if err := json.Unmarshal(files["etc/wlnet/plan.json"].Data, &p); err != nil {
@@ -98,10 +97,13 @@ func TestPlanAndUnits(t *testing.T) {
 	if p.Version != plan.Version || p.Node != "n1" {
 		t.Fatalf("plan.json: version %d, node %q", p.Version, p.Node)
 	}
-	contains(t, files, "etc/systemd/system/wlnet.service",
-		"ExecStart=/usr/local/bin/wlnet apply up", "ExecStop=/usr/local/bin/wlnet apply down")
-	// On every node: it also restores a lost table, not only holders.
-	contains(t, files, "etc/systemd/system/wlnet-watch.service", "ExecStart=/usr/local/bin/wlnet watch")
+	// Rendered output is configuration only; the units ship with the
+	// binary in dist/systemd.
+	for path := range files {
+		if strings.HasPrefix(path, "etc/systemd/") {
+			t.Errorf("%s rendered: units ship with the binary", path)
+		}
+	}
 }
 
 func TestWireGuardFiles(t *testing.T) {
@@ -183,7 +185,6 @@ func TestAdoptedNamespaceFiles(t *testing.T) {
 	contains(t, files, "etc/wlnet/routes-db.batch", "# db (namespace)\nroute replace fdca:cf60:e073:2:")
 	lacks(t, files, "etc/wlnet/routes.batch", "# db")
 	contains(t, files, "etc/wlnet/wlnet.nft", `comment "db"`)
-	contains(t, files, "etc/systemd/system/wlnet-watch.service", "Restart=always")
 }
 
 func TestNamespaceFiles(t *testing.T) {

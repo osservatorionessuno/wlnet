@@ -32,8 +32,8 @@ Known limits:
   guarantees than those with a namespace of their own.
 - Renaming a workload changes its address.
 
-Planned next: an egress filter that closes the `CAP_NET_RAW` gap, and a
-choice of init integration (systemd, OpenRC or none) at compile time.
+Planned next: an egress filter that closes the `CAP_NET_RAW` gap, and
+`.deb` and `.rpm` packages.
 
 ## Development
 
@@ -65,9 +65,9 @@ bin/wlnet compile -d testdata/lab/decl.yml -f testdata/lab/facts.yml -n n1 -plan
 bin/wlnet hosts -d testdata/lab/decl.yml -json
 ```
 
-On a machine, the binary goes in `/usr/local/bin/wlnet`, where the
-compiled systemd units expect it, the units in `/etc/systemd/system/`,
-and the other compiled files in `/etc/wlnet`:
+On a machine, the binary goes in `/usr/bin/wlnet`, the units from
+`dist/systemd/` in `/etc/systemd/system/`, and the compiled files in
+`/etc/wlnet`:
 
 ```
 wlnet facts -d decl.yml -n n1 -genkey   # this machine's facts
