@@ -30,9 +30,10 @@ const (
 type Kind string
 
 const (
-	KindProcess Kind = "process" // address on wln0, bound to a user: plain processes, rootless containers (pasta)
-	// KindNetns: its own network namespace at /run/netns/wln-<node>.<workload>,
-	// created by apply and joined by path (podman --network ns:…, systemd
+	// KindProcess is an address on wln0 bound to a user's processes.
+	KindProcess Kind = "process"
+	// KindNetns is a network namespace at /run/netns/wln-<node>.<workload>,
+	// created by apply and joined by path (podman --network ns:, systemd
 	// NetworkNamespacePath=), or adopted from a container (NetnsFrom).
 	KindNetns Kind = "netns"
 )
@@ -146,10 +147,9 @@ type Workload struct {
 	Node NodeSelector `yaml:"node"`
 	Kind Kind         `yaml:"kind"`
 	User string       `yaml:"user"` // process: the identity the address is bound to
-	// Source (process only): "bound" when something else makes the workload's
-	// connections leave from its ULA (pasta --outbound, the application's own
-	// bind setting), so it needs no per-user routing rule. Unset: the overlay
-	// adds one.
+	// Source (process only): "bound" when the application makes its
+	// connections leave from its ULA itself (its own bind setting), so it
+	// needs no per-user routing rule. Unset: the overlay adds one.
 	Source Source          `yaml:"source"`
 	Ports  map[string]Port `yaml:"ports"`
 	// Address pins the workload's overlay address inside its node's /64.
@@ -252,11 +252,12 @@ type NodeFacts struct {
 	// LinkMTU is transport.link's MTU on this node; 0 = 1420, as wg-quick.
 	LinkMTU int `yaml:"link_mtu"`
 
-	// Routed mode only. An IPv6 route needs an IPv6 next hop, so the underlay
-	// segment must carry IPv6 (a link-local address is enough between nodes on
-	// one segment). Underlay6 is this node's IPv6 address there with its
-	// on-link prefix, e.g. fd00:a::11/64 or fe80::11/64; Gateway6 the
-	// segment's router, which must carry routes for off-link nodes' /64s.
+	// Routed mode only. An IPv6 route needs an IPv6 next hop, so the
+	// underlay segment must carry global or unique-local IPv6 (link-local
+	// cannot tell whether two nodes share a segment). Underlay6 is this
+	// node's address there with its on-link prefix, e.g. fd00:a::11/64.
+	// Gateway6 is the segment's router, possibly link-local, which must
+	// route off-link nodes' /64s.
 	Underlay6 netip.Prefix `yaml:"underlay6"`
 	Gateway6  netip.Addr   `yaml:"gateway6"`
 

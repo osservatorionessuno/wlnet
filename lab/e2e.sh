@@ -279,8 +279,8 @@ run_transport() {
   wait_listen n3 1003 tcp 6379; wait_listen n3 1003 udp 9121
   wait_listen n2 ns:wln-n2.agent tcp 9100; wait_listen n3 ns:wln-n3.agent tcp 9100
 
-  # app's source is bound (e.g. pasta --outbound in production); here the
-  # probe binds it.
+  # app is declared with source: bound, so the probe binds app's address as
+  # the application would.
   local desc node who proto dst port want got src ok_n=0 wrong=()
   while read -r desc node who proto dst port want; do
     src=""; [[ $who == 1002 ]] && src="$app"

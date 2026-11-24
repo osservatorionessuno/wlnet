@@ -159,7 +159,7 @@ overlay_addr() { awk -v n="$3.wln" '$2 == n { print $1 }' "$1/$2/n1/etc/wlnet/ho
 # workload users cannot read files under the developer's home directory.
 #   listen tcp|udp ADDR PORT   tcp: accept and close; udp: echo
 #   probe  tcp|udp ADDR PORT [SRC]   exit 0 if reached (tcp: connected; udp: echo
-#                              back); SRC binds the source, as pasta --outbound does
+#                              back); SRC binds the source, as an application binding its ULA does
 PROBE_PY='
 import socket, sys
 cmd, proto, addr, port = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])

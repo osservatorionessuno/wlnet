@@ -23,7 +23,7 @@ wlnet is experimental, and its formats and commands may change.
 Everything described here is covered by the unit tests, which run in CI,
 and by the local suites under [Development](#development): both
 transports, the identity filter, policy, every workload kind and the
-watcher, except rootless containers through pasta.
+watcher.
 
 Known limits:
 

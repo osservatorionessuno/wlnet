@@ -117,7 +117,7 @@ for them and could forge their addresses.
 |---|---|---|
 | identity rests on | the host end of the veth | the uid that created the socket |
 | outgoing source | the namespace's only overlay route | a per-user routing rule, or the app binds it |
-| traffic | forwarded | local; rootless containers through pasta |
+| traffic | forwarded | local |
 
 A `netns` workload's identity is the interface its packets arrive on,
 which the compiler names. Anti-spoofing is a static rule needing no
@@ -127,12 +127,10 @@ ports stay the runtime's. There is no bridge, so even traffic between two
 workloads on one machine crosses the host's policy.
 
 A `process` workload is for what must share the host's network, such as
-a reverse proxy on a public address, or a rootless container, whose
-pasta re-originates its connections as the user's own sockets. Its
-identity is weaker, because on the same machine it rests on the uid
-rather than the address. An application that binds its address itself
-(pasta does, with `--outbound`) can declare `source: bound` and skip the
-routing rule.
+a reverse proxy on a public address. Its identity is weaker, because on
+the same machine it rests on the uid rather than the address. An
+application that binds its address itself can declare `source: bound` and
+skip the routing rule.
 
 ### Docker needs a holder
 
