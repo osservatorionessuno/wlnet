@@ -226,3 +226,14 @@ func TestNotAKey(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestTransportLinkRefused(t *testing.T) {
+	// wlnet's own link is never the transport link, so it is refused
+	// before its key is reported as the link's.
+	x, _ := discoverer(t)
+	d := lab(t)
+	d.Transport.Link = "wlnwg"
+	if _, err := x.Discover(d, "n1"); err == nil || !strings.Contains(err.Error(), "starts with wln") {
+		t.Fatalf("got %v", err)
+	}
+}

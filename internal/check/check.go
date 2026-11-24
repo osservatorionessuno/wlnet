@@ -71,6 +71,7 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 		c.forwarding()
 	}
 	c.holders()
+	c.joinShared()
 	c.listeners()
 	c.networkd()
 	c.firewalls()
@@ -82,8 +83,9 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 // active.
 func (c *checker) applied() {
 	if c.a.Withdrawn() {
-		c.warn("withdrawn: wlnet watch took the overlay off this node because something kept undoing table inet %s "+
-			"(its journal says what); it is put back when that stops", plan.Table)
+		c.warn("withdrawn: wlnet watch took the overlay off this node rather than leave it without its filter: "+
+			"something kept undoing table inet %s, or the plan does not load (its journal says which); "+
+			"it is put back when that clears", plan.Table)
 	}
 	if why := c.a.Failed(); why != "" {
 		c.warn("apply up incomplete, wlnet watch retrying: %s", why)
@@ -99,11 +101,11 @@ func (c *checker) ruleset() {
 		c.warn("ruleset: table inet %s not loaded: run wlnet apply up", plan.Table)
 		return
 	}
-	want, err := os.ReadFile(filepath.Join(c.a.StateDir, "ruleset.sha256"))
+	want, err := c.a.RecordedRuleset()
 	switch {
 	case err != nil:
 		c.warn("ruleset: loaded, but not by wlnet apply up (no record): run it")
-	case got != strings.TrimSpace(string(want)):
+	case got != want:
 		c.warn("ruleset: the table differs from what apply loaded (rules or set elements changed): run wlnet apply up")
 	default:
 		c.ok("ruleset: as loaded by apply (rules and set elements)")
@@ -138,43 +140,71 @@ var (
 	SystemdDir = "/run/systemd/system"
 )
 
+// joinShared checks that JoinDir is on a shared mount. Rootless
+// namespaces are published there for Podman pause processes started
+// earlier, which only mount propagation reaches; systemd makes /run shared.
+func (c *checker) joinShared() {
+	if !slices.ContainsFunc(c.p.Namespaces, func(n plan.Namespace) bool { return n.OwnerUID != 0 }) {
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(c.a.Proc, "self/mountinfo"))
+	if err != nil {
+		c.warn("mounts: %v", err)
+		return
+	}
+	// JoinDir's mount is the longest mount point it is under.
+	at, shared := "", false
+	for _, line := range strings.Split(string(b), "\n") {
+		f := strings.Fields(line)
+		sep := slices.Index(f, "-") // ends mountinfo's optional fields, which start at the 7th
+		if sep < 6 {
+			continue
+		}
+		mp := f[4]
+		if (c.a.JoinDir == mp || strings.HasPrefix(c.a.JoinDir, strings.TrimSuffix(mp, "/")+"/")) && len(mp) >= len(at) {
+			at = mp
+			shared = slices.ContainsFunc(f[6:sep], func(o string) bool { return strings.HasPrefix(o, "shared:") })
+		}
+	}
+	if shared {
+		c.ok("mount %s is shared: rootless containers join their namespaces under %s", at, c.a.JoinDir)
+	} else {
+		c.warn("mount %s is not shared: rootless containers whose Podman started before wlnet published their "+
+			"namespaces under %s cannot join them (on systemd hosts it is shared)", at, c.a.JoinDir)
+	}
+}
+
+// planned reports a namespace wlnet creates, as apply up sees it (Stand).
+func (c *checker) planned(n plan.Namespace) {
+	s := c.a.Stand(n)
+	defer s.Close()
+	switch {
+	case s.Do == apply.Create && s.Note == "":
+		c.warn("%s: no namespace: the next apply up creates it (the watcher's, or run wlnet apply up)", n.Workload)
+	case s.Do == apply.Create:
+		c.warn("%s: %s by the next apply up (the watcher's, or run wlnet apply up)", n.Workload, s.Note)
+	case s.Do != apply.Wired:
+		c.warn("%s: %s", n.Workload, s.Note)
+	case n.OwnerUID != 0:
+		c.ok("%s: in user %s's Podman user namespace", n.Workload, n.Owner)
+	}
+	if id := apply.NamespaceID(filepath.Join(c.a.NetnsDir, n.Name)); s.Publishes(n) && id != (apply.NSID{}) &&
+		apply.NamespaceID(c.a.JoinPath(n.Name)) != id {
+		c.warn("%s: its namespace is not at %s, where user %s's containers join it: run wlnet apply up",
+			n.Workload, c.a.JoinPath(n.Name), n.Owner)
+	}
+	// On systemd hosts, logging out without lingering removes
+	// /run/user/<uid>, which apply finds the user namespace by.
+	if n.OwnerUID != 0 && apply.Exists(SystemdDir) && !apply.Exists(filepath.Join(LingerDir, n.Owner)) {
+		c.warn("%s: user %s does not linger (loginctl enable-linger %s): when they log out, "+
+			"their Podman user namespace can no longer be found", n.Workload, n.Owner, n.Owner)
+	}
+}
+
 func (c *checker) holders() {
 	for _, n := range c.p.Namespaces {
-		if n.OwnerUID != 0 {
-			userns, current, why := c.a.Owned(n)
-			switch {
-			case userns == nil:
-				// As apply up decides: kept as it is while a process is in it.
-				if pid := c.a.InUse(n.Name); pid != "" {
-					c.warn("%s: %s: its namespace is kept as it is while process %s is in it, "+
-						"but new containers cannot join it", n.Workload, why, pid)
-				} else {
-					c.warn("%s: %s: it waits, not on the overlay", n.Workload, why)
-				}
-			case !current:
-				if pid := c.a.InUse(n.Name); pid != "" {
-					c.warn("%s: its namespace is not in user %s's current Podman user namespace, and process %s "+
-						"is still in it: %s waits until that process ends, and new containers cannot join until then",
-						n.Workload, n.Owner, pid, n.Workload)
-				} else {
-					c.warn("%s: its namespace is not in user %s's current Podman user namespace: "+
-						"the watcher re-creates it, or run wlnet apply up", n.Workload, n.Owner)
-				}
-			default:
-				c.ok("%s: in user %s's Podman user namespace", n.Workload, n.Owner)
-			}
-			if userns != nil {
-				_ = userns.Close()
-			}
-			// On systemd hosts, without lingering, logging out removes
-			// /run/user/<uid>, and with it what apply finds the user
-			// namespace by. Elsewhere, lingering means nothing.
-			if apply.Exists(SystemdDir) && !apply.Exists(filepath.Join(LingerDir, n.Owner)) {
-				c.warn("%s: user %s does not linger (loginctl enable-linger %s): when they log out, "+
-					"their Podman user namespace can no longer be found", n.Workload, n.Owner, n.Owner)
-			}
-		}
 		if n.Runtime == "" {
+			c.planned(n)
 			continue
 		}
 		pid := c.a.HolderPID(n)

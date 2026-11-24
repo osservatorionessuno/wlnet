@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The overlay on real distributions: deployed the way an operator would,
-# then checked for what the lab cannot show: the distributions' own
+# wlnet on real distributions, deployed the way an operator would and
+# checked against what the lab cannot show: the distributions' own
 # firewalls, container runtimes, network managers and service managers.
 #
 #   vmtest/run.sh [wireguard|routed]       (default: wireguard)
@@ -25,8 +25,10 @@
 #     bridge forging a source) with bridge filtering off;
 #   - rootless Podman: Quadlet's Network=ns:, pasta attached (and where its
 #     process lives), podman system migrate and how long the watcher takes;
-#   - each machine's network manager reapplying the underlay interface: do
-#     the overlay's routes and rules survive?
+#   - each machine's network manager reapplying the underlay interface
+#     (systemd-networkd with and without the setting docs/operations.md
+#     gives), and the underlay link going down and up: the overlay's routes
+#     and rules kept, or put back by the watcher.
 # The first firewall round is expected to fail where a firewall drops
 # overlay traffic: its failures are findings.
 set -uo pipefail
@@ -160,14 +162,14 @@ for n in "${NODES[@]}"; do
     && pass "$n: applied" || fail "$n: apply: $(on "$n" journalctl -u wlnet.service -n 5 --no-pager -o cat)"
 done
 on "$F" sh -c 'podman rm -f rootful >/dev/null 2>&1; podman run -d --name rootful --network "ns:/run/netns/wln-$1.rootful-$1" '"$IMG"' httpd -f -p "[::]:8080" >/dev/null' sh "$F" \
-  && pass "$F: rootful Podman accepts --network ns: for a namespace the overlay created" || fail "$F: rootful podman run --network ns:"
+  && pass "$F: rootful Podman accepts --network ns: for a namespace wlnet created" || fail "$F: rootful podman run --network ns:"
 U="$(on "$F" id -u poduser)"
 asuser() { on "$F" runuser -u poduser -- env XDG_RUNTIME_DIR="/run/user/$U" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$U/bus" "$@"; }
 on "$F" sh -c 'd=/home/poduser/.config/containers/systemd; mkdir -p "$d" && cat >"$d/pod.container" <<EOF
 [Container]
 Image='"$IMG"'
 Exec=httpd -f -p [::]:8080
-Network=ns:/run/netns/wln-$1.pod-$1
+Network=ns:/run/wlnet/netns/wln-$1.pod-$1
 [Service]
 Restart=on-failure
 RestartSec=5
@@ -355,7 +357,7 @@ info "without the namespace's filter: $r1; with it: $r2"
 section "rootless Podman: pasta, podman system migrate"
 # pasta attached as the user; its process's namespace inspected as root.
 pause="$(on "$F" cat "/run/user/$U/libpod/tmp/pause.pid")"
-on "$F" sh -c 'runuser -u poduser -- setsid pasta -q --config-net --userns "/proc/$1/ns/user" --netns "/run/netns/wln-$2.pod-$2" </dev/null >/dev/null 2>&1 &' sh "$pause" "$F"
+on "$F" sh -c 'runuser -u poduser -- setsid pasta -q --config-net --userns "/proc/$1/ns/user" --netns "/run/wlnet/netns/wln-$2.pod-$2" </dev/null >/dev/null 2>&1 &' sh "$pause" "$F"
 sleep 2
 ppid="$(on "$F" pgrep -u poduser -f '^pasta ' | head -1)"   # its binary may be pasta.avx2
 if [[ -n $ppid ]]; then
@@ -386,23 +388,59 @@ asuser systemctl --user restart pod.service || true
 sleep 2
 check_flow "svc-$D->pod-$F after the migrate (the unit restarted)" "$D" "ns:wln-$D.svc-$D" "pod-$F" 8080 allow
 
-section "network managers reapplying the underlay interface"
+section "network managers and the underlay link: the overlay's routing"
 counts() { on "$1" sh -c 'echo "routes $(ip -6 route show table all proto 47 | wc -l), rules $(ip -6 rule show | grep -cE "proto (47|wlnet)")"'; }
 reapply() {  # reapply NODE: the network manager reconfigures the underlay interface; prints its name
   on "$1" sh -c 'if systemctl is-active -q NetworkManager; then nmcli device reapply "$1" >/dev/null && echo NetworkManager;
     elif systemctl is-active -q systemd-networkd; then networkctl reconfigure "$1" && echo systemd-networkd; else echo none; fi' sh "${IFACE[$1]}"
 }
+settled() {  # settled NODE WANT: up to 10 s for the counts to be WANT again; prints them
+  local got
+  for _ in $(seq 20); do got="$(counts "$1")"; [[ $got == "$2" ]] && break; sleep 0.5; done
+  echo "$got"
+}
+# mark NODE prints a journal cursor for the watcher; repairs NODE CURSOR
+# counts its routing repairs after that cursor.
+mark() { on "$1" journalctl -u wlnet-watch -n 0 --show-cursor -o cat --no-pager | sed -n 's/^-- cursor: //p'; }
+repairs() { on "$1" journalctl -u wlnet-watch --after-cursor="$2" -o cat --no-pager | grep -c "routes and rules not what apply left"; }
 for n in "${NODES[@]}"; do
-  # As configured by the docs (the networkd setting on): everything kept.
-  before="$(counts "$n")"; mgr="$(reapply "$n")"; sleep 3; after="$(counts "$n")"
-  if [[ $before == "$after" ]]; then pass "$n: $mgr reapplied ${IFACE[$n]}: $after, all kept"
-  else fail "$n: $mgr reapplied ${IFACE[$n]}: before $before, after $after"; on "$n" systemctl reload wlnet.service; fi
-  [[ $mgr == systemd-networkd ]] || continue
-  # Without the setting: what networkd takes (reported), then put back.
-  networkd_keep "$n" 0
-  before="$(counts "$n")"; reapply "$n" >/dev/null; sleep 3; after="$(counts "$n")"
-  info "$n: without the setting, systemd-networkd reapplying ${IFACE[$n]}: before $before, after $after"
-  networkd_keep "$n" 1
+  # Configured as the docs say, the manager leaves everything alone and the
+  # watcher has nothing to repair.
+  before="$(counts "$n")"; c="$(mark "$n")"; mgr="$(reapply "$n")"; sleep 3
+  after="$(counts "$n")"; r="$(repairs "$n" "$c")"
+  if [[ $before == "$after" && $r == 0 ]]; then pass "$n: $mgr reapplied ${IFACE[$n]}: $after, nothing taken"
+  else fail "$n: $mgr reapplied ${IFACE[$n]}: before $before, after $after, $r repair(s) by the watcher"; on "$n" systemctl reload wlnet.service; fi
+
+  # Without the setting, networkd removes the overlay's routes on the
+  # underlay (routed: those to the other machines) and its rules, and the
+  # watcher must put them back.
+  if [[ $mgr == systemd-networkd ]]; then
+    if [[ $MODE == routed || $before != *"rules 0" ]]; then
+      networkd_keep "$n" 0
+      before="$(counts "$n")"; c="$(mark "$n")"; reapply "$n" >/dev/null
+      after="$(settled "$n" "$before")"; r="$(repairs "$n" "$c")"
+      if [[ $before == "$after" && $r -ge 1 ]]; then pass "$n: without the setting, systemd-networkd took the overlay's routing; the watcher put it back ($r repair(s)): $after"
+      else fail "$n: without the setting: before $before, after $after, $r repair(s) by the watcher"; on "$n" systemctl reload wlnet.service; fi
+      networkd_keep "$n" 1
+    else
+      info "$n: without the setting, systemd-networkd would take nothing here (no routes on ${IFACE[$n]}, no rules)"
+    fi
+  fi
+
+  # The underlay link going down and up. Routed: the kernel drops the routes
+  # through it, and once it is up with its address again the waker has the
+  # failed apply retried within seconds, where the retry backoff alone would
+  # take 10 s or more. WireGuard: the overlay has nothing on the link.
+  before="$(counts "$n")"; c="$(mark "$n")"
+  on "$n" ip link set "${IFACE[$n]}" down; sleep 2
+  during="$(counts "$n")"
+  on "$n" ip link set "${IFACE[$n]}" up; t0=$SECONDS
+  after="$(settled "$n" "$before")"; took=$((SECONDS - t0)); r="$(repairs "$n" "$c")"
+  if [[ $MODE == routed ]]; then
+    if [[ $during != "$before" && $after == "$before" && $took -le 5 ]]; then pass "$n: ${IFACE[$n]} down: $during; up again: $after within $took s"
+    else fail "$n: ${IFACE[$n]} down and up: before $before, while down $during, after $after, $took s after up"; on "$n" systemctl reload wlnet.service; fi
+  elif [[ $during == "$before" && $after == "$before" && $r == 0 ]]; then pass "$n: ${IFACE[$n]} down and up: $after, nothing taken"
+  else fail "$n: ${IFACE[$n]} down and up: before $before, while down $during, after $after, $r repair(s)"; on "$n" systemctl reload wlnet.service; fi
 done
 
 echo

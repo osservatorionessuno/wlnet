@@ -2,12 +2,14 @@ package apply
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -31,6 +33,71 @@ type fake struct {
 	seq         map[string][]string // outputs for successive calls, before out
 	netns, proc string
 	hook        func(call string) // called before each command, outside the lock
+	// routes and rules are the overlay's as the kernel would hold them
+	// after the batches and flushes apply runs. ip -j route/rule show
+	// answers from them unless out says otherwise.
+	routes, rules map[string]map[string]any
+	mounts        []string // mount --bind targets, until unmounted
+}
+
+// kernel updates routes and rules as ip would, from a batch file's lines
+// and the flushes of protocol 47.
+func (f *fake) kernel(c string) {
+	switch {
+	case c == "ip -6 rule flush protocol 47":
+		f.rules = nil
+	case c == "ip -6 route flush table all proto 47":
+		f.routes = nil
+	case strings.HasPrefix(c, "ip -force -6 -batch "):
+		b, err := os.ReadFile(strings.TrimPrefix(c, "ip -force -6 -batch "))
+		if err != nil {
+			return
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			w := strings.Fields(line)
+			if len(w) < 3 {
+				continue
+			}
+			arg := func(k string) string {
+				if i := slices.Index(w, k); i >= 0 && i+1 < len(w) {
+					return w[i+1]
+				}
+				return ""
+			}
+			switch w[0] + " " + w[1] {
+			case "route replace":
+				r := map[string]any{"dst": strings.TrimSuffix(w[2], "/128"), "metric": 1024, "flags": []any{}}
+				for k, f := range map[string]string{"via": "gateway", "dev": "dev", "src": "prefsrc", "table": "table"} {
+					if v := arg(k); v != "" {
+						r[f] = v
+					}
+				}
+				if f.routes == nil {
+					f.routes = map[string]map[string]any{}
+				}
+				f.routes[fmt.Sprint(r["dst"], " ", r["table"])] = r
+			case "rule add":
+				lo, _, _ := strings.Cut(arg("uidrange"), "-")
+				uid, _ := strconv.Atoi(lo)
+				pref, _ := strconv.Atoi(arg("pref"))
+				r := map[string]any{"priority": pref, "src": "all", "uid_start": uid, "uid_end": uid,
+					"table": arg("lookup"), "protocol": "47"}
+				if f.rules == nil {
+					f.rules = map[string]map[string]any{}
+				}
+				f.rules[arg("lookup")] = r
+			}
+		}
+	}
+}
+
+func values(m map[string]map[string]any) string {
+	var l []map[string]any
+	for _, v := range m {
+		l = append(l, v)
+	}
+	b, _ := json.Marshal(l)
+	return string(b)
 }
 
 func (f *fake) Run(name string, args ...string) (string, error) {
@@ -49,6 +116,35 @@ func (f *fake) Run(name string, args ...string) (string, error) {
 	if q := f.seq[c]; len(q) > 0 {
 		f.seq[c] = q[1:]
 		return q[0], nil
+	}
+	f.kernel(c)
+	if _, set := f.out[c]; !set {
+		switch c {
+		case "ip -N -6 -j route show table all proto 47":
+			return values(f.routes), nil
+		case "ip -N -6 -j rule show":
+			return values(f.rules), nil
+		}
+	}
+	if len(args) == 3 && name == "mount" && args[0] == "--bind" {
+		_ = os.Remove(args[2])
+		_ = os.Link(args[1], args[2])
+		f.mounts = append(f.mounts, args[2])
+	}
+	if name == "umount" && len(args) == 2 && args[0] == "-l" {
+		i := slices.Index(f.mounts, args[1])
+		if i < 0 {
+			return "", errors.New("umount: not mounted")
+		}
+		f.mounts = slices.Delete(f.mounts, i, i+1)
+	}
+	if len(args) == 3 && name == "ip" && args[0] == "netns" && f.netns != "" {
+		switch args[1] {
+		case "del":
+			_ = os.Remove(filepath.Join(f.netns, args[2]))
+		case "add":
+			_ = os.WriteFile(filepath.Join(f.netns, args[2]), nil, 0o644)
+		}
 	}
 	if len(args) == 4 && name == "ip" && args[0] == "netns" && args[1] == "attach" && f.netns != "" {
 		dst := filepath.Join(f.netns, args[2])
@@ -135,7 +231,7 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	}}
 	var log bytes.Buffer
 	a := &Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
-		NetnsDir: filepath.Join(root, "run/netns"), Proc: proc, RunUser: filepath.Join(root, "run/user"), Run: run, Log: &log}
+		NetnsDir: filepath.Join(root, "run/netns"), JoinDir: filepath.Join(root, "join"), Proc: proc, RunUser: filepath.Join(root, "run/user"), Run: run, Log: &log}
 	run.netns, run.proc = a.NetnsDir, proc
 	if err := os.MkdirAll(a.NetnsDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -236,12 +332,12 @@ func TestCreatedNamespace(t *testing.T) {
 		"ip -6 addr replace fe80::1/64 dev wlnv673e8dc0 nodad",
 		"ip -n wln-n2.api -6 addr replace fdca:cf60:e073:2:673e:8dc0:9028:d2e2/128 dev wln0 nodad",
 		"ip -n wln-n2.api -6 route replace fdca:cf60:e073::/48 via fe80::1 dev wln0 src fdca:cf60:e073:2:673e:8dc0:9028:d2e2",
-		"ip netns exec wln-n2.api nft -f "+a.StateDir+"/netns/wln-n2.api.nft",
+		"ip netns exec wln-n2.api nft -f "+a.StateDir+"/filters/wln-n2.api.nft",
 		"ip -force -6 -batch "+a.Dir+"/routes.batch",
 	)
 	// Inside the namespace, its address is reachable only through wln0, not
 	// through a runtime's network it may also have.
-	nsf, err := os.ReadFile(filepath.Join(a.StateDir, "netns/wln-n2.api.nft"))
+	nsf, err := os.ReadFile(filepath.Join(a.StateDir, "filters/wln-n2.api.nft"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -262,6 +358,42 @@ func TestCreatedNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	run.lacks(t, "ip netns add wln-n2.api")
+	if a.namespacesChanged() {
+		t.Error("the watcher would re-apply with every namespace in place")
+	}
+
+	// The watcher notices a namespace deleted outside wlnet.
+	if err := os.Remove(filepath.Join(a.NetnsDir, "wln-n2.api")); err != nil {
+		t.Fatal(err)
+	}
+	if !a.namespacesChanged() {
+		t.Error("the watcher misses a namespace gone")
+	}
+
+	// When its name is gone but a process keeps it alive, the host end of
+	// its veth is removed before the namespace is created again.
+	run.fail = []string{"docker inspect"}
+	run.calls = nil
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.ordered(t, "ip link del wlnv673e8dc0", "ip netns add wln-n2.api")
+
+	// A leftover published path from when it was rootless, which cannot be
+	// removed, is a failure, but the plain namespace is still created.
+	if err := os.Remove(filepath.Join(a.NetnsDir, "wln-n2.api")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, a.JoinPath("wln-n2.api"), "")
+	if err := os.Chmod(a.JoinDir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(a.JoinDir, 0o755) }()
+	run.calls = nil
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "cannot remove") {
+		t.Errorf("want the leftover path's failure, got %v", err)
+	}
+	run.has(t, "ip netns add wln-n2.api")
 }
 
 func TestBadRouteCostsOnlyItself(t *testing.T) {
@@ -278,9 +410,9 @@ func TestBadRouteCostsOnlyItself(t *testing.T) {
 }
 
 func TestForeignUserTable(t *testing.T) {
-	// A per-user table already holds a route the overlay did not add:
-	// a rule would send that user's traffic through it. That workload gets
-	// no table and no rule, reported with what it means; the rest goes in.
+	// A per-user table already holds a route wlnet did not add, and a rule
+	// would send that user's traffic through it. That workload gets no
+	// table and no rule, with an explanation, and the rest goes in.
 	a, p, run, _ := setup(t, "n1", nil)
 	if len(p.UserRules) == 0 {
 		t.Fatal("the lab plan has no per-user rules on n1")
@@ -339,10 +471,18 @@ func TestOwnedNamespace(t *testing.T) {
 	owners := map[string]NSID{} // network namespace -> its user namespace
 	ownerUID := uid             // the owner of every user namespace
 	held := 0
-	defer func(o func(string) NSID, u func(*os.File) (int, error), h func(*os.File) (string, func(), error)) {
-		nsOwner, usernsOwner, hold = o, u, h
-	}(nsOwner, usernsOwner, hold)
-	nsOwner = func(path string) NSID { return owners[path] }
+	defer func(o func(string) NSID, u func(*os.File) (int, error), h func(*os.File) (string, func(), error), ns func(string) bool) {
+		nsOwner, usernsOwner, hold, isNamespace = o, u, h, ns
+	}(nsOwner, usernsOwner, hold, isNamespace)
+	writeFile(t, filepath.Join(a.Proc, "self/ns/user"), "")
+	host := NamespaceID(filepath.Join(a.Proc, "self/ns/user")) // the host's user namespace
+	nsOwner = func(path string) NSID {
+		if o, ok := owners[path]; ok {
+			return o
+		}
+		return host
+	}
+	isNamespace = func(path string) bool { return slices.Contains(run.mounts, path) }
 	usernsOwner = func(*os.File) (int, error) { return ownerUID, nil }
 	hold = func(*os.File) (string, func(), error) {
 		held++
@@ -399,13 +539,32 @@ func TestOwnedNamespace(t *testing.T) {
 	if a.Incomplete() != "" {
 		t.Errorf("incomplete %q after wiring pod", a.Incomplete())
 	}
+	// Published where the user's containers join it, outside /run/netns.
+	published := func() {
+		t.Helper()
+		if id := NamespaceID(podNS); id == (NSID{}) || NamespaceID(a.JoinPath(pod.Name)) != id {
+			t.Errorf("%s is not pod's namespace", a.JoinPath(pod.Name))
+		}
+	}
+	published()
+	run.has(t, "mount --bind "+podNS+" "+a.JoinPath(pod.Name))
 
 	// A namespace already in that user namespace is kept as is.
 	owners[podNS] = userns
 	up()
-	run.lacks(t, "ip netns attach", "ip netns del "+pod.Name)
-	if a.ownersChanged() {
+	run.lacks(t, "ip netns attach", "ip netns del "+pod.Name, "mount", "umount")
+	if a.namespacesChanged() {
 		t.Error("the watcher would re-apply with pod current")
+	}
+	// When pod is recorded as waiting but would no longer wait (the pause
+	// process is found again), the watcher re-applies.
+	writeFile(t, filepath.Join(a.StateDir, "incomplete"), "waiting: pod\n")
+	if !a.namespacesChanged() {
+		t.Error("the watcher misses pod able to stop waiting")
+	}
+	up()
+	if a.namespacesChanged() {
+		t.Error("the watcher would re-apply once pod is wired")
 	}
 
 	// A namespace with a process (a container) in it is never torn down,
@@ -433,7 +592,7 @@ func TestOwnedNamespace(t *testing.T) {
 	if !strings.Contains(log.String(), "process 777 is still in the old one") || a.Incomplete() != "waiting: pod" {
 		t.Errorf("notice %q, incomplete %q", log.String(), a.Incomplete())
 	}
-	if a.ownersChanged() {
+	if a.namespacesChanged() {
 		t.Error("the watcher would re-apply while a process holds the stale namespace")
 	}
 
@@ -442,14 +601,160 @@ func TestOwnedNamespace(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(a.Proc, "777")); err != nil {
 		t.Fatal(err)
 	}
-	if !a.ownersChanged() {
+	if !a.namespacesChanged() {
 		t.Error("the watcher misses a stale namespace now empty")
 	}
 	up()
-	run.ordered(t, "ip netns del "+pod.Name, "ip netns attach "+pod.Name+" 5002", "ip link add "+pod.Link)
+	run.ordered(t, "umount -l "+a.JoinPath(pod.Name), "ip netns del "+pod.Name, "ip netns attach "+pod.Name+" 5002",
+		"mount --bind "+podNS+" "+a.JoinPath(pod.Name), "ip link add "+pod.Link)
 	if a.Incomplete() != "" {
 		t.Errorf("incomplete %q after re-creating pod", a.Incomplete())
 	}
+	published()
+
+	// When its mount is gone but the file remains, the watcher notices and
+	// mounts over it in place, keeping the file, which pasta watches.
+	if _, err := run.Run("umount", "-l", a.JoinPath(pod.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(a.JoinPath(pod.Name)); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, a.JoinPath(pod.Name), "")
+	if !a.namespacesChanged() {
+		t.Error("the watcher misses pod's mount gone")
+	}
+	up()
+	run.lacks(t, "umount")
+	run.has(t, "mount --bind "+podNS+" "+a.JoinPath(pod.Name))
+	published()
+
+	// Anything else at the path, such as a directory, is replaced.
+	if _, err := run.Run("umount", "-l", a.JoinPath(pod.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(a.JoinPath(pod.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(a.JoinPath(pod.Name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	up()
+	published()
+
+	// The watcher notices a namespace unpublished (unmounted, removed).
+	run.calls = nil
+	if _, err := run.Run("umount", "-l", a.JoinPath(pod.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(a.JoinPath(pod.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if !a.namespacesChanged() {
+		t.Error("the watcher misses pod's published path gone")
+	}
+
+	// A namespace that cannot be published is a failure, retried as one.
+	// The rest is applied, and no empty file is left where the namespace
+	// should be.
+	run.fail = []string{"mount --bind"}
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "pod: not at "+a.JoinPath(pod.Name)) {
+		t.Errorf("want pod's publishing failed, got %v", err)
+	}
+	if Exists(a.JoinPath(pod.Name)) || !strings.Contains(a.Failed(), "pod: not at") {
+		t.Errorf("placeholder left, or no failure recorded (%q)", a.Failed())
+	}
+	run.has(t, "ip -force -6 -batch "+a.Dir+"/routes.batch")
+	run.fail = nil
+	up()
+	published()
+
+	// A mount that cannot be removed keeps the stale namespace and its name
+	// as they are, rather than re-creating the namespace under it.
+	if err := os.RemoveAll(filepath.Join(a.Proc, fmt.Sprint(5000+held))); err != nil { // the holder, gone
+		t.Fatal(err)
+	}
+	pausePID("4444")
+	run.fail = []string{"umount"}
+	run.mounts = append(run.mounts, a.JoinPath(pod.Name)) // stacked
+	if err := os.Chmod(filepath.Dir(a.JoinPath(pod.Name)), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	run.calls = nil
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "pod: kept as it is: cannot remove "+a.JoinPath(pod.Name)) {
+		t.Errorf("want pod kept, a failure: %v", err)
+	}
+	run.lacks(t, "ip netns del "+pod.Name, "ip netns attach")
+	// The failure is retried with backoff, not on every owners' check.
+	if !strings.Contains(a.Failed(), "cannot remove") {
+		t.Errorf("not recorded as a failure: %q", a.Incomplete())
+	}
+	if err := os.Chmod(filepath.Dir(a.JoinPath(pod.Name)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run.fail = nil
+
+	// A rootless workload made rootful is no longer published. Its
+	// namespace, still in the user's user namespace where they could enter
+	// it, is a failure while a process is in it, then is created again.
+	p.Namespaces[podIndex(p)].OwnerUID = 0
+	writeFile(t, filepath.Join(a.Proc, "888/ns/net"), "")
+	if err := os.Remove(podNS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(a.Proc, "888/ns/net"), podNS); err != nil {
+		t.Fatal(err)
+	}
+	owners[podNS] = userns
+	run.calls = nil
+	_, _, failed, err := a.namespaces(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if Exists(a.JoinPath(pod.Name)) {
+		t.Error("still published once rootful")
+	}
+	if failed == nil || !strings.Contains(failed.Error(), "and process 888 is in it: stop it") {
+		t.Errorf("want a failure naming process 888, got %v", failed)
+	}
+	run.lacks(t, "ip netns del "+pod.Name, "ip netns add "+pod.Name)
+	if err := os.RemoveAll(filepath.Join(a.Proc, "888")); err != nil {
+		t.Fatal(err)
+	}
+	run.calls = nil
+	if _, _, _, err := a.namespaces(p); err != nil {
+		t.Fatal(err)
+	}
+	run.ordered(t, "ip netns del "+pod.Name, "ip netns add "+pod.Name)
+	delete(owners, podNS)
+	p.Namespaces[podIndex(p)].OwnerUID = uid
+	owners[podNS] = NSID{} // the plain one: not the user's; created again for them
+	up()
+	published()
+
+	// A published path whose name was deleted outside wlnet is swept.
+	orphan := a.JoinPath(plan.NamespacePrefix + "n2.gone")
+	writeFile(t, orphan, "")
+	up()
+	if Exists(orphan) {
+		t.Error("an orphaned published path was kept")
+	}
+
+	// Down unpublishes it with the namespace.
+	run.out["ip netns list"] = pod.Name + "\n"
+	for i := 1; i <= held; i++ { // the holders, gone
+		_ = os.RemoveAll(filepath.Join(a.Proc, fmt.Sprint(5000+i)))
+	}
+	if err := a.Down(p.Node); err != nil {
+		t.Fatal(err)
+	}
+	if Exists(a.JoinPath(pod.Name)) {
+		t.Error("down left the published path")
+	}
+}
+
+func podIndex(p *plan.Plan) int {
+	return slices.IndexFunc(p.Namespaces, func(n plan.Namespace) bool { return n.Workload == "pod" })
 }
 
 func TestUserTables(t *testing.T) {
@@ -537,7 +842,7 @@ func TestAdoptedNamespace(t *testing.T) {
 	run.ordered(t,
 		"ip netns attach wln-n2.db 4242",
 		"ip link add wlnv2c2b843e type veth peer name wln0 netns wln-n2.db",
-		"ip netns exec wln-n2.db nft -f "+a.StateDir+"/netns/wln-n2.db.nft",
+		"ip netns exec wln-n2.db nft -f "+a.StateDir+"/filters/wln-n2.db.nft",
 		"ip -force -6 -batch "+a.Dir+"/routes.batch",
 		"ip -force -6 -batch "+a.Dir+"/routes-db.batch",
 	)
@@ -560,7 +865,7 @@ func TestAdoptedNamespace(t *testing.T) {
 	}
 	run.ordered(t, "ip -n wln-n2.db link del wln0", "ip netns del wln-n2.db", "ip netns attach wln-n2.db 5151")
 
-	// An wln0 that is not ours: refused with the reason, nothing wired.
+	// A wln0 wlnet did not create is refused, and nothing is wired.
 	a, p, run, log = setup(t, "n2", nil)
 	run.out["docker inspect -f {{.State.Pid}} wln-db-ns"] = "4242\n"
 	run.fail = []string{"ip link show wlnv2c2b843e"}
@@ -568,7 +873,7 @@ func TestAdoptedNamespace(t *testing.T) {
 	if err := a.Up(p); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(log.String(), "already has an interface wln0, not the overlay's") {
+	if !strings.Contains(log.String(), "already has an interface wln0, not wlnet's") {
 		t.Errorf("notice: %q", log.String())
 	}
 	run.lacks(t, "ip link add wlnv2c2b843e", "ip -force -6 -batch "+a.Dir+"/routes-db.batch")
@@ -798,14 +1103,14 @@ func TestKeeperStopped(t *testing.T) {
 	// happens, and nothing is kept for later.
 	clock := time.Unix(1000, 0)
 	k := keeperAt(&clock)
-	k.until, k.quick = clock.Add(time.Minute), 5
+	k.until, k.table.quick = clock.Add(time.Minute), 5
 	for _, tr := range []trigger{onTable, onStart, onTick} {
-		o := observation{withdrawn: true, drifted: true, adopted: true, owners: true, incomplete: "failed"}
+		o := observation{withdrawn: true, drifted: true, adopted: true, namespaces: true, incomplete: "failed"}
 		if act, _ := k.decide(clock, tr, o); act != none {
 			t.Errorf("%v on a stopped overlay: %v", tr, act)
 		}
 	}
-	if !k.until.IsZero() || k.quick != 0 {
+	if !k.until.IsZero() || k.table.quick != 0 {
 		t.Error("state kept across a stop")
 	}
 }
@@ -820,7 +1125,8 @@ func TestKeeperResumesAWithdrawal(t *testing.T) {
 	if act != doApply || msg == "" {
 		t.Fatalf("a mark left by a stopped watcher: %v %q", act, msg)
 	}
-	k.applied(clock, "", "a plan that does not load") // failed: still withdrawn
+	k.applied(clock, "", "a plan that does not load") // failed: still withdrawn, and on record
+	o.incomplete = "a plan that does not load"
 	if act, _ := k.decide(clock.Add(time.Second), onTable, o); act != none {
 		t.Errorf("retried before its backoff: %v", act)
 	}
@@ -869,7 +1175,7 @@ func TestKeeperRetries(t *testing.T) {
 	if act, _ := k.decide(clock, onTick, waiting); act != none {
 		t.Errorf("waiting, no owner change: %v", act)
 	}
-	waiting.owners = true
+	waiting.namespaces = true
 	if act, _ := k.decide(clock, onTick, waiting); act != doApply {
 		t.Errorf("waiting, an owner changed: %v", act)
 	}
@@ -1132,5 +1438,541 @@ func TestNftJSON(t *testing.T) {
 	err = a.Up(p)
 	if err == nil || !strings.Contains(err.Error(), "cannot be verified") || !strings.Contains(err.Error(), "withdrew") {
 		t.Fatalf("want withdrawn as unverifiable, got %v", err)
+	}
+}
+
+const (
+	routesCmd = "ip -N -6 -j route show table all proto 47"
+	rulesCmd  = "ip -N -6 -j rule show"
+	route1    = `{"dst": "fd00:1::/64", "dev": "wlnwg", "prefsrc": "fd00:2::1", "metric": 1024, "flags": [], "pref": "medium"}`
+	route2    = `{"dst": "fd00:3::/64", "gateway": "fd00:b::13", "dev": "eth0", "metric": 1024, "flags": [], "pref": "medium"}`
+	ourRule   = `{"priority": 4700, "src": "all", "uid_start": 999, "uid_end": 999, "table": "4700", "protocol": "47"}`
+	mainRule  = `{"priority": 32766, "src": "all", "table": "main"}`
+)
+
+func TestRoutingDigest(t *testing.T) {
+	a, _, run, _ := setup(t, "n2", nil)
+	digest := func(routes, rules string) string {
+		t.Helper()
+		run.out[routesCmd], run.out[rulesCmd] = routes, rules
+		d, err := a.RoutingDigest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	base := digest("["+route1+","+route2+"]", "["+ourRule+","+mainRule+"]")
+
+	// What changes on its own, the order, and others' rules do not count.
+	linkdown := strings.Replace(route2, `"flags": []`, `"flags": ["linkdown"]`, 1)
+	for name, d := range map[string]string{
+		"linkdown flag":  digest("["+route1+","+linkdown+"]", "["+ourRule+","+mainRule+"]"),
+		"order":          digest("["+route2+","+route1+"]", "["+mainRule+","+ourRule+"]"),
+		"another's rule": digest("["+route1+","+route2+"]", "["+ourRule+`, {"priority": 100, "src": "all", "table": "9", "protocol": "static"}`+"]"),
+	} {
+		if d != base {
+			t.Errorf("%s changed the digest", name)
+		}
+	}
+	// A route or rule gone or changed counts.
+	for name, d := range map[string]string{
+		"route gone": digest("["+route1+"]", "["+ourRule+"]"),
+		"rule gone":  digest("["+route1+","+route2+"]", "[]"),
+		"no output":  digest("", ""),
+		"gateway":    digest("["+route1+","+strings.Replace(route2, "fd00:b::13", "fd00:b::99", 1)+"]", "["+ourRule+"]"),
+	} {
+		if d == base {
+			t.Errorf("%s: digest unchanged", name)
+		}
+	}
+}
+
+func TestRoutingRecord(t *testing.T) {
+	a, p, run, _ := setup(t, "n2", nil)
+	record := filepath.Join(a.StateDir, "routing.sha256")
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	if d, _ := os.ReadFile(record); len(d) != 64 {
+		t.Fatalf("no routing record after apply up: %q", d)
+	}
+	if a.routingDrifted() {
+		t.Error("drift right after apply up")
+	}
+	// A route deleted by another tool is drift, and ip failing is not.
+	run.deleteRoute()
+	if !a.routingDrifted() {
+		t.Error("a deleted route is not drift")
+	}
+	run.fail = []string{routesCmd}
+	if a.routingDrifted() {
+		t.Error("ip failing read as drift")
+	}
+	run.fail = nil
+
+	// After a deliberate withdrawal, what is left is recorded, not drift.
+	a.withdrawNow()
+	if a.routingDrifted() {
+		t.Error("a withdrawal read as drift")
+	}
+	// After down there is no record, so nothing to compare.
+	if err := a.Down(p.Node); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(record); !os.IsNotExist(err) {
+		t.Errorf("routing record after apply down: %v", err)
+	}
+}
+
+func TestRoutingRecordedOnFailure(t *testing.T) {
+	// An apply that stops before placing the routing records nothing, so
+	// its own changes, or someone else's, are never taken for what it left.
+	a, p, run, _ := setup(t, "n2", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.deleteRoute()
+	run.fail = []string{"ip -6 rule flush"}
+	if err := a.Up(p); err == nil {
+		t.Fatal("apply up did not fail")
+	}
+	run.fail = nil
+	if _, err := os.Stat(filepath.Join(a.StateDir, "routing.sha256")); !os.IsNotExist(err) {
+		t.Errorf("a routing record after an apply that stopped before placing it: %v", err)
+	}
+	if a.routingDrifted() {
+		t.Error("drift without a record")
+	}
+}
+
+func TestCarriers(t *testing.T) {
+	a, p, run, _ := setup(t, "n1", func(d *decl.Declarations) { d.Transport.Mode = decl.ModeRouted })
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	if links := carrierLinks(p); len(links) != 1 || !links["eth0"] {
+		t.Fatalf("carrier links: %v, want the underlay only, needing an address (routed: next hops)", links)
+	}
+	show := func(links ...map[string]any) {
+		b, _ := json.Marshal(links)
+		run.out["ip -j addr show"] = string(b)
+	}
+	link := func(name string, flags []string, addrs ...string) map[string]any {
+		var info []map[string]any
+		for _, ad := range addrs {
+			family := "inet6"
+			if !strings.Contains(ad, ":") {
+				family = "inet"
+			}
+			info = append(info, map[string]any{"family": family, "local": ad, "scope": "global"})
+		}
+		return map[string]any{"ifname": name, "flags": flags, "addr_info": info}
+	}
+	up := []string{"BROADCAST", "UP", "LOWER_UP"}
+
+	show(link("eth0", []string{"BROADCAST", "UP"})) // no carrier
+	down := a.carriers()
+	show(link("eth0", up, "192.168.10.11")) // a carrier, no IPv6 address yet: not usable for a next hop
+	carrier := a.carriers()
+	show(link("eth0", up, "fd00:a::11"), link("wlnv12345678", up, "fd00:dead::1"))
+	usable := a.carriers()
+	if down["eth0"] || carrier["eth0"] || !usable["eth0"] {
+		t.Errorf("usable: down %v, carrier only %v, addressed %v", down["eth0"], carrier["eth0"], usable["eth0"])
+	}
+	if usableAgain(down, carrier) || !usableAgain(carrier, usable) {
+		t.Error("wake: only once usable")
+	}
+	if _, ok := usable["wlnv12345678"]; ok || usableAgain(usable, usable) || usableAgain(usable, down) {
+		t.Error("a workload interface, no change, or going away must not wake")
+	}
+	// A link the overlay does not reach a next hop by is usable once up
+	// (an external WireGuard link with IPv4 only).
+	if links := carrierLinks(&plan.Plan{Identity: plan.Identity{TransportLink: "wg0"}}); links["wg0"] {
+		t.Error("a transport link with no next hop needs no address")
+	}
+	run.fail = []string{"ip -j addr show"}
+	if a.carriers() != nil {
+		t.Error("an unreadable state is not nil")
+	}
+}
+
+func TestRoutingRecordedBeforeGreet(t *testing.T) {
+	// greet takes up to a second, and the record is taken before it, so a
+	// deletion meanwhile is drift, not part of what apply left.
+	a, p, run, _ := setup(t, "n2", nil)
+	run.fail = []string{"ip link show wlnwg"} // a new link: greeted
+	run.calls = nil
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.ordered(t, routesCmd, "ping -6 -c1 -W1")
+}
+
+func TestKeeperRouting(t *testing.T) {
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	at := func(d time.Duration) time.Time { clock = clock.Add(d); return clock }
+	drift := observation{up: true, routing: true}
+
+	// Burst repairs happen at once, then a wait, never a withdrawal.
+	for i := range burst {
+		if act, _ := k.decide(at(time.Second), onRouting, drift); act != doApply {
+			t.Fatalf("routing repair %d: %v", i+1, act)
+		}
+	}
+	act, msg := k.decide(at(time.Second), onRouting, drift)
+	if act != none || !strings.Contains(msg, "re-applying in") || k.routingAt.IsZero() {
+		t.Fatalf("past the burst: %v %q, due %v", act, msg, k.routingAt)
+	}
+	// More drift meanwhile does nothing until the repair is due.
+	if act, _ := k.decide(at(time.Second), onRouting, drift); act != none {
+		t.Errorf("during the backoff: %v", act)
+	}
+	if d := k.next(clock); d > k.routingAt.Sub(clock) {
+		t.Errorf("next look %v, after the repair is due", d)
+	}
+	// When due, routing still drifted is repaired, otherwise left alone.
+	clock = k.routingAt
+	if act, _ := k.decide(clock, onTick, drift); act != doApply || !k.routingAt.IsZero() {
+		t.Errorf("due and drifted: %v", act)
+	}
+	k.routingAt = clock.Add(time.Second)
+	if act, _ := k.decide(at(time.Second), onTick, observation{up: true}); act != none || !k.routingAt.IsZero() {
+		t.Errorf("due, no drift: %v, due %v", act, k.routingAt)
+	}
+	// Any apply places the routing again, so a pending repair is moot.
+	k.routingAt = clock.Add(time.Minute)
+	k.applied(clock, "", "")
+	if !k.routingAt.IsZero() {
+		t.Error("a routing repair still pending after an apply")
+	}
+	// While withdrawn, routing events are not looked at.
+	k.until = clock.Add(time.Minute)
+	if act, _ := k.decide(at(time.Second), onRouting, observation{up: true, withdrawn: true, routing: true}); act != none {
+		t.Errorf("routing drift while withdrawn: %v", act)
+	}
+}
+
+func TestKeeperLinks(t *testing.T) {
+	// A link the overlay routes over coming back cuts a failed apply's
+	// backoff short. Nothing else does, and a working overlay is left alone.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	failed := "a next hop not reachable"
+	down := map[string]bool{"eth0": false}
+	back := map[string]bool{"eth0": true}
+	k.decide(clock, onLink, observation{up: true, carriers: down}) // the first reading: a baseline
+	k.retryAt, k.wait = clock.Add(maxGap), maxGap
+	if act, _ := k.decide(clock, onLink, observation{up: true, incomplete: failed, carriers: down}); act != none {
+		t.Errorf("no change: %v", act)
+	}
+	if act, _ := k.decide(clock, onLink, observation{up: true, incomplete: failed}); act != none {
+		t.Errorf("unreadable: %v", act)
+	}
+	act, _ := k.decide(clock, onLink, observation{up: true, incomplete: failed, carriers: back})
+	if act != doApply || !k.retryAt.Equal(clock) {
+		t.Errorf("the link back, a failure pending: %v, retry at %v, want now", act, k.retryAt)
+	}
+	k.applied(clock, failed, failed)
+	if k.wait != maxGap {
+		t.Errorf("backoff after the wake: %v, want it kept growing (capped at %v)", k.wait, maxGap)
+	}
+	k.carriers = down
+	if act, _ := k.decide(clock, onLink, observation{up: true, carriers: back}); act != none {
+		t.Errorf("a link back with nothing failed: %v", act)
+	}
+}
+
+func TestStepRouting(t *testing.T) {
+	a, p, run, log := setup(t, "n2", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	// Routing as apply left it is looked at, and nothing is done.
+	run.calls = nil
+	a.step(k, onRouting, "")
+	run.has(t, routesCmd)
+	run.lacks(t, "nft -f")
+	// A route deleted by someone else is re-applied with a notice.
+	run.deleteRoute()
+	run.calls = nil
+	a.step(k, onRouting, "")
+	run.has(t, "nft -f")
+	if !strings.Contains(log.String(), "routes and rules not what apply left") {
+		t.Errorf("notice: %q", log.String())
+	}
+	// Links are read once per event, with one ip call.
+	run.out["ip -j addr show"] = `[{"ifname": "eth0", "flags": ["UP", "LOWER_UP"], "addr_info": []}]`
+	run.calls = nil
+	a.step(k, onLink, "")
+	if n := strings.Count(strings.Join(run.calls, "\n"), "ip -j addr show"); n != 1 {
+		t.Errorf("%d reads of the links, want 1", n)
+	}
+	if k.carriers == nil {
+		t.Error("no baseline after the first link reading")
+	}
+}
+
+// deleteRoute deletes one of the overlay's routes, as another tool would.
+func (f *fake) deleteRoute() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k := range f.routes {
+		delete(f.routes, k)
+		return
+	}
+}
+
+func TestRoutingVerified(t *testing.T) {
+	// A route deleted between placing it and recording it (a network
+	// manager reacting to the links apply created) would be recorded as
+	// what apply left and never repaired, so the apply is incomplete
+	// instead, and retried.
+	a, p, run, _ := setup(t, "n1", nil) // n1: per-user rules too
+	deleted := false
+	run.hook = func(c string) {
+		if c == routesCmd && !deleted {
+			run.deleteRoute()
+			deleted = true
+		}
+	}
+	err := a.Up(p)
+	run.hook = nil
+	if err == nil || !strings.Contains(err.Error(), "gone before apply finished") {
+		t.Fatalf("a route gone before recording: %v", err)
+	}
+	if a.Failed() == "" {
+		t.Error("not recorded as a failure, so not retried")
+	}
+	// The retry places it again.
+	if err := a.Up(p); err != nil {
+		t.Errorf("retry: %v", err)
+	}
+	// Rules are verified too.
+	run.hook = func(c string) {
+		if c == routesCmd {
+			run.mu.Lock()
+			run.rules = nil
+			run.mu.Unlock()
+		}
+	}
+	err = a.Up(p)
+	run.hook = nil
+	if err == nil || !strings.Contains(err.Error(), "rule for") {
+		t.Errorf("a rule gone before recording: %v", err)
+	}
+}
+
+func TestSettled(t *testing.T) {
+	// A burst is one signal; a burst that never pauses still signals.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	in, out := make(chan struct{}, 1), make(chan struct{}, 1)
+	done := make(chan struct{})
+	go func() { settled(ctx, 50*time.Millisecond, in, out); close(done) }()
+	for range 5 {
+		signal(in)
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-out:
+	case <-time.After(time.Second):
+		t.Fatal("no signal after a burst")
+	}
+	// Events every 20 ms for 1.5 s, never quiet for 50 ms, still signal.
+	stop := time.After(1500 * time.Millisecond)
+	got := false
+	for !got {
+		select {
+		case <-stop:
+			t.Fatal("no signal while events never paused")
+		case <-out:
+			got = true
+		case <-time.After(20 * time.Millisecond):
+			signal(in)
+		}
+	}
+	cancel()
+	<-done
+}
+
+func TestKeeperNeverSpins(t *testing.T) {
+	// next is never 0 for a deadline decide would not act on, or the loop
+	// would wake at once, over and over.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	k.decide(clock, onTick, observation{up: true})
+	// A failure, then cleared by someone else (a reload) before its retry.
+	k.applied(clock, "", "a next hop not reachable")
+	clock = clock.Add(time.Minute)                 // past the retry
+	k.decide(clock, onTick, observation{up: true}) // no failure on record any more
+	if d := k.next(clock); d <= 0 {
+		t.Errorf("after a failure cleared elsewhere: next look in %v", d)
+	}
+	// While withdrawn, with a routing repair and a retry due before the
+	// backoff ends, only the backoff's end counts.
+	k.until = clock.Add(time.Minute)
+	k.routingAt, k.retryAt = clock.Add(time.Second), clock.Add(time.Second)
+	clock = clock.Add(2 * time.Second)
+	if act, _ := k.decide(clock, onTick, observation{up: true, withdrawn: true, incomplete: "x"}); act != none {
+		t.Fatalf("during the backoff: %v", act)
+	}
+	if d := k.next(clock); d <= 0 || d > minGap {
+		t.Errorf("withdrawn, other deadlines past: next look in %v, want the tick (the backoff ends later)", d)
+	}
+}
+
+func TestKeeperWakeThrottle(t *testing.T) {
+	// A link that flaps wakes a failure's retry at most once per backoff
+	// period; the backoff keeps growing.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	failed := observation{up: true, incomplete: "a foreign route in table 4700"}
+	down, back := map[string]bool{"eth0": false}, map[string]bool{"eth0": true}
+	k.decide(clock, onTick, failed) // the first retry
+	k.applied(clock, failed.incomplete, failed.incomplete)
+	k.applied(clock, failed.incomplete, failed.incomplete) // backing off: 10 s
+	k.decide(clock, onLink, observation{up: true, incomplete: failed.incomplete, carriers: down})
+	wakes := 0
+	for range 12 { // a flap every 6 s for over a minute
+		clock = clock.Add(3 * time.Second)
+		k.decide(clock, onLink, observation{up: true, incomplete: failed.incomplete, carriers: down})
+		clock = clock.Add(3 * time.Second)
+		if act, _ := k.decide(clock, onLink, observation{up: true, incomplete: failed.incomplete, carriers: back}); act == doApply {
+			wakes++
+			k.applied(clock, failed.incomplete, failed.incomplete)
+		}
+	}
+	if wakes == 0 || wakes > 3 {
+		t.Errorf("%d wakes in 72 s of flapping with a backoff growing from 10 s: want 1-3", wakes)
+	}
+	if k.wait != maxGap {
+		t.Errorf("backoff %v after the flapping, want grown to %v", k.wait, maxGap)
+	}
+}
+
+func TestRoutingVerifiedLargeUID(t *testing.T) {
+	// uids of a million and more (SSSD, FreeIPA, AD ranges) are
+	// recognized as placed, not misread.
+	a, p, _, _ := setup(t, "n1", nil)
+	if len(p.UserRules) == 0 {
+		t.Fatal("n1 has no per-user rules")
+	}
+	p.UserRules[0].UID = 1234567
+	if err := a.Up(p); err != nil {
+		t.Errorf("apply up with a uid of 1234567: %v", err)
+	}
+}
+
+func TestRefusedNotGone(t *testing.T) {
+	// A batch the kernel refused is reported as refused, not as routes
+	// another tool deleted.
+	a, p, run, _ := setup(t, "n2", nil)
+	run.fail = []string{"ip -force -6 -batch " + filepath.Join(a.Dir, "routes.batch")}
+	err := a.Up(p)
+	if err == nil || !strings.Contains(err.Error(), "routes.batch") {
+		t.Fatalf("a refused batch: %v", err)
+	}
+	if strings.Contains(err.Error(), "gone before apply finished") {
+		t.Errorf("a refused batch reported as deleted: %v", err)
+	}
+}
+
+func TestKeeperWakeAfterForeignFailure(t *testing.T) {
+	// A failure recorded elsewhere (a reload during an outage), then a
+	// wake and a failed retry, starts the backoff instead of leaving it at 0.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	failed := "a next hop not reachable"
+	k.decide(clock, onTick, observation{up: true})
+	k.decide(clock, onLink, observation{up: true, incomplete: failed, carriers: map[string]bool{"eth0": false}})
+	act, _ := k.decide(clock, onLink, observation{up: true, incomplete: failed, carriers: map[string]bool{"eth0": true}})
+	if act != doApply {
+		t.Fatalf("wake: %v", act)
+	}
+	k.applied(clock, failed, failed)
+	if k.wait != minGap {
+		t.Errorf("wait after the woken retry failed: %v, want %v", k.wait, minGap)
+	}
+	if d := k.next(clock); d <= 0 {
+		t.Errorf("next look in %v: retrying with no backoff", d)
+	}
+	if act, _ := k.decide(clock.Add(time.Second), onTick, observation{up: true, incomplete: failed}); act != none {
+		t.Errorf("retried before its backoff: %v", act)
+	}
+}
+
+func TestKeeperLinksWhileWithdrawn(t *testing.T) {
+	// The links' baseline is kept current during a withdrawal, so a link
+	// that went away meanwhile and comes back after is seen coming back.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	failed := "a next hop not reachable"
+	up, down := map[string]bool{"eth0": true}, map[string]bool{"eth0": false}
+	k.decide(clock, onLink, observation{up: true, carriers: up})
+	k.until = clock.Add(time.Minute)
+	if act, _ := k.decide(clock, onLink, observation{up: true, withdrawn: true, carriers: down}); act != none {
+		t.Fatalf("a link event while withdrawn: %v", act)
+	}
+	k.until = time.Time{} // the withdrawal over (the mark gone)
+	act, _ := k.decide(clock.Add(time.Minute), onLink, observation{up: true, incomplete: failed, carriers: up})
+	if act != doApply {
+		t.Errorf("the link back after the withdrawal: %v, want a wake", act)
+	}
+}
+
+func TestStepLinksWithdrawnAndStopped(t *testing.T) {
+	// The loop reads the links withdrawn and stopped too, so the baseline
+	// is current when a link comes back after either.
+	a, p, run, _ := setup(t, "n1", func(d *decl.Declarations) { d.Transport.Mode = decl.ModeRouted })
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	link := func(usable bool) {
+		addrs := `[]`
+		if usable {
+			addrs = `[{"family": "inet6", "local": "fd00:a::11", "scope": "global"}]`
+		}
+		run.out["ip -j addr show"] = `[{"ifname": "eth0", "flags": ["UP", "LOWER_UP"], "addr_info": ` + addrs + `}]`
+	}
+	link(true)
+	a.step(k, onLink, "")
+	// While withdrawn, a link going away is recorded but not acted on.
+	a.withdrawNow()
+	k.until = clock.Add(time.Minute)
+	link(false)
+	a.step(k, onLink, "")
+	if k.carriers["eth0"] {
+		t.Error("withdrawn: the baseline did not follow the link going away")
+	}
+	// While stopped, the link coming back is recorded.
+	if err := a.Down(p.Node); err != nil {
+		t.Fatal(err)
+	}
+	link(true)
+	a.step(k, onLink, "")
+	if !k.carriers["eth0"] {
+		t.Error("stopped: the baseline did not follow the link coming back")
+	}
+}
+
+func TestKeeperBaselineAcrossAStop(t *testing.T) {
+	// While stopped the keeper resets on every look but keeps the links'
+	// baseline. A link down while stopped, the service's apply up failing,
+	// then the link back, is a wake.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	failed := "a next hop not reachable"
+	k.decide(clock, onLink, observation{carriers: map[string]bool{"eth0": false}}) // stopped, link down
+	clock = clock.Add(minGap)
+	k.decide(clock, onTick, observation{}) // stopped: reset
+	act, _ := k.decide(clock.Add(time.Second), onLink,
+		observation{up: true, incomplete: failed, carriers: map[string]bool{"eth0": true}})
+	if act != doApply {
+		t.Errorf("the link back after a stop, a failure on record: %v, want a wake", act)
 	}
 }

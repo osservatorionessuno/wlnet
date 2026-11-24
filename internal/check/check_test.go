@@ -239,3 +239,54 @@ func TestApplied(t *testing.T) {
 	has(t, findings(t, a), "WARN  apply up incomplete, wlnet watch retrying: a next hop not reachable",
 		"WARN  withdrawn: wlnet watch took the overlay off this node")
 }
+
+func TestPublished(t *testing.T) {
+	// pod is rootless (its user's uid is a fact), so its namespace must be
+	// at its JoinPath, on a shared mount.
+	a, _ := setup(t, "n2")
+	a.JoinDir = filepath.Join(a.StateDir, "../join")
+	name := "wln-n2.pod"
+	for _, f := range []string{filepath.Join(a.NetnsDir, name), filepath.Join(a.Proc, "self/mountinfo")} {
+		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mountinfo := func(run string) {
+		t.Helper()
+		info := "22 1 0:21 / / rw shared:1 - ext4 /dev/vda1 rw\n" +
+			"25 22 0:24 / " + filepath.Dir(a.JoinDir) + " rw,nosuid " + run + " - tmpfs tmpfs rw\n"
+		if err := os.WriteFile(filepath.Join(a.Proc, "self/mountinfo"), []byte(info), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mountinfo("shared:5")
+	// With no Podman user namespace and nothing in it, the workload waits
+	// and apply would not publish it, so check says only that.
+	if out := findings(t, a); strings.Contains(out, "is not at") {
+		t.Errorf("advice apply would not follow:\n%s", out)
+	}
+	// With a process in it (a kept container), apply publishes it.
+	if err := os.MkdirAll(filepath.Join(a.Proc, "777/ns"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(a.NetnsDir, name), filepath.Join(a.Proc, "777/ns/net")); err != nil {
+		t.Fatal(err)
+	}
+	has(t, findings(t, a), "WARN  pod: its namespace is not at "+a.JoinPath(name))
+	// Published, as the same file a bind mount would give.
+	if err := os.MkdirAll(a.JoinDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(a.NetnsDir, name), a.JoinPath(name)); err != nil {
+		t.Fatal(err)
+	}
+	out := findings(t, a)
+	if strings.Contains(out, "is not at") || strings.Contains(out, "is not shared") {
+		t.Errorf("published on a shared mount, yet:\n%s", out)
+	}
+	mountinfo("master:3")
+	has(t, findings(t, a), "WARN  mount "+filepath.Dir(a.JoinDir)+" is not shared")
+}

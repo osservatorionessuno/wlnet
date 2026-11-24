@@ -38,9 +38,9 @@ type Runner interface {
 }
 
 // Exec runs real commands; a failure's error carries the command's stderr.
-// Every command has a deadline: a hung one would hold the lock, and at boot
-// everything ordered after the overlay. Container runtimes get a short one
-// (a stuck daemon is common); callers treat their failure as "not running".
+// Every command has a deadline, since a hung one would hold the lock and,
+// at boot, every unit ordered after wlnet. Container runtimes get a shorter
+// one; callers treat their failure as "not running".
 type Exec struct{}
 
 const (
@@ -77,6 +77,7 @@ type Applier struct {
 	Dir      string // plan.json and the rendered files (/etc/wlnet)
 	StateDir string // what apply remembers between runs (/run/wlnet)
 	NetnsDir string // named network namespaces (/run/netns)
+	JoinDir  string // rootless workloads' namespaces, for their users' containers (/run/wlnet/netns; see publish)
 	Proc     string // /proc
 	RunUser  string // users' runtime directories (/run/user): rootless Podman's pause PID
 	Run      Runner
@@ -88,7 +89,7 @@ const DefaultDir, DefaultStateDir = "/etc/wlnet", "/run/wlnet"
 
 // New returns an Applier for the host's standard paths.
 func New(dir string) *Applier {
-	return &Applier{Dir: dir, StateDir: DefaultStateDir, NetnsDir: "/run/netns", Proc: "/proc",
+	return &Applier{Dir: dir, StateDir: DefaultStateDir, NetnsDir: "/run/netns", JoinDir: "/run/wlnet/netns", Proc: "/proc",
 		RunUser: "/run/user", Run: Exec{}, Log: os.Stderr}
 }
 
@@ -123,7 +124,7 @@ func (a *Applier) flock(how int) (func(), error) {
 	if err := os.MkdirAll(a.StateDir, 0o755); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(a.StateDir, "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(a.state(lockFile), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
@@ -150,11 +151,10 @@ func (a *Applier) notice(format string, args ...any) {
 // The watcher retries an incomplete apply.
 func (a *Applier) Up(p *plan.Plan) error { return a.apply(p, false) }
 
-// reapply is the watcher's Up: only on a node whose overlay is up, decided
-// under apply's lock: a watcher must never bring back a wlnet apply down
-// stopped, or start one no apply up has. Up writes the node's name first
-// thing, failing or not, and down removes it, so a failed first apply up is
-// still retried.
+// reapply is the watcher's Up. It applies only if the overlay is up, checked
+// under the lock, so a watcher never undoes apply down or starts an overlay
+// on its own. Up records the node before anything can fail, so a failed
+// first apply up is still retried.
 func (a *Applier) reapply(p *plan.Plan) error { return a.apply(p, true) }
 
 // errStopped is reapply's error on a node whose overlay is not up.
@@ -177,7 +177,7 @@ func (a *Applier) apply(p *plan.Plan, onlyIfUp bool) error {
 		return err
 	}
 	defer unlock()
-	if onlyIfUp && !Exists(filepath.Join(a.StateDir, "node")) {
+	if onlyIfUp && !a.isUp() {
 		return errStopped
 	}
 	if a.Withdrawn() {
@@ -195,7 +195,7 @@ func (a *Applier) apply(p *plan.Plan, onlyIfUp bool) error {
 		why = waitingFor + strings.Join(waiting, ", ")
 	}
 	a.record(why)
-	if err != nil && Exists(filepath.Join(a.StateDir, "node")) {
+	if err != nil && a.isUp() {
 		return &Retried{err}
 	}
 	return err
@@ -209,7 +209,7 @@ func (a *Applier) failed(why string) {
 		return
 	}
 	defer unlock()
-	if Exists(filepath.Join(a.StateDir, "node")) {
+	if a.isUp() {
 		a.record(why)
 	}
 }
@@ -217,10 +217,10 @@ func (a *Applier) failed(why string) {
 // record keeps why an apply up was incomplete, for the watcher; "" clears
 // it. The caller holds the lock.
 func (a *Applier) record(why string) {
-	f := filepath.Join(a.StateDir, "incomplete")
+	f := a.state(incompleteFile)
 	if why == "" {
 		_ = os.Remove(f)
-	} else if os.MkdirAll(a.StateDir, 0o755) == nil {
+	} else {
 		_ = os.WriteFile(f, []byte(why+"\n"), 0o644)
 	}
 }
@@ -231,7 +231,7 @@ const waitingFor = "waiting: "
 
 // Incomplete returns why the last apply up was incomplete, or "".
 func (a *Applier) Incomplete() string {
-	b, _ := os.ReadFile(filepath.Join(a.StateDir, "incomplete"))
+	b, _ := os.ReadFile(a.state(incompleteFile))
 	return strings.TrimSpace(string(b))
 }
 
@@ -246,17 +246,26 @@ func (a *Applier) Failed() string {
 
 // up applies p. The caller holds the lock.
 func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
-	if err := os.WriteFile(filepath.Join(a.StateDir, "node"), []byte(p.Node), 0o644); err != nil {
+	if err := os.WriteFile(a.state(nodeFile), []byte(p.Node), 0o644); err != nil {
 		return err
 	}
 	if err := a.requireJSON(); err != nil {
 		return err
 	}
+	// The routing is recorded right after it is placed, so the watcher
+	// repairs later differences but not this apply's own. An apply that
+	// stops before then leaves no record; it is retried anyway.
+	recorded := false
+	defer func() {
+		if !recorded {
+			_ = os.Remove(a.state(routingDigest))
+		}
+	}()
 	// The identity filter goes first, so no overlay address exists without it.
 	err := a.loadFilter()
 	if err == nil {
 		// With the filter in place a withdrawal is over, whatever fails next.
-		_ = os.Remove(filepath.Join(a.StateDir, withdrawnFile))
+		_ = os.Remove(a.state(withdrawnFile))
 	}
 	if err != nil {
 		if errors.Is(err, errUnrecorded) {
@@ -271,7 +280,7 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 	if err != nil {
 		return err
 	}
-	wired, w, err := a.namespaces(p)
+	wired, w, failed, err := a.namespaces(p)
 	*waiting = w
 	if err != nil {
 		return err
@@ -290,17 +299,40 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 	}
 	// -force goes on past a bad line, such as a next hop not reachable yet at
 	// boot, so one failure costs only that route.
-	batches := []string{"routes.batch"}
-	for _, w := range wired {
-		batches = append(batches, "routes-"+w+".batch")
+	batches := []string{plan.RoutesBatch}
+	for _, n := range p.Namespaces {
+		if n.Waits() && slices.Contains(wired, n.Workload) {
+			batches = append(batches, n.Batch())
+		}
 	}
-	var errs []error
+	errs := []error{failed}
+	failedBatch := map[string]bool{}
 	for _, b := range batches {
 		if err := a.ip("-force", "-6", "-batch", filepath.Join(a.Dir, b)); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", b, err))
+			failedBatch[b] = true
 		}
 	}
-	if err := a.userTables(p, wired); err != nil {
+	users, err := a.userTables(p, wired)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	// Recorded before greet, which takes up to a second: routes deleted
+	// meanwhile would otherwise be recorded as what apply left.
+	a.recordRouting()
+	recorded = true
+	// Something may have deleted routes between placing and recording them,
+	// such as a network manager reacting to the new links. The record would
+	// then lack them and the watcher never notice, so they are checked now.
+	// Routes of failed batches are skipped: they are reported already.
+	unwired := unwiredLinks(p, wired)
+	var placed []plan.Route
+	for _, r := range p.Routes {
+		if !unwired[r.Dev] && !failedBatch[p.BatchOf(r.Dev)] {
+			placed = append(placed, r)
+		}
+	}
+	if err := a.verifyRouting(placed, users); err != nil {
 		errs = append(errs, err)
 	}
 	if fresh {
@@ -326,48 +358,58 @@ func (a *Applier) greet(p *plan.Plan) {
 }
 
 // userTables fills each per-user table and adds its rule, one batch per
-// table, built here: only apply knows which adopted namespaces are wired
-// (routes through the others' veths would fail) and which tables are
-// another tool's. The tables are the overlay's by number only: with its own
-// routes flushed, anything left in one is someone else's, and a rule would
-// send that user's traffic through it, so that workload gets no table and
-// no rule, and only it.
-func (a *Applier) userTables(p *plan.Plan, wired []string) error {
+// table. The batches are built here because only apply knows which adopted
+// namespaces are wired. The tables are wlnet's by number only: after the
+// flush, a table that still holds routes belongs to another tool, so that
+// workload gets no rule.
+func (a *Applier) userTables(p *plan.Plan, wired []string) (placed []plan.UserRule, err error) {
+	unwired := unwiredLinks(p, wired)
+	dir := a.state(tablesDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	var errs []error
+	for _, u := range p.UserRules {
+		t := strconv.Itoa(u.Table)
+		if out, err := a.Run.Run("ip", "-6", "route", "show", "table", t); err == nil && strings.TrimSpace(out) != "" {
+			errs = append(errs, fmt.Errorf("workload %s: routing table %s holds routes wlnet did not add, "+
+				"so its rule is not added: its connections leave from the node's address, and receivers, "+
+				"whose flows name %s's address, refuse them", u.Workload, t, u.Workload))
+			continue
+		}
+		var b strings.Builder
+		placedU := u
+		placedU.Routes = nil
+		for _, r := range u.Routes {
+			if !unwired[r.Dev] {
+				b.WriteString(r.Batch())
+				placedU.Routes = append(placedU.Routes, r)
+			}
+		}
+		b.WriteString(u.Batch())
+		f := filepath.Join(dir, t+".batch")
+		if err := os.WriteFile(f, []byte(b.String()), 0o644); err != nil {
+			return placed, err
+		}
+		if err := a.ip("-force", "-6", "-batch", f); err != nil {
+			errs = append(errs, fmt.Errorf("workload %s's table %s: %w", u.Workload, t, err))
+			continue
+		}
+		placed = append(placed, placedU)
+	}
+	return placed, errors.Join(errs...)
+}
+
+// unwiredLinks returns the host ends of waiting namespaces that are not
+// wired, which no route goes through.
+func unwiredLinks(p *plan.Plan, wired []string) map[string]bool {
 	unwired := map[string]bool{}
 	for _, n := range p.Namespaces {
 		if n.Waits() && !slices.Contains(wired, n.Workload) {
 			unwired[n.Link] = true
 		}
 	}
-	dir := filepath.Join(a.StateDir, "tables")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	var errs []error
-	for _, u := range p.UserRules {
-		t := strconv.Itoa(u.Table)
-		if out, err := a.Run.Run("ip", "-6", "route", "show", "table", t); err == nil && strings.TrimSpace(out) != "" {
-			errs = append(errs, fmt.Errorf("workload %s: routing table %s holds routes the overlay did not add, "+
-				"so its rule is not added: its connections leave from the node's address, and receivers, "+
-				"whose flows name %s's address, refuse them", u.Workload, t, u.Workload))
-			continue
-		}
-		var b strings.Builder
-		for _, r := range u.Routes {
-			if !unwired[r.Dev] {
-				b.WriteString(r.Batch())
-			}
-		}
-		b.WriteString(u.Batch())
-		f := filepath.Join(dir, t+".batch")
-		if err := os.WriteFile(f, []byte(b.String()), 0o644); err != nil {
-			return err
-		}
-		if err := a.ip("-force", "-6", "-batch", f); err != nil {
-			errs = append(errs, fmt.Errorf("workload %s's table %s: %w", u.Workload, t, err))
-		}
-	}
-	return errors.Join(errs...)
+	return unwired
 }
 
 // errUnrecorded means the ruleset loaded but its digest was not recorded.
@@ -410,10 +452,7 @@ func (a *Applier) loadFilter() error {
 		}
 		return fmt.Sprintf("%s { packets %d bytes %d }", sub[1], c[0], c[1])
 	})
-	if err := os.MkdirAll(a.StateDir, 0o755); err != nil {
-		return err
-	}
-	loaded := filepath.Join(a.StateDir, "wlnet.nft")
+	loaded := a.state(loadedFile)
 	if err := os.WriteFile(loaded, []byte(ruleset), 0o644); err != nil {
 		return err
 	}
@@ -424,7 +463,7 @@ func (a *Applier) loadFilter() error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", errUnrecorded, err)
 	}
-	return os.WriteFile(filepath.Join(a.StateDir, "ruleset.sha256"), []byte(digest), 0o644)
+	return os.WriteFile(a.state(rulesetDigest), []byte(digest), 0o644)
 }
 
 // failClosed handles a ruleset that did not load. nft -f is atomic, so the
@@ -432,9 +471,9 @@ func (a *Applier) loadFilter() error {
 // it, or it cannot be verified. In that case the node withdraws from the
 // overlay until an apply loads the filter again.
 func (a *Applier) failClosed(p *plan.Plan, loadErr error) error {
-	want, _ := os.ReadFile(filepath.Join(a.StateDir, "ruleset.sha256"))
+	want, _ := a.recorded(rulesetDigest)
 	got, digestErr := a.Digest()
-	if digestErr == nil && len(want) > 0 && got == strings.TrimSpace(string(want)) {
+	if digestErr == nil && want != "" && got == want {
 		return fmt.Errorf("ruleset not reloaded; the previous one, intact, stays in force: %w", loadErr)
 	}
 	state := "is gone or altered"
@@ -447,6 +486,18 @@ func (a *Applier) failClosed(p *plan.Plan, loadErr error) error {
 		"unprotected; it rejoins at the next apply that loads the filter: %w", state, loadErr)
 }
 
+// Files apply keeps in StateDir.
+const (
+	nodeFile       = "node"           // the node applied; the overlay is up while it exists
+	incompleteFile = "incomplete"     // why the last apply up was incomplete
+	loadedFile     = "wlnet.nft"      // the ruleset as last loaded
+	rulesetDigest  = "ruleset.sha256" // the table as that load left it
+	routingDigest  = "routing.sha256" // the routes and rules as the last apply placed them
+	tablesDir      = "tables"         // users' routing tables, as batches
+	filtersDir     = "filters"        // namespaces' own filters
+	lockFile       = "lock"           // apply's lock (see lock)
+)
+
 // withdrawnFile marks an overlay a watcher withdrew while backing off. It
 // is written before the withdrawal and removed once an apply up loads the
 // filter, or by apply down. A watcher that starts and finds it re-applies.
@@ -454,7 +505,20 @@ const withdrawnFile = "withdrawn"
 
 // Withdrawn reports whether a watcher withdrew the overlay and no apply has
 // loaded the filter since.
-func (a *Applier) Withdrawn() bool { return Exists(filepath.Join(a.StateDir, withdrawnFile)) }
+func (a *Applier) Withdrawn() bool { return Exists(a.state(withdrawnFile)) }
+
+func (a *Applier) state(name string) string { return filepath.Join(a.StateDir, name) }
+
+// isUp reports whether apply up ran and apply down did not since.
+func (a *Applier) isUp() bool { return Exists(a.state(nodeFile)) }
+
+func (a *Applier) recorded(name string) (string, error) {
+	b, err := os.ReadFile(a.state(name))
+	return strings.TrimSpace(string(b)), err
+}
+
+// RecordedRuleset returns the table's digest as apply last loaded it.
+func (a *Applier) RecordedRuleset() (string, error) { return a.recorded(rulesetDigest) }
 
 // Exists reports whether path exists, whatever it is.
 func Exists(path string) bool {
@@ -492,6 +556,7 @@ func (a *Applier) namespacesOf(node string) ([]string, error) {
 func (a *Applier) withdraw(node string) {
 	_ = a.flushRouting()
 	_ = a.ip("-6", "addr", "flush", "dev", plan.DummyLink, "scope", "global")
+	a.recordRouting() // the empty routing, so the watcher does not see drift
 	names, _ := a.namespacesOf(node)
 	for _, name := range names {
 		_ = a.ip("-n", name, "link", "del", plan.NamespaceLink)
@@ -556,6 +621,148 @@ func (a *Applier) Digest() (string, error) {
 	}
 	sum := sha256.Sum256([]byte(canonical(objs)))
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// RoutingDigest hashes the overlay's routes and rules as the kernel holds
+// them, keeping only identifying fields: flags, preference and expiry
+// change on their own.
+func (a *Applier) RoutingDigest() (string, error) {
+	routes, rules, err := a.routing()
+	if err != nil {
+		return "", err
+	}
+	keep := func(objs []map[string]any, fields ...string) []string {
+		var out []string
+		for _, o := range objs {
+			k := map[string]any{}
+			for _, f := range fields {
+				if v, ok := o[f]; ok {
+					k[f] = v
+				}
+			}
+			out = append(out, canonical(k))
+		}
+		sort.Strings(out)
+		return out
+	}
+	sum := sha256.Sum256([]byte(canonical([][]string{
+		keep(routes, "type", "dst", "gateway", "dev", "table", "prefsrc", "metric"),
+		keep(rules, "priority", "src", "srclen", "dst", "dstlen", "iif", "oif", "uid_start", "uid_end", "table"),
+	})))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// routing reads the overlay's routes and rules from the kernel. -N prints
+// protocols and tables by number, whatever rt_protos and rt_tables name
+// them.
+func (a *Applier) routing() (routes, rules []map[string]any, err error) {
+	proto := strconv.Itoa(plan.RouteProtocol)
+	routesOut, err := a.Run.Run("ip", "-N", "-6", "-j", "route", "show", "table", "all", "proto", proto)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Some iproute2 versions (6.1) ignore a protocol filter on ip rule.
+	rulesOut, err := a.Run.Run("ip", "-N", "-6", "-j", "rule", "show")
+	if err != nil {
+		return nil, nil, err
+	}
+	// json.Number keeps numbers exact: as float64, a uid of a million or
+	// more would print as 1.234567e+06.
+	decode := func(out string, v any) error {
+		d := json.NewDecoder(strings.NewReader(orEmpty(out)))
+		d.UseNumber()
+		return d.Decode(v)
+	}
+	var all []map[string]any
+	if err := decode(routesOut, &routes); err != nil {
+		return nil, nil, fmt.Errorf("ip -j route: %w", err)
+	}
+	if err := decode(rulesOut, &all); err != nil {
+		return nil, nil, fmt.Errorf("ip -j rule: %w", err)
+	}
+	for _, r := range all {
+		if p := fmt.Sprint(r["protocol"]); p == proto || p == plan.RouteProtocolName {
+			rules = append(rules, r)
+		}
+	}
+	return routes, rules, nil
+}
+
+// verifyRouting checks that the given routes and per-user rules are in the
+// kernel, matching routes by destination and table and rules by uid and
+// table.
+func (a *Applier) verifyRouting(routes []plan.Route, users []plan.UserRule) error {
+	gotRoutes, gotRules, err := a.routing()
+	if err != nil {
+		return nil // recordRouting has reported it
+	}
+	table := func(t int) string {
+		if t == 0 {
+			return "" // ip prints no table for main
+		}
+		return strconv.Itoa(t)
+	}
+	have := map[string]bool{}
+	for _, r := range gotRoutes {
+		t := fmt.Sprint(r["table"])
+		if r["table"] == nil || t == "254" || t == "main" {
+			t = ""
+		}
+		have[fmt.Sprint(r["dst"])+" "+t] = true
+	}
+	for _, r := range gotRules {
+		have[fmt.Sprintf("uid %v %v", r["uid_start"], r["table"])] = true
+	}
+	dst := func(p netip.Prefix) string {
+		if p.IsSingleIP() {
+			return p.Addr().String() // ip prints a host route without its length
+		}
+		return p.String()
+	}
+	var missing []string
+	for _, u := range users {
+		routes = append(routes, u.Routes...)
+		if !have[fmt.Sprintf("uid %d %d", u.UID, u.Table)] {
+			missing = append(missing, fmt.Sprintf("rule for %s (table %d)", u.Workload, u.Table))
+		}
+	}
+	for _, r := range routes {
+		if !have[dst(r.Dst)+" "+table(r.Table)] {
+			m := "route " + r.Dst.String()
+			if r.Table != 0 {
+				m += " table " + table(r.Table)
+			}
+			missing = append(missing, m)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("placed, then gone before apply finished (another tool deleting them?): %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+// orEmpty handles ip -j printing nothing for an empty list on some
+// versions.
+func orEmpty(out string) string {
+	if strings.TrimSpace(out) == "" {
+		return "[]"
+	}
+	return out
+}
+
+// recordRouting keeps the routing digest for the watcher. If it cannot be
+// computed, the stale record is removed and a notice says the routing is
+// not watched.
+func (a *Applier) recordRouting() {
+	f := a.state(routingDigest)
+	d, err := a.RoutingDigest()
+	if err == nil {
+		err = os.WriteFile(f, []byte(d), 0o644)
+	}
+	if err != nil {
+		_ = os.Remove(f)
+		a.notice("routes and rules not recorded, so not watched until an apply records them: %v", err)
+	}
 }
 
 func dropHandles(v any) any {
@@ -668,40 +875,46 @@ func (a *Applier) verifyLink(wg *plan.WireGuard) error {
 // namespaces wires every netns workload and removes this node's stale
 // namespaces. It returns the adopted and rootless workloads it wired, whose
 // routes are applied only then.
-func (a *Applier) namespaces(p *plan.Plan) (wired, waiting []string, err error) {
+func (a *Applier) namespaces(p *plan.Plan) (wired, waiting []string, failed, err error) {
 	if len(p.Namespaces) > 0 {
 		// Forwarding is host-wide and can stop router advertisements being
 		// accepted on the underlay, so it is checked, never set.
 		if !a.Forwarding() {
-			return nil, nil, errors.New("namespaced workloads need IPv6 forwarding: set net.ipv6.conf.all.forwarding=1 " +
+			return nil, nil, nil, errors.New("namespaced workloads need IPv6 forwarding: set net.ipv6.conf.all.forwarding=1 " +
 				"(and accept_ra=2 on the underlay interface if it relies on router advertisements)")
 		}
 	}
 	planned := map[string]bool{}
+	var failures []error
 	for _, n := range p.Namespaces {
 		planned[n.Name] = true
-		ok := true
+		var ok bool
 		switch {
 		case n.Runtime != "":
+			failures = append(failures, a.drop(n))
 			ok, err = a.adopt(n)
-		case n.OwnerUID != 0:
+		default:
+			if n.OwnerUID == 0 {
+				failures = append(failures, a.drop(n))
+			}
+			s := a.Stand(n)
 			var waits bool
-			if ok, waits = a.own(n); waits {
+			var failed error
+			ok, waits, failed, err = a.settle(n, s)
+			s.Close()
+			if waits {
 				waiting = append(waiting, n.Workload)
 			}
-		default:
-			if _, statErr := os.Stat(filepath.Join(a.NetnsDir, n.Name)); statErr != nil {
-				err = a.ip("netns", "add", n.Name)
-			}
+			failures = append(failures, failed)
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if !ok {
 			continue
 		}
 		if err := a.wire(p, n); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if n.Waits() {
 			wired = append(wired, n.Workload)
@@ -710,57 +923,152 @@ func (a *Applier) namespaces(p *plan.Plan) (wired, waiting []string, err error) 
 
 	names, err := a.namespacesOf(p.Node)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	for _, name := range names {
 		if !planned[name] {
-			a.retire(name)
+			failures = append(failures, a.retire(name))
 		}
 	}
-	return wired, waiting, nil
+	failures = append(failures, a.sweep(p.Node)...)
+	return wired, waiting, errors.Join(failures...), nil
 }
 
-// own makes n's namespace one inside its owner's Podman user namespace, so
-// that user's rootless containers can join it (--network ns:). The pause
-// process holds that user namespace; when it is recreated (a reboot,
-// podman system migrate), the old network namespace can no longer be
-// joined, and is created again in place. It reports whether n is there to
-// wire, and whether n waits: for a usable Podman user namespace, or for the
-// processes still in a stale namespace to end. Nothing the user controls
-// (their pause.pid, their processes) fails the apply: only n waits.
-func (a *Applier) own(n plan.Namespace) (ok, waits bool) {
+// Action is what apply up does with a planned namespace. Adopted ones are
+// handled by adopt.
+type Action int
+
+const (
+	Wired  Action = iota // as planned: wired, and published if rootless
+	Create               // missing or wrong: created, then wired
+	Wait                 // rootless and empty, its user without a usable Podman user namespace: left unwired
+	Kept                 // wrong but in use: kept as it is, and wired
+)
+
+// Standing is where a planned namespace stands and what apply up does about
+// it. Apply up, the watcher and check share it.
+type Standing struct {
+	Do    Action
+	Waits bool   // the workload waits on its user; not a failure
+	Fails bool   // a failure the user did not cause; retried and reported
+	Note  string // why, when not Wired
+	// UserNS is the owner's Podman user namespace for a rootless namespace,
+	// opened once by Owned. Close releases it.
+	UserNS *os.File
+}
+
+// Close releases the user namespace handle, if any.
+func (s Standing) Close() {
+	if s.UserNS != nil {
+		_ = s.UserNS.Close()
+	}
+}
+
+// Publishes reports whether apply up publishes n at its JoinPath.
+func (s Standing) Publishes(n plan.Namespace) bool { return n.OwnerUID != 0 && s.Do != Wait }
+
+// Stand reads where n stands. A root namespace must be in the host's user
+// namespace, since a user owning it could enter it. A rootless one must be
+// in its owner's current Podman user namespace; after a reboot or podman
+// system migrate the old one can no longer be joined. A namespace in use is
+// never torn down. What the user controls only makes the workload wait;
+// anything else is a failure.
+func (a *Applier) Stand(n plan.Namespace) Standing {
+	path := filepath.Join(a.NetnsDir, n.Name)
+	if n.OwnerUID == 0 {
+		switch {
+		case !Exists(path):
+			return Standing{Do: Create}
+		case nsOwner(path) == NamespaceID(filepath.Join(a.Proc, "self/ns/user")):
+			return Standing{Do: Wired}
+		}
+		what := "not a namespace in the host's user namespace"
+		if pid := a.InUse(n.Name); pid != "" {
+			return Standing{Do: Kept, Fails: true, Note: fmt.Sprintf("%s at %s, and process %s is in it: "+
+				"stop it so the namespace can be created again; until then that process's user can act as %s",
+				what, path, pid, n.Workload)}
+		}
+		return Standing{Do: Create, Note: what + " at " + path + ": to be created again"}
+	}
 	userns, current, why := a.Owned(n)
 	if userns == nil {
 		// A user without lingering who logs out loses /run/user/<uid>, but
 		// their containers keep running.
 		if pid := a.InUse(n.Name); pid != "" {
-			a.notice("%s: %s; kept as it is: process %s is in it", n.Workload, why, pid)
-			return true, false
+			return Standing{Do: Kept, Note: fmt.Sprintf("%s; kept as it is: process %s is in it, "+
+				"but new containers cannot join it", why, pid)}
 		}
-		a.notice("%s: %s; wired once there is one", n.Workload, why)
+		return Standing{Do: Wait, Waits: true, Note: why + "; wired once there is one"}
+	}
+	s := Standing{Do: Wired, UserNS: userns}
+	if !current {
+		if pid := a.InUse(n.Name); pid != "" {
+			s.Do, s.Waits, s.Note = Kept, true, fmt.Sprintf("user %s's Podman user namespace changed, but process %s "+
+				"is still in the old one: kept until it is empty, and new containers cannot join until then", n.Owner, pid)
+		} else {
+			s.Do = Create
+			if Exists(path) {
+				s.Note = fmt.Sprintf("not in user %s's current Podman user namespace: to be created again there", n.Owner)
+			}
+		}
+	}
+	return s
+}
+
+// settle does what s says for n. It reports whether n can be wired,
+// whether it waits, and a failure to record while the rest is applied; err
+// stops the apply.
+func (a *Applier) settle(n plan.Namespace, s Standing) (ok, waits bool, failed, err error) {
+	if s.Fails {
+		failed = fmt.Errorf("%s: %s", n.Workload, s.Note)
+	} else if s.Note != "" {
+		a.notice("%s: %s", n.Workload, s.Note)
+	}
+	switch s.Do {
+	case Wait:
 		a.unplug(n.Name)
-		return false, true
+		return false, true, nil, nil
+	case Create:
+		// A mount left at the published path would keep the old namespace
+		// alive for the user's containers.
+		if n.OwnerUID != 0 {
+			if err := a.unpublish(n.Name); err != nil {
+				return false, false, fmt.Errorf("%s: kept as it is: %w", n.Workload, err), nil
+			}
+		}
+		if Exists(filepath.Join(a.NetnsDir, n.Name)) {
+			a.unwire(n.Name)
+		}
+		// The old veth's host end survives while the old namespace lives on,
+		// and would keep the new one from being wired.
+		if a.ip("link", "show", n.Link) == nil {
+			_ = a.ip("link", "del", n.Link)
+		}
+		if n.OwnerUID == 0 {
+			if err := a.ip("netns", "add", n.Name); err != nil {
+				return false, false, nil, err
+			}
+			break
+		}
+		// A short-lived process enters the user namespace and a new network
+		// namespace, which ip netns attach names.
+		pid, release, err := hold(s.UserNS)
+		if err == nil {
+			defer release()
+			err = a.ip("netns", "attach", n.Name, pid)
+		}
+		if err != nil {
+			a.notice("%s: no namespace in user %s's Podman user namespace: %v", n.Workload, n.Owner, err)
+			return false, true, nil, nil
+		}
 	}
-	defer func() { _ = userns.Close() }()
-	if current {
-		return true, false
+	if s.Publishes(n) {
+		if err := a.publish(n.Name); err != nil {
+			failed = errors.Join(failed, fmt.Errorf("%s: not at %s for its user's containers: %w",
+				n.Workload, a.JoinPath(n.Name), err))
+		}
 	}
-	if pid := a.InUse(n.Name); pid != "" {
-		a.notice("%s: user %s's Podman user namespace changed, but process %s is still in the old one: "+
-			"kept until it is empty, and new containers cannot join until then", n.Workload, n.Owner, pid)
-		return true, true
-	}
-	a.unwire(n.Name) // none yet, or a stale one: its user namespace is gone
-	pid, release, err := hold(userns)
-	if err == nil {
-		defer release()
-		err = a.ip("netns", "attach", n.Name, pid)
-	}
-	if err != nil {
-		a.notice("%s: no namespace in user %s's Podman user namespace: %v", n.Workload, n.Owner, err)
-		return false, true
-	}
-	return true, false
+	return true, s.Waits, failed, nil
 }
 
 // Owned opens n's owner's Podman user namespace through the pause process
@@ -896,7 +1204,7 @@ func (a *Applier) adopt(n plan.Namespace) (bool, error) {
 		}
 	}
 	if a.ip("link", "show", n.Link) != nil && a.ip("-n", n.Name, "link", "show", plan.NamespaceLink) == nil {
-		a.notice("%s: %s container %s already has an interface %s, not the overlay's",
+		a.notice("%s: %s container %s already has an interface %s, not wlnet's",
 			n.Workload, n.Runtime, n.Container, plan.NamespaceLink)
 		_ = a.ip("netns", "del", n.Name)
 		return false, nil
@@ -940,7 +1248,7 @@ func (a *Applier) wire(p *plan.Plan, n plan.Namespace) error {
 // Removing the filter takes CAP_NET_ADMIN in the namespace, and only weakens
 // the workload's own protection.
 func (a *Applier) strongHost(n plan.Namespace) error {
-	dir := filepath.Join(a.StateDir, "netns")
+	dir := a.state(filtersDir)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -976,7 +1284,7 @@ const NamespaceTable = "wlnet_ns"
 // next apply up wires it again.
 func (a *Applier) unplug(name string) {
 	_, _ = a.Run.Run("ip", "netns", "exec", name, "nft", "delete", "table", "inet", NamespaceTable)
-	_ = os.Remove(filepath.Join(a.StateDir, "netns", name+".nft"))
+	_ = os.Remove(filepath.Join(a.state(filtersDir), name+".nft"))
 	_ = a.ip("-n", name, "link", "del", plan.NamespaceLink)
 }
 
@@ -984,19 +1292,109 @@ func (a *Applier) unplug(name string) {
 // whose container restarted or stopped.
 func (a *Applier) unwire(name string) {
 	a.unplug(name)
+	_ = a.unpublish(name)
 	_ = a.ip("netns", "del", name)
+}
+
+// JoinPath returns where a rootless workload's containers join its
+// namespace.
+func (a *Applier) JoinPath(name string) string { return filepath.Join(a.JoinDir, name) }
+
+// publish bind-mounts a rootless workload's namespace at its JoinPath. The
+// path under /run/netns does not work: ip netns makes /run/netns a mount of
+// its own on first use, and a pause process whose mount namespace was
+// copied before that sees only empty files there. Mounts under JoinDir
+// propagate to every such copy.
+func (a *Applier) publish(name string) error {
+	src, dst := filepath.Join(a.NetnsDir, name), a.JoinPath(name)
+	if id := NamespaceID(src); id != (NSID{}) && NamespaceID(dst) == id {
+		return nil
+	}
+	// A plain file left by a lost mount is mounted over in place: removing it
+	// would end the user's pasta, which quits when its path goes.
+	created := false
+	if fi, err := os.Lstat(dst); err != nil || !fi.Mode().IsRegular() || isNamespace(dst) {
+		if err := a.unpublish(name); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(a.JoinDir, 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, nil, 0); err != nil {
+			return err
+		}
+		created = true
+	}
+	if _, err := a.Run.Run("mount", "--bind", src, dst); err != nil {
+		if created {
+			_ = os.Remove(dst)
+		}
+		return err
+	}
+	return nil
+}
+
+// isNamespace reports whether path is on nsfs.
+var isNamespace = func(path string) bool {
+	var s syscall.Statfs_t
+	return syscall.Statfs(path, &s) == nil && s.Type == 0x6e736673 // NSFS_MAGIC
+}
+
+// unpublish removes a namespace's JoinPath: every mount on it, then the
+// file. Only removing the file drops the mount's copies in pause processes'
+// mount namespaces. Mounts are detached lazily, as ip netns del does,
+// because a plain umount fails while anything (pasta, any user) holds the
+// path open.
+func (a *Applier) unpublish(name string) error {
+	dst := a.JoinPath(name)
+	if !Exists(dst) {
+		return nil
+	}
+	for range 8 { // umount fails once no stacked mount is left
+		if _, err := a.Run.Run("umount", "-l", dst); err != nil {
+			break
+		}
+	}
+	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot remove %s: %w", dst, err)
+	}
+	return nil
+}
+
+// sweep unpublishes node's namespaces whose name is gone, since each would
+// keep an unwired namespace alive for its user's containers to join.
+func (a *Applier) sweep(node string) (errs []error) {
+	entries, _ := os.ReadDir(a.JoinDir)
+	for _, e := range entries {
+		name := e.Name()
+		if strings.HasPrefix(name, plan.NamespacePrefix+node+".") && !Exists(filepath.Join(a.NetnsDir, name)) {
+			errs = append(errs, a.unpublish(name))
+		}
+	}
+	return errs
+}
+
+func (a *Applier) drop(n plan.Namespace) error {
+	if err := a.unpublish(n.Name); err != nil {
+		return fmt.Errorf("%s: %w", n.Workload, err)
+	}
+	return nil
 }
 
 // retire unplugs a namespace apply no longer wires and drops its name only
 // if no process is in it, since its processes would otherwise be left in a
 // namespace nothing can wire again.
-func (a *Applier) retire(name string) {
+func (a *Applier) retire(name string) error {
 	a.unplug(name)
 	if pid := a.InUse(name); pid != "" {
 		a.notice("namespace %s kept: process %s is in it", name, pid)
-		return
+		return nil
+	}
+	if err := a.unpublish(name); err != nil {
+		return fmt.Errorf("namespace %s kept: %w", name, err)
 	}
 	_ = a.ip("netns", "del", name)
+	return nil
 }
 
 // InUse returns a process in the named namespace, or "".
@@ -1065,15 +1463,13 @@ func (a *Applier) syncAddrs(ns, dev string, want []string) error {
 // Node returns the node the last Up applied. Down needs only that, so it
 // works even when the plan cannot be loaded.
 func (a *Applier) Node() string {
-	b, _ := os.ReadFile(filepath.Join(a.StateDir, "node"))
+	b, _ := os.ReadFile(a.state(nodeFile))
 	return strings.TrimSpace(string(b))
 }
 
-// Down removes everything the overlay owns on node, found by the ownership
-// markers alone, except the names of namespaces a process is still in: a
-// workload in one is wired again by the next up (systemctl restart runs
-// down, then up). The names of the others go: an adopted one would keep a
-// stopped container's namespace alive, a created one is created again.
+// Down removes everything wlnet owns on node, found by ownership markers
+// alone. Names of namespaces still in use stay, so a restart wires their
+// workloads again.
 func (a *Applier) Down(node string) error {
 	if node == "" {
 		return errors.New("node unknown: no plan and no record of an earlier apply up; pass -node")
@@ -1085,14 +1481,20 @@ func (a *Applier) Down(node string) error {
 	defer unlock()
 	_ = a.flushRouting()
 	names, _ := a.namespacesOf(node)
+	var errs []error
 	for _, name := range names {
-		a.retire(name)
+		errs = append(errs, a.retire(name))
+	}
+	errs = append(errs, a.sweep(node)...)
+	if err := errors.Join(errs...); err != nil {
+		a.notice("%v", err)
 	}
 	_ = a.ip("link", "del", plan.WireGuardLink)
 	_ = a.ip("link", "del", plan.DummyLink)
 	_, _ = a.Run.Run("nft", "delete", "table", "inet", plan.Table)
-	for _, f := range []string{"wlnet.nft", "ruleset.sha256", "node", "incomplete", withdrawnFile} {
-		_ = os.Remove(filepath.Join(a.StateDir, f))
+	for _, f := range []string{loadedFile, rulesetDigest, routingDigest, nodeFile, incompleteFile, withdrawnFile,
+		tablesDir, filtersDir} {
+		_ = os.RemoveAll(a.state(f))
 	}
 	return nil
 }

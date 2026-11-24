@@ -8,13 +8,12 @@
 //   - facts: on a node, prints its facts as a facts.yml fragment.
 //   - apply up|down: on a node, applies the compiled files, or removes
 //     everything wlnet owns.
-//   - watch: on a node, keeps what apply up placed: re-applies when the
-//     table, routes or rules are undone, when an adopted container starts,
-//     and to retry a failed apply.
-//   - check: on a node, reports what apply cannot see: the ruleset as
-//     rendered, peers reachable, forwarding, holders, listeners and their
-//     owners, other firewalls on the overlay's hooks. Exits 1 if anything
-//     needs attention.
+//   - watch: on a node, re-applies when what apply up placed is undone, an
+//     adopted container starts or a workload's namespace changes, and
+//     retries a failed apply.
+//   - check: on a node, reports what apply cannot see, such as the live
+//     ruleset, peer reachability, listeners and other firewalls on the
+//     overlay's hooks. Exits 1 if anything needs attention.
 package main
 
 import (

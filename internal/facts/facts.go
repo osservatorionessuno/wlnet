@@ -175,6 +175,9 @@ func (x *Discoverer) Discover(d *decl.Declarations, node string) (*Result, error
 	}
 
 	if d.Transport.Mode == decl.ModeWireGuard {
+		if err := plan.CheckTransportLink(d.Transport.Link); err != nil {
+			return nil, fmt.Errorf("transport.link: %w", err)
+		}
 		if l := d.Transport.Link; l != "" {
 			key, err := x.Run.Run("wg", "show", l, "public-key")
 			if err != nil {

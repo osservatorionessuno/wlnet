@@ -48,12 +48,8 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	var errs []error
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
-	switch l := d.Transport.Link; {
-	case l == "":
-	case strings.HasPrefix(l, plan.LinkPrefix):
-		add("transport.link: %q starts with %s, the prefix of links wlnet owns and removes", l, plan.LinkPrefix)
-	case !validIfname(l):
-		add("transport.link: %q is not a valid interface name", l)
+	if err := plan.CheckTransportLink(d.Transport.Link); err != nil {
+		add("transport.link: %v", err)
 	}
 	routed := d.Transport.Mode == decl.ModeRouted
 	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
@@ -70,7 +66,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		if routed && n == node && nf.Interface == "" {
 			add("facts.nodes.%s.interface: missing (routed mode routes over it)", n)
 		}
-		if nf.Interface != "" && !validIfname(nf.Interface) {
+		if nf.Interface != "" && !plan.ValidIfname(nf.Interface) {
 			add("facts.nodes.%s.interface: %q is not a valid interface name", n, nf.Interface)
 		}
 		switch {
@@ -593,10 +589,6 @@ func orDefault(v, def int) int {
 
 // maxUID is the largest valid uid, since (uid_t)-1 means no uid.
 const maxUID = 1<<32 - 2
-
-func validIfname(s string) bool {
-	return len(s) <= 15 && s != "." && s != ".." && !strings.ContainsAny(s, "/: \t\n")
-}
 
 func validWireGuardKey(s string) bool {
 	b, err := base64.StdEncoding.DecodeString(s)

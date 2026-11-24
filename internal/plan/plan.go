@@ -23,6 +23,9 @@ const (
 	// the kernel's RTPROT_* list and iproute2's rt_protos, and unrelated to
 	// IP protocol 47 (GRE).
 	RouteProtocol = 47
+	// RouteProtocolName is RouteProtocol's name in
+	// /etc/iproute2/rt_protos.d, as ip prints it.
+	RouteProtocolName = "wlnet"
 	// Table is the single inet nftables table wlnet owns.
 	Table = "wlnet"
 )
@@ -41,6 +44,25 @@ const (
 	// with it.
 	WorkloadLinkPrefix = LinkPrefix + "v"
 )
+
+// ValidIfname reports whether s can name a network interface.
+func ValidIfname(s string) bool {
+	return s != "" && len(s) <= 15 && s != "." && s != ".." && !strings.ContainsAny(s, "/: \t\n")
+}
+
+// CheckTransportLink returns why l cannot be transport.link, the existing
+// WireGuard link the overlay runs over. An empty l means none.
+func CheckTransportLink(l string) error {
+	switch {
+	case l == "":
+		return nil
+	case strings.HasPrefix(l, LinkPrefix):
+		return fmt.Errorf("%q starts with %s, the prefix of links wlnet owns and removes", l, LinkPrefix)
+	case !ValidIfname(l):
+		return fmt.Errorf("%q is not a valid interface name", l)
+	}
+	return nil
+}
 
 // UserTableBase is the first per-user routing table and rule ID on a
 // node; each workload adds its position on the node.
@@ -82,7 +104,8 @@ type Plan struct {
 	ProviderRoutes []Route
 
 	Workloads []Workload
-	// Namespaces the overlay creates and wires (kind namespace).
+	// Namespaces are the netns workloads' namespaces apply creates or
+	// adopts, and wires.
 	Namespaces []Namespace
 
 	Identity  Identity
@@ -159,6 +182,19 @@ type Namespace struct {
 // the container it is adopted from or its owner's Podman user namespace
 // exists.
 func (n Namespace) Waits() bool { return n.Runtime != "" || n.OwnerUID != 0 }
+
+// Batch returns the file holding the routes of a namespace that waits.
+func (n Namespace) Batch() string { return "routes-" + n.Workload + ".batch" }
+
+// BatchOf returns the file holding the routes over dev.
+func (p *Plan) BatchOf(dev string) string {
+	for _, n := range p.Namespaces {
+		if n.Waits() && n.Link == dev {
+			return n.Batch()
+		}
+	}
+	return RoutesBatch
+}
 
 type Spoof struct {
 	Workload string

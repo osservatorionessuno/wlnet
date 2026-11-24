@@ -32,7 +32,7 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 	{
 		var b strings.Builder
 		b.WriteString(header)
-		fmt.Fprintf(&b, "%d wlnet\n", plan.RouteProtocol)
+		fmt.Fprintf(&b, "%d %s\n", plan.RouteProtocol, plan.RouteProtocolName)
 		put("etc/iproute2/rt_protos.d/wlnet.conf", &b, 0o644)
 	}
 
@@ -45,15 +45,9 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 	if p.WireGuard != nil && !p.WireGuard.External {
 		put("etc/wlnet/wireguard.conf", wireguardConf(p.WireGuard), 0o600)
 	}
-	waiting := map[string]bool{}
-	for _, n := range p.Namespaces {
-		if n.Waits() {
-			waiting[n.Link] = true
-			put("etc/wlnet/routes-"+n.Workload+".batch",
-				routesBatch(p, func(dev string) bool { return dev == n.Link }), 0o644)
-		}
+	for name, b := range routesBatches(p) {
+		put("etc/wlnet/"+name, b, 0o644)
 	}
-	put("etc/wlnet/routes.batch", routesBatch(p, func(dev string) bool { return !waiting[dev] }), 0o644)
 
 	if len(p.ProviderRoutes) > 0 {
 		var b strings.Builder
@@ -308,20 +302,28 @@ func wireguardConf(wg *plan.WireGuard) *strings.Builder {
 	return &b
 }
 
-// routesBatch renders the routes whose device keep accepts: all but those
-// of namespaces that wait (adopted, or a rootless user's) in routes.batch,
-// which apply runs as a whole; each of those in routes-<workload>.batch,
-// run only once wired.
-func routesBatch(p *plan.Plan, keep func(dev string) bool) *strings.Builder {
-	var b strings.Builder
-	b.WriteString(header)
-	b.WriteString("# `ip -6 -batch`, after flushing every route of proto wlnet.\n")
-	for _, r := range p.Routes {
-		if keep(r.Dev) {
-			b.WriteString(r.Batch())
+// routesBatches renders the routes into their batches (plan.BatchOf).
+// Every namespace that waits gets a batch, even one with no routes.
+func routesBatches(p *plan.Plan) map[string]*strings.Builder {
+	batches := map[string]*strings.Builder{}
+	batch := func(name string) *strings.Builder {
+		if batches[name] == nil {
+			batches[name] = &strings.Builder{}
+			batches[name].WriteString(header)
+			batches[name].WriteString("# `ip -6 -batch`, after flushing every route of proto wlnet.\n")
+		}
+		return batches[name]
+	}
+	batch(plan.RoutesBatch)
+	for _, n := range p.Namespaces {
+		if n.Waits() {
+			batch(n.Batch())
 		}
 	}
-	return &b
+	for _, r := range p.Routes {
+		batch(p.BatchOf(r.Dev)).WriteString(r.Batch())
+	}
+	return batches
 }
 
 // HostsFile renders hosts as an /etc/hosts fragment, names under domain.

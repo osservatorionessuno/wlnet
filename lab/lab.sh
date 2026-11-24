@@ -159,13 +159,14 @@ cmd_up() {
   mkdir -p "$STATE_DIR"
 
   # The holder process keeps the namespaces alive; a private tmpfs gives
-  # `ip netns` its own /run/netns. Rootless, it covers all of /run (the
-  # user cannot create /run/netns); as root only /run/netns, so the host's
-  # Docker socket stays visible. With a subordinate uid range, a rootless
+  # `ip netns` its own /run/netns, and wlnet its own /run/wlnet. Rootless,
+  # it covers all of /run (the user cannot create either); as root only
+  # those two, so the host's Docker socket stays visible. With a subordinate uid range, a rootless
   # lab maps uids 1..65535 too; without one, only uid 0 exists.
   if [[ $AS_ROOT == 1 ]]; then
     setsid unshare -nm --propagation private \
-      sh -c 'mkdir -p /run/netns && mount -t tmpfs tmpfs /run/netns && exec sleep infinity' \
+      sh -c 'mkdir -p /run/netns /run/wlnet && mount -t tmpfs tmpfs /run/netns &&
+        mount -t tmpfs tmpfs /run/wlnet && exec sleep infinity' \
       </dev/null >/dev/null 2>&1 &
   else
     local maps=()
@@ -175,7 +176,7 @@ cmd_up() {
       info "no /etc/subuid range for $(id -un): only uid 0 in the lab"
     fi
     setsid unshare -rnm --propagation private "${maps[@]}" \
-      sh -c 'mount -t tmpfs tmpfs /run && mkdir /run/netns && exec sleep infinity' \
+      sh -c 'mount -t tmpfs tmpfs /run && mkdir /run/netns /run/wlnet && exec sleep infinity' \
       </dev/null >/dev/null 2>&1 &
   fi
   echo $! >"$PID_FILE"

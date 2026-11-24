@@ -447,9 +447,10 @@ EOF
   node_overlay "$TMP" n1 "$TMP/$mode/n1" apply up 2>"$TMP/fail-up.err" && retried=no-failure
   lab exec n1 -- ip -6 route del fd00:dead::/64 dev lo table "$wtable"
   if [[ $retried == no ]]; then
-    for _ in $(seq 60); do
+    for _ in $(seq 60); do   # the rule back, and the watcher done (its notice comes after)
       sleep 0.25
-      lab exec n1 -- ip -6 rule show | grep -q "lookup $wtable" && { retried=yes; break; }
+      lab exec n1 -- ip -6 rule show | grep -q "lookup $wtable" && grep -q 'apply up complete again' "$TMP/watch-n1.log" &&
+        { retried=yes; break; }
     done
   fi
   if [[ $retried == yes ]] && grep -q "workload web: routing table $wtable" "$TMP/fail-up.err" &&
@@ -561,7 +562,7 @@ sys.exit(0 if (u.st_dev, u.st_ino) == (p.st_dev, p.st_ino) else 1)' "/run/netns/
   serves() {  # a server the user runs in pod's namespace answers web (a declared flow)
     lab exec n2 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/l-pod.pid" \
       setpriv --reuid "$POD_UID" --regid "$POD_UID" --clear-groups \
-      nsenter -t "$(<"$pf")" -U --preserve-credentials --net="/run/netns/$ns" \
+      nsenter -t "$(<"$pf")" -U --preserve-credentials --net="/run/wlnet/netns/$ns" \
       python3 -c "$PROBE_PY" listen tcp "$pod" 8080 >/dev/null 2>&1 &
     local ok=1
     wait_listen n2 "ns:$ns" tcp 8080 2>/dev/null && probe n1 1001 tcp "$pod" 8080 && ok=0

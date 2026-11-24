@@ -3,6 +3,8 @@ package apply
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,54 +14,94 @@ import (
 	"sync"
 	"time"
 
+	"github.com/osservatorionessuno/wlnet/internal/decl"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
-
-// watchedRuntime: the only runtime whose namespaces a plan can adopt.
-const watchedRuntime = "docker"
 
 // adopted returns the containers p adopts namespaces from.
 func adopted(p *plan.Plan) []string {
 	var cs []string
 	for _, n := range p.Namespaces {
-		if n.Runtime == watchedRuntime {
+		if n.Runtime == decl.NetnsRuntime {
 			cs = append(cs, n.Container)
 		}
 	}
 	return cs
 }
 
-// Watch keeps the node as planned between deploys, re-applying when
-//   - the last apply up was incomplete (failed, or left a workload
-//     waiting), until one is complete;
-//   - the overlay's table no longer holds what apply loaded: another tool
-//     flushed the ruleset (a stock nftables.service restart does), or the
-//     table was edited;
-//   - a container whose namespace the plan adopts starts: a restarted
-//     container has a new namespace to wire; and
-//   - a rootless user's Podman user namespace appeared or changed.
+// Watch keeps the node as planned between deploys. It re-applies when:
+//   - the last apply up was incomplete, until one is complete;
+//   - the overlay's table differs from what apply loaded (a stock
+//     nftables.service restart flushes the ruleset);
+//   - a container whose namespace the plan adopts starts, since it has a
+//     new namespace to wire;
+//   - a rootless user's Podman user namespace appeared or changed;
+//   - the overlay's routes or rules differ from what apply left.
 //
-// One loop decides and applies (see keep); everything else only tells it
-// that something happened: nftables' events, the container runtime's, and
-// the time. So no two decisions ever run at once, and a withdrawal holds
-// until the loop that made it says otherwise. The plan is read from Dir for
-// every apply, never kept: a redeploy takes effect at the next event. Watch
-// returns when ctx is done and every loop has ended, so an apply under way
-// finishes first.
+// A link the overlay routes over coming back cuts a failed apply's backoff
+// short. A single loop (keep) decides and applies; the event sources only
+// signal it, so decisions never run concurrently and a withdrawal holds
+// until that loop lifts it. The plan is read from Dir for every apply, so a
+// redeploy takes effect at the next event. Watch returns once ctx is done
+// and every loop has ended, after any apply under way.
 func (a *Applier) Watch(ctx context.Context) error {
-	table := make(chan struct{}, 1)
-	started := make(chan string, 16)
+	s := signals{
+		table:   make(chan struct{}, 1),
+		routing: make(chan struct{}, 1),
+		links:   make(chan struct{}, 1),
+		started: make(chan string, 16),
+	}
+	// Routing and link events come in bursts and are debounced. Table
+	// events are not: any delay is time without the filter.
+	const settle = 250 * time.Millisecond
+	routing, links := make(chan struct{}, 1), make(chan struct{}, 1)
 	var wg sync.WaitGroup
 	for _, source := range []func(){
-		func() { a.follow(ctx, func() { signal(table) }, "nft", "monitor") },
-		func() { a.watchContainers(ctx, started) },
+		func() { a.follow(ctx, func() { signal(s.table) }, "nft", "monitor") },
+		func() { a.follow(ctx, func() { signal(routing) }, "ip", "-6", "monitor", "route", "rule") },
+		func() { settled(ctx, settle, routing, s.routing) },
+		func() { a.follow(ctx, func() { signal(links) }, "ip", "monitor", "link", "address") },
+		func() { settled(ctx, settle, links, s.links) },
+		func() { a.watchContainers(ctx, s.started) },
 	} {
 		wg.Add(1)
 		go func() { defer wg.Done(); source() }()
 	}
-	a.keep(ctx, &keeper{now: time.Now}, table, started)
+	a.keep(ctx, &keeper{now: time.Now}, s)
 	wg.Wait()
 	return nil
+}
+
+// signals carries the event sources' wake-ups to the loop.
+type signals struct {
+	table, routing, links chan struct{}
+	started               chan string
+}
+
+// settled forwards a signal from in to out once in has been quiet for d,
+// or a second after the first signal if events never pause.
+func settled(ctx context.Context, d time.Duration, in <-chan struct{}, out chan<- struct{}) {
+	const latest = time.Second
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-in:
+		}
+		deadline := time.After(latest)
+		for done := false; !done; {
+			select {
+			case <-ctx.Done():
+				return
+			case <-in:
+				continue
+			case <-time.After(d):
+			case <-deadline:
+			}
+			done = true
+		}
+		signal(out)
+	}
 }
 
 // signal does a non-blocking send on a one-slot channel, so a burst of
@@ -73,18 +115,53 @@ func signal(c chan<- struct{}) {
 
 const minGap, maxGap = 5 * time.Second, time.Minute
 
-// burst repairs of the table in a row are made at once: a tool that
-// reloads in steps undoes the table more than once (a stock
-// nftables.service restart flushes the ruleset twice).
+// grow returns the backoff wait after d: lo first, then doubling up to hi.
+func grow(d, lo, hi time.Duration) time.Duration {
+	if d == 0 {
+		return lo
+	}
+	return min(2*d, hi)
+}
+
+// burst is how many quick repairs in a row are made at once. A stock
+// nftables.service restart flushes the ruleset twice.
 const burst = 3
+
+// repairs tracks how often something the watcher puts back, the table or
+// the routing, keeps being undone.
+type repairs struct {
+	last  time.Time
+	gap   time.Duration // least time between repairs; doubles while undos continue
+	quick int           // repairs in a row, each within gap of the previous
+}
+
+// undone records an undo at now. Within the burst it returns the zero time:
+// repair now. Past the burst it returns when to repair and a description
+// for the notice, and doubles the gap. An undo at least gap after the last
+// repair resets the count.
+func (r *repairs) undone(now time.Time) (time.Time, string) {
+	if r.last.IsZero() || now.Sub(r.last) >= r.gap {
+		r.gap, r.quick = minGap, 0
+	}
+	r.quick++
+	if r.quick > burst {
+		at, times := r.last.Add(r.gap), strconv.Itoa(r.quick)+" times within "+r.gap.String()+" of each other"
+		r.gap = grow(r.gap, minGap, maxGap)
+		return at, times
+	}
+	r.last = now
+	return time.Time{}, ""
+}
 
 // trigger is what woke the loop.
 type trigger int
 
 const (
-	onTable trigger = iota // nftables changed: the table may have drifted
-	onStart                // a container started ("" for any: the runtime's stream began)
-	onTick                 // the time: retries, rootless users' Podman user namespaces
+	onTable   trigger = iota // nftables changed
+	onStart                  // a container started; "" means the runtime's event stream began
+	onTick                   // periodic look: retries, rootless users' Podman user namespaces
+	onRouting                // routes or rules changed
+	onLink                   // a link or address changed
 )
 
 // observation is what the loop reads before deciding. Fields after
@@ -95,7 +172,12 @@ type observation struct {
 	incomplete string // why the last apply up was incomplete, or ""
 	drifted    bool   // onTable: the table differs from what apply loaded
 	adopted    bool   // onStart: the plan adopts the container
-	owners     bool   // onTick: a rootless user's Podman user namespace changed
+	namespaces bool   // onTick: apply up would change a planned namespace (see Stand)
+	// onRouting, and onTick when a backed-off routing repair is due.
+	routing bool
+	// onLink: usability of each link the overlay routes over (see
+	// carriers); nil if unreadable.
+	carriers map[string]bool
 }
 
 type action int
@@ -109,12 +191,8 @@ const (
 // keeper holds the loop's state and makes its decisions without side
 // effects, so it can be tested with a fake clock.
 type keeper struct {
-	now func() time.Time
-	// The table's repairs: the last one, the least time between them
-	// (doubling while something keeps undoing it), how many in a row.
-	last  time.Time
-	gap   time.Duration
-	quick int
+	now   func() time.Time
+	table repairs
 	// until is when this watcher's withdrawal ends; zero if it did not
 	// withdraw.
 	until time.Time
@@ -125,6 +203,15 @@ type keeper struct {
 	reported string
 	// tick is the next periodic look. Events never push it back.
 	tick time.Time
+	// Routing repairs back off like the table's, but past the burst they
+	// wait until routingAt instead of withdrawing: a missing route already
+	// stops traffic.
+	routing   repairs
+	routingAt time.Time
+	// carriers is the last reading of the links the overlay routes over;
+	// woke is when a link coming back last cut a retry short.
+	carriers map[string]bool
+	woke     time.Time
 }
 
 func failure(why string) bool { return why != "" && !strings.HasPrefix(why, waitingFor) }
@@ -135,12 +222,24 @@ func (k *keeper) decide(now time.Time, tr trigger, o observation) (action, strin
 		k.ticked(now)
 	}
 	if !o.up {
-		// Stopped, or never started: nothing to keep, and nothing kept from
-		// before for when it is started again.
-		*k = keeper{now: k.now, tick: k.tick}
+		// Nothing to keep. Reset everything except the tick and the links'
+		// baseline.
+		*k = keeper{now: k.now, tick: k.tick, carriers: k.carriers}
+		if tr == onLink && o.carriers != nil {
+			k.carriers = o.carriers
+		}
 		return none, ""
 	}
+	if !failure(o.incomplete) {
+		// Whoever cleared the failure, a failure that comes back is new.
+		k.retryAt, k.wait, k.reported = time.Time{}, 0, ""
+	}
 	if o.withdrawn {
+		if tr == onLink && o.carriers != nil {
+			// Kept current while withdrawn, so a link lost and regained
+			// meanwhile is seen coming back.
+			k.carriers = o.carriers
+		}
 		if !k.until.IsZero() {
 			if now.Before(k.until) {
 				// Everything waits for the backoff to end, or the overlay
@@ -148,7 +247,7 @@ func (k *keeper) decide(now time.Time, tr trigger, o observation) (action, strin
 				// removing it.
 				return none, ""
 			}
-			k.until, k.last = time.Time{}, now
+			k.until, k.table.last = time.Time{}, now
 			return doApply, "the backoff is over: re-applying"
 		}
 		// Withdrawn by a watcher that stopped before putting it back, or by
@@ -170,18 +269,11 @@ func (k *keeper) decide(now time.Time, tr trigger, o observation) (action, strin
 		if !o.drifted {
 			return none, ""
 		}
-		if k.last.IsZero() || now.Sub(k.last) >= k.gap {
-			k.gap, k.quick = minGap, 0
+		if at, times := k.table.undone(now); !at.IsZero() {
+			k.until = at
+			return doWithdraw, "table inet " + plan.Table + " undone " + times +
+				": overlay withdrawn, re-applying in " + at.Sub(now).Round(time.Second).String()
 		}
-		k.quick++
-		if k.quick > burst {
-			k.until = k.last.Add(k.gap)
-			msg := "table inet " + plan.Table + " undone " + strconv.Itoa(k.quick) + " times within " +
-				k.gap.String() + " of each other: overlay withdrawn, re-applying in " + k.until.Sub(now).Round(time.Second).String()
-			k.gap = min(2*k.gap, maxGap)
-			return doWithdraw, msg
-		}
-		k.last = now
 		return doApply, "table inet " + plan.Table + " is not what apply loaded (deleted, flushed or edited): re-applying"
 	case onStart:
 		if o.adopted {
@@ -192,11 +284,52 @@ func (k *keeper) decide(now time.Time, tr trigger, o observation) (action, strin
 			if !now.Before(k.retryAt) {
 				return doApply, ""
 			}
-		} else if o.owners {
-			return doApply, "a rootless user's Podman user namespace changed: re-applying"
+		} else if o.namespaces {
+			return doApply, "a namespace is not as planned (gone, not in its owner's user namespace, unpublished, or able to stop waiting): re-applying"
+		}
+		if k.routingDue(now) {
+			k.routingAt = time.Time{}
+			if o.routing {
+				k.routing.last = now
+				return doApply, "the overlay's routes and rules not what apply left, after the backoff: re-applying"
+			}
+		}
+	case onRouting:
+		if !o.routing {
+			return none, ""
+		}
+		if !k.routingAt.IsZero() {
+			return none, "" // backing off; onTick handles it when due
+		}
+		if at, times := k.routing.undone(now); !at.IsZero() {
+			k.routingAt = at
+			return none, "the overlay's routes and rules undone " + times +
+				": re-applying in " + at.Sub(now).Round(time.Second).String()
+		}
+		return doApply, "the overlay's routes and rules not what apply left (deleted or changed by something else): re-applying"
+	case onLink:
+		if o.carriers == nil {
+			return none, "" // keep the last good reading as the baseline
+		}
+		before := k.carriers
+		k.carriers = o.carriers
+		if before != nil && usableAgain(before, o.carriers) && failure(o.incomplete) &&
+			(k.woke.IsZero() || now.Sub(k.woke) >= max(k.wait, minGap)) {
+			// A failed apply most likely waited for this link, so retry now
+			// rather than at the end of a backoff grown during the outage.
+			// Only retryAt moves, not wait, and a flapping link wakes it at
+			// most once per backoff period, so a failure only an operator can
+			// clear keeps backing off.
+			k.retryAt, k.woke = now, now
+			return doApply, "a link the overlay routes over is back: retrying now"
 		}
 	}
 	return none, ""
+}
+
+// routingDue reports whether a backed-off routing repair is due.
+func (k *keeper) routingDue(now time.Time) bool {
+	return !k.routingAt.IsZero() && !now.Before(k.routingAt)
 }
 
 // applied updates the retry schedule after an apply, given the recorded
@@ -204,14 +337,13 @@ func (k *keeper) decide(now time.Time, tr trigger, o observation) (action, strin
 // notice: each failure reason once, and the recovery once, whoever
 // recorded the failure.
 func (k *keeper) applied(now time.Time, was, why string) string {
+	k.routingAt = time.Time{} // the apply placed the routing
 	msg := ""
 	switch {
 	case failure(why):
-		if k.retryAt.IsZero() {
-			k.wait = minGap
-		} else {
-			k.wait = min(2*k.wait, maxGap)
-		}
+		// The backoff starts from wait, not retryAt: a link wake sets
+		// retryAt for a failure recorded elsewhere, with no wait to double.
+		k.wait = grow(k.wait, minGap, maxGap)
 		k.retryAt = now.Add(k.wait)
 		if why != k.reported {
 			msg = "apply up failed, retrying " + minGap.String() + " to " + maxGap.String() +
@@ -230,11 +362,17 @@ func (k *keeper) applied(now time.Time, was, why string) string {
 // ticked schedules the next periodic look minGap after now.
 func (k *keeper) ticked(now time.Time) { k.tick = now.Add(minGap) }
 
-// next: when the loop should look again with nothing happening: at the
-// next tick, sooner for a backoff or retry due.
+// next returns how long until the loop should look without an event: the
+// next tick, or sooner for a deadline decide acts on. It must include only
+// such deadlines, or the loop would spin. While withdrawn, that is only
+// until; otherwise retryAt and routingAt.
 func (k *keeper) next(now time.Time) time.Duration {
+	deadlines := []time.Time{k.retryAt, k.routingAt}
+	if !k.until.IsZero() {
+		deadlines = []time.Time{k.until}
+	}
 	d := k.tick.Sub(now)
-	for _, t := range []time.Time{k.until, k.retryAt} {
+	for _, t := range deadlines {
 		if !t.IsZero() {
 			d = min(d, t.Sub(now))
 		}
@@ -245,7 +383,7 @@ func (k *keeper) next(now time.Time) time.Duration {
 // keep is the loop. It waits for a trigger, observes, lets k decide, and is
 // the only caller that applies or withdraws. It looks at once on start,
 // since things may have changed while nothing watched.
-func (a *Applier) keep(ctx context.Context, k *keeper, table <-chan struct{}, started <-chan string) {
+func (a *Applier) keep(ctx context.Context, k *keeper, s signals) {
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	first := true
@@ -254,14 +392,21 @@ func (a *Applier) keep(ctx context.Context, k *keeper, table <-chan struct{}, st
 		select {
 		case <-ctx.Done():
 			return
-		case <-table:
+		case <-s.table:
 			tr = onTable
-		case name = <-started:
+		case <-s.routing:
+			tr = onRouting
+		case <-s.links:
+			tr = onLink
+		case name = <-s.started:
 			tr = onStart
 		case <-timer.C:
 			if first {
+				// Read the links for a baseline, so one that comes back
+				// after starting during an outage is seen coming back.
 				first = false
 				a.step(k, onTable, "")
+				a.step(k, onLink, "")
 			}
 		}
 		a.step(k, tr, name)
@@ -271,10 +416,16 @@ func (a *Applier) keep(ctx context.Context, k *keeper, table <-chan struct{}, st
 
 // step observes, decides and acts once.
 func (a *Applier) step(k *keeper, tr trigger, container string) {
+	// One clock reading, so observe and decide agree on what is due.
+	now := k.now()
 	o := observation{
-		up:         Exists(filepath.Join(a.StateDir, "node")),
+		up:         a.isUp(),
 		withdrawn:  a.Withdrawn(),
 		incomplete: a.Incomplete(),
+	}
+	if tr == onLink {
+		// Read even when withdrawn or down, to keep the baseline current.
+		o.carriers = a.carriers()
 	}
 	if o.up && !o.withdrawn {
 		switch tr {
@@ -285,11 +436,14 @@ func (a *Applier) step(k *keeper, tr trigger, container string) {
 				o.adopted = container == "" && len(adopted(p)) > 0 || slices.Contains(adopted(p), container)
 			}
 		case onTick:
-			o.owners = !failure(o.incomplete) && a.ownersChanged()
+			o.namespaces = !failure(o.incomplete) && a.namespacesChanged()
+			o.routing = k.routingDue(now) && a.routingDrifted()
+		case onRouting:
+			o.routing = a.routingDrifted()
 		}
 	}
-	act, msg := k.decide(k.now(), tr, o)
-	if act != none && msg != "" {
+	act, msg := k.decide(now, tr, o)
+	if msg != "" {
 		a.notice("watch: %s", msg)
 	}
 	switch act {
@@ -299,7 +453,11 @@ func (a *Applier) step(k *keeper, tr trigger, container string) {
 		if tr == onStart && container != "" {
 			a.notice("watch: %s started", container)
 		}
-		if err := a.applyFromDisk(); err != nil && o.drifted {
+		err := a.applyFromDisk()
+		if errors.Is(err, errStopped) {
+			return // apply down came first
+		}
+		if err != nil && o.drifted {
 			// The table is gone and the plan does not load, for example
 			// after a binary upgrade before the plan is recompiled. Fail
 			// closed; the first apply that loads the filter lifts this.
@@ -312,16 +470,17 @@ func (a *Applier) step(k *keeper, tr trigger, container string) {
 	}
 }
 
-// applyFromDisk loads the plan and applies it, if the overlay is up; the
-// outcome is in the record (a plan that does not load, too, which it also
-// returns.
+// applyFromDisk loads the plan and re-applies it, recording the outcome,
+// including a load failure. It returns only the load error or errStopped.
 func (a *Applier) applyFromDisk() error {
 	p, err := a.Load()
 	if err != nil {
 		a.failed(err.Error())
 		return err
 	}
-	_ = a.reapply(p) // recorded by apply; logged by the loop, once per reason
+	if err := a.reapply(p); errors.Is(err, errStopped) {
+		return err
+	}
 	return nil
 }
 
@@ -336,15 +495,98 @@ func (a *Applier) withdrawNow() {
 	}
 	defer unlock()
 	node := a.Node()
-	if node == "" || !Exists(filepath.Join(a.StateDir, "node")) {
+	if node == "" {
 		return
 	}
-	if err := os.WriteFile(filepath.Join(a.StateDir, withdrawnFile), nil, 0o644); err != nil {
+	if err := os.WriteFile(a.state(withdrawnFile), nil, 0o644); err != nil {
 		// Without the mark, nothing would bring the overlay back.
 		a.notice("watch: not withdrawing: cannot mark it: %v", err)
 		return
 	}
 	a.withdraw(node)
+}
+
+// routingDrifted reports whether the overlay's routes or rules differ from
+// what apply last left. Unlike drifted, a read failure is not drift: ip
+// failing says nothing about the routes, and re-applying would not help.
+func (a *Applier) routingDrifted() bool {
+	unlock, err := a.Shared()
+	if err != nil {
+		return false
+	}
+	defer unlock()
+	want, err := a.recorded(routingDigest)
+	if err != nil {
+		return false
+	}
+	got, err := a.RoutingDigest()
+	return err == nil && got != want
+}
+
+// carriers reports whether each link the overlay routes over is usable: up
+// with a carrier and, if a route reaches a next hop over it, holding a
+// global IPv6 address, since the kernel accepts a next hop only once its
+// link has an address in its subnet. It does not use ip -6, which omits
+// links without IPv6 addresses, such as an IPv4-only WireGuard link. It
+// returns nil if the links cannot be read.
+func (a *Applier) carriers() map[string]bool {
+	p, err := a.Load()
+	if err != nil {
+		return nil
+	}
+	out, err := a.Run.Run("ip", "-j", "addr", "show")
+	type addr struct {
+		Family string `json:"family"`
+		Scope  string `json:"scope"`
+	}
+	var links []struct {
+		Name  string   `json:"ifname"`
+		Flags []string `json:"flags"`
+		Addrs []addr   `json:"addr_info"`
+	}
+	if err != nil || json.Unmarshal([]byte(orEmpty(out)), &links) != nil {
+		return nil
+	}
+	needsAddr := carrierLinks(p)
+	usable := map[string]bool{}
+	for dev := range needsAddr {
+		usable[dev] = false
+	}
+	for _, l := range links {
+		needs, ours := needsAddr[l.Name]
+		if !ours || !slices.Contains(l.Flags, "UP") || !slices.Contains(l.Flags, "LOWER_UP") {
+			continue
+		}
+		addressed := slices.ContainsFunc(l.Addrs, func(ad addr) bool { return ad.Family == "inet6" && ad.Scope == "global" })
+		usable[l.Name] = !needs || addressed
+	}
+	return usable
+}
+
+// carrierLinks returns the links the overlay's traffic leaves by, excluding
+// workload interfaces, mapped to whether a route reaches a next hop over
+// that link.
+func carrierLinks(p *plan.Plan) map[string]bool {
+	links := map[string]bool{}
+	if t := p.Identity.TransportLink; t != "" && !strings.HasPrefix(t, plan.WorkloadLinkPrefix) {
+		links[t] = false
+	}
+	for _, r := range p.Routes {
+		if r.Dev != "" && !strings.HasPrefix(r.Dev, plan.WorkloadLinkPrefix) {
+			links[r.Dev] = links[r.Dev] || r.Via.IsValid()
+		}
+	}
+	return links
+}
+
+// usableAgain reports whether some link is usable now and was not before.
+func usableAgain(before, now map[string]bool) bool {
+	for dev, ok := range now {
+		if ok && !before[dev] {
+			return true
+		}
+	}
+	return false
 }
 
 // drifted reports whether the table is gone or differs from what apply
@@ -356,32 +598,44 @@ func (a *Applier) drifted() bool {
 		return false
 	}
 	defer unlock()
-	want, err := os.ReadFile(filepath.Join(a.StateDir, "ruleset.sha256"))
+	want, err := a.recorded(rulesetDigest)
 	if err != nil {
 		return false
 	}
 	got, err := a.Digest()
-	return err != nil || got != strings.TrimSpace(string(want))
+	return err != nil || got != want
 }
 
-// ownersChanged: a rootless workload's namespace would change at the next
-// apply up: its user has a usable Podman user namespace it is not in, and
-// no process is in it any more. A few stat and ioctl calls, no apply.
-func (a *Applier) ownersChanged() bool {
+// namespacesChanged reports whether apply up would change a planned
+// namespace (see Stand): recreate it, wire one recorded as waiting that no
+// longer waits, or publish one missing from its JoinPath. It only reads.
+func (a *Applier) namespacesChanged() bool {
+	// Between an apply's unpublish and publish, a path would read as gone.
+	unlock, err := a.Shared()
+	if err != nil {
+		return false
+	}
+	defer unlock()
 	p, err := a.Load()
 	if err != nil {
 		return false
 	}
+	why := a.Incomplete()
+	waiting := strings.Split(strings.TrimPrefix(why, waitingFor), ", ")
 	for _, n := range p.Namespaces {
-		if n.OwnerUID == 0 {
+		if n.Runtime != "" {
 			continue
 		}
-		userns, current, _ := a.Owned(n)
-		if userns == nil {
-			continue
+		s := a.Stand(n)
+		s.Close()
+		if s.Do == Create {
+			return true
 		}
-		_ = userns.Close()
-		if !current && a.InUse(n.Name) == "" {
+		if strings.HasPrefix(why, waitingFor) && slices.Contains(waiting, n.Workload) && !s.Waits {
+			return true
+		}
+		id := NamespaceID(filepath.Join(a.NetnsDir, n.Name))
+		if s.Publishes(n) && NamespaceID(a.JoinPath(n.Name)) != id {
 			return true
 		}
 	}
@@ -393,9 +647,8 @@ func (a *Applier) ownersChanged() bool {
 // bytes so no line can be too long. A monitor that keeps exiting at once
 // is restarted with backoff.
 func (a *Applier) follow(ctx context.Context, notify func(), name string, args ...string) {
-	const quiet = time.Second
 	command := strings.Join(append([]string{name}, args...), " ")
-	restart := quiet // doubles while the monitor keeps ending at once
+	var r restarter
 	for ctx.Err() == nil {
 		started := time.Now()
 		cmd := exec.CommandContext(ctx, name, args...)
@@ -404,9 +657,9 @@ func (a *Applier) follow(ctx context.Context, notify func(), name string, args .
 			err = cmd.Start()
 		}
 		if err != nil {
-			a.notice("watch: %s: %v; retrying in %s", command, err, restart)
-			sleep(ctx, restart)
-			restart = min(2*restart, maxGap)
+			wait := r.next(0)
+			a.notice("watch: %s: %v; retrying in %s", command, err, wait)
+			sleep(ctx, wait)
 			continue
 		}
 		notify()
@@ -424,14 +677,23 @@ func (a *Applier) follow(ctx context.Context, notify func(), name string, args .
 		if ctx.Err() != nil {
 			return
 		}
-		if time.Since(started) > maxGap {
-			restart = quiet
-		} else {
-			restart = min(2*restart, maxGap)
-		}
-		a.notice("watch: %s stopped; restarting it in %s", command, restart)
-		sleep(ctx, restart)
+		wait := r.next(time.Since(started))
+		a.notice("watch: %s stopped; restarting it in %s", command, wait)
+		sleep(ctx, wait)
 	}
+}
+
+// restarter backs off restarting a monitor or event stream: from a second,
+// doubling up to maxGap. A run longer than maxGap resets it.
+type restarter struct{ wait time.Duration }
+
+// next returns the wait after an attempt that ran for ran.
+func (r *restarter) next(ran time.Duration) time.Duration {
+	if ran > maxGap {
+		r.wait = 0
+	}
+	r.wait = grow(r.wait, time.Second, maxGap)
+	return r.wait
 }
 
 // watchContainers sends container start events, and "" whenever the
@@ -440,7 +702,6 @@ func (a *Applier) follow(ctx context.Context, notify func(), name string, args .
 // cause a reload loop. Each stream replays events from just before it
 // starts.
 func (a *Applier) watchContainers(ctx context.Context, started chan<- string) {
-	const minWait, maxWait = time.Second, time.Minute
 	tell := func(name string) bool {
 		select {
 		case started <- name:
@@ -449,16 +710,16 @@ func (a *Applier) watchContainers(ctx context.Context, started chan<- string) {
 			return false
 		}
 	}
-	wait := minWait
+	var r restarter
 	for ctx.Err() == nil {
 		if p, err := a.Load(); err != nil || len(adopted(p)) == 0 {
-			sleep(ctx, maxWait)
+			sleep(ctx, maxGap)
 			continue
 		}
-		if _, err := a.Run.Run(watchedRuntime, "info", "--format", "{{.ServerVersion}}"); err != nil {
-			a.notice("watch: %s not reachable, retrying in %s", watchedRuntime, wait)
+		if _, err := a.Run.Run(decl.NetnsRuntime, "info", "--format", "{{.ServerVersion}}"); err != nil {
+			wait := r.next(0)
+			a.notice("watch: %s not reachable, retrying in %s", decl.NetnsRuntime, wait)
 			sleep(ctx, wait)
-			wait = min(2*wait, maxWait)
 			continue
 		}
 		since := time.Now().Unix()
@@ -467,14 +728,7 @@ func (a *Applier) watchContainers(ctx context.Context, started chan<- string) {
 		}
 		began := time.Now()
 		a.events(ctx, since, tell)
-		// A stream that ends at once (the daemon going away) backs off;
-		// one that ran for a while starts over at once.
-		if time.Since(began) > maxWait {
-			wait = minWait
-		} else {
-			sleep(ctx, wait)
-			wait = min(2*wait, maxWait)
-		}
+		sleep(ctx, r.next(time.Since(began)))
 	}
 }
 
@@ -484,7 +738,7 @@ func (a *Applier) events(ctx context.Context, since int64, tell func(string) boo
 	// loop stops early.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, watchedRuntime, "events", "--since", strconv.FormatInt(since, 10),
+	cmd := exec.CommandContext(ctx, decl.NetnsRuntime, "events", "--since", strconv.FormatInt(since, 10),
 		"--filter", "type=container", "--filter", "event=start", "--format", "{{.Actor.Attributes.name}}")
 	out, err := cmd.StdoutPipe()
 	if err != nil {
