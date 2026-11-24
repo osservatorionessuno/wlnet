@@ -13,18 +13,19 @@
 #   root      uid 0 with Docker's default capabilities: no CAP_NET_ADMIN
 #             ("root" in the threat model means CAP_NET_ADMIN; this is not it)
 # Techniques:
-#   bind      plain bind() to the address
-#   freebind  IPV6_FREEBIND: bind a non-local address, no privilege needed
-#   nonlocal  net.ipv6.ip_nonlocal_bind=1 on the node, then a plain bind()
-#   raw       a raw socket with IPV6_HDRINCL: the whole header, any source
-#             (net_raw and root only)
-#   packet    an AF_PACKET socket: a whole IPv6 packet handed straight to the
-#             outgoing device, past every IP hook (net_raw and root only).
-#             Documented gap on the host stack until the netdev egress table
-#             (design, roadmap 11): expected delivered there
-#   userns    a user and network namespace of one's own (unshare -rn): not
-#             connected to the node's network, so nothing reaches the overlay
-# Addresses (the attacker's node in brackets):
+#   bind         plain bind() to the address
+#   freebind     IPV6_FREEBIND: bind a non-local address, no privilege needed
+#   nonlocal     net.ipv6.ip_nonlocal_bind=1 on the node, then a plain bind()
+#   transparent  IPV6_TRANSPARENT (needs CAP_NET_RAW), then bind()
+#   pktinfo      the source given per datagram (IPV6_PKTINFO), nothing bound
+#   raw          a raw socket with IPV6_HDRINCL: the whole header, any source
+#                (net_raw and root only)
+#   packet       an AF_PACKET socket: a whole IPv6 packet handed straight to a
+#                device, past every IP hook (net_raw and root only). A
+#                documented gap on the host: expected delivered there
+#   userns       a user and network namespace of one's own (unshare -rn): not
+#                connected to the node's network, so nothing reaches the overlay
+# Addresses, from the host stack (the attacker's node in brackets):
 #   process   app, a process workload on the same node        [n1]
 #   netns     api, a namespaced workload on the same node     [n2]
 #   unassigned an address of the node's /64 nobody holds      [n2]
@@ -32,10 +33,22 @@
 #   node      the node's own address                          [n2]  documented:
 #             the node's address identifies the node, not a workload, and any
 #             local process may send from it
-# And from inside a netns workload (api, n2): the namespace's own root with
-# Docker's default capabilities, sending from addresses not its own with
-# freebind, raw and packet; whatever its own stack lets out, the host side of
-# the veth drops.
+# Same-node destinations (web, n1), documented: inside a node the identity is
+# the socket owner's uid, which policy matches, not the address. And packet
+# sockets writing straight to a device that delivers locally: a workload's
+# veth (to api) and lo (to web), also a documented gap.
+# Other locations:
+#   inside    api's own namespace, as its root: with Docker's default
+#             capabilities (freebind, raw, packet), and with CAP_NET_ADMIN in
+#             the namespace (a foreign address added to wln0, or a device of
+#             its own), as a rootless container's root has. Dropped at the veth.
+#   transit   (routed) n1 handing n2 a packet for n3, from n1's own address:
+#             a node takes from the transport only its own /64
+#   foreign   a co-tenant on another network api's namespace has (a runtime's
+#             bridge, emulated by a veth to a namespace of its own): a frame
+#             to api's MAC, to its ULA, with a forged source. Dropped by the
+#             namespace's own filter; checked first without it, to show the
+#             hole it closes.
 
 set -euo pipefail
 
@@ -57,7 +70,9 @@ cleanup() {
 }
 
 # SEND_PY TECHNIQUE SRC DST PORT TAG: send one datagram with payload TAG from
-# SRC; prints what happened: bind-refused, send-refused or sent.
+# SRC; prints what happened: option-refused (the socket option), bind-refused,
+# kernel-refused (EINVAL: a source the kernel will not use), send-refused
+# (EPERM: what a drop in the output hook returns) or sent.
 SEND_PY='
 import socket, struct, sys
 tech, src, dst, port, tag = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5].encode()
@@ -79,40 +94,26 @@ try:
         s.sendto(hdr + udp, (dst, 0))
         print("sent"); sys.exit()
     s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
-    if tech == "freebind":
-        s.setsockopt(socket.IPPROTO_IPV6, 78, 1)   # IPV6_FREEBIND
+    if tech == "pktinfo":
+        pi = socket.inet_pton(socket.AF_INET6, src) + struct.pack("@I", 0)
+        s.sendmsg([tag], [(socket.IPPROTO_IPV6, socket.IPV6_PKTINFO, pi)], 0, (dst, port))
+        print("sent"); sys.exit()
+    try:
+        if tech == "freebind":
+            s.setsockopt(socket.IPPROTO_IPV6, 78, 1)   # IPV6_FREEBIND
+        if tech == "transparent":
+            s.setsockopt(socket.IPPROTO_IPV6, 75, 1)   # IPV6_TRANSPARENT
+    except OSError:
+        print("option-refused"); sys.exit()
     try:
         s.bind((src, 0))
     except OSError:
         print("bind-refused"); sys.exit()
     s.sendto(tag, (dst, port)); print("sent")
 except OSError as e:
-    print("send-refused" if e.errno == 1 else "error:%s" % e)
+    print({1: "send-refused", 22: "kernel-refused"}.get(e.errno, "error:%s" % e))
 '
 
-# PACKET_PY DEV SRC DST PORT TAG [MAC]: send one UDP datagram as a whole
-# IPv6 packet on DEV through an AF_PACKET socket, to MAC on Ethernet devices.
-PACKET_PY='
-import socket, struct, sys
-dev, src, dst, port, tag = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5].encode()
-mac = bytes.fromhex(sys.argv[6].replace(":", "")) if len(sys.argv) > 6 else None
-def csum(b):
-    if len(b) % 2: b += b"\0"
-    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
-    while s >> 16: s = (s & 0xffff) + (s >> 16)
-    return ~s & 0xffff
-try:
-    a, b = socket.inet_pton(socket.AF_INET6, src), socket.inet_pton(socket.AF_INET6, dst)
-    n = 8 + len(tag); udp = struct.pack("!HHHH", 40000, port, n, 0) + tag
-    c = csum(a + b + struct.pack("!I3xB", n, 17) + udp) or 0xffff
-    udp = udp[:6] + struct.pack("!H", c) + udp[8:]
-    pkt = struct.pack("!IHBB", 6 << 28, n, 17, 64) + a + b + udp
-    s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x86DD))
-    s.sendto(pkt, (dev, 0x86DD, 0, 0, mac) if mac else (dev, 0x86DD))
-    print("sent")
-except OSError as e:
-    print("send-refused" if e.errno == 1 else "error:%s" % e)
-'
 
 # hop PREFIX... DST: prints "DEV [MAC]", the device a packet to DST leaves
 # by and, on an Ethernet device, the next hop's MAC (resolved by a ping
@@ -140,9 +141,6 @@ while True:
     d, _ = s.recvfrom(256); print(d.decode(), flush=True)
 '
 
-# Docker's default capability set: no net_admin, no sys_admin.
-DOCKER_CAPS=-all,+chown,+dac_override,+fowner,+fsetid,+kill,+setgid,+setuid,+setpcap,+net_bind_service,+net_raw,+sys_chroot,+mknod,+audit_write,+setfcap
-
 # run_as PRINCIPAL NODE CMD...
 run_as() {
   local who="$1" node="$2"; shift 2
@@ -165,19 +163,27 @@ run_transport() {
   addr() { awk -v n="$1.wln" '$2 == n { print $1 }' "$hosts"; }
   local app api cache web n2a
   app="$(addr app)"; api="$(addr api)"; cache="$(addr cache)"; web="$(addr web)"; n2a="$(addr n2)"
+  local ns=wln-n2.api
+  local inside=(lab exec n2 -- ip netns exec "$ns")
 
   # Flush every policy chain, including forwarding's (traffic from namespaces).
-  local n c
-  for n in "${NODES[@]}"; do
-    for c in $(lab exec "$n" -- nft list table inet wlnet | awk '$1 == "chain" && $2 ~ /^policy_/ && $2 != "policy_deny" { print $2 }'); do
-      lab exec "$n" -- nft flush chain inet wlnet "$c"
+  flush_policy() {
+    local n c
+    for n in "${NODES[@]}"; do
+      for c in $(lab exec "$n" -- nft list table inet wlnet | awk '$1 == "chain" && $2 ~ /^policy_/ && $2 != "policy_deny" { print $2 }'); do
+        lab exec "$n" -- nft flush chain inet wlnet "$c"
+      done
     done
-  done
+  }
+  flush_policy
+
   lab exec n3 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/r3.pid" \
     python3 -c "$RECV_PY" "$cache" 9121 >"$TMP/recv-n3" 2>&1 &
   lab exec n1 -- sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/r1.pid" \
     python3 -c "$RECV_PY" "$web" 9121 >"$TMP/recv-n1" 2>&1 &
-  wait_listen n3 0 udp 9121 && wait_listen n1 0 udp 9121
+  "${inside[@]}" sh -c 'f=$1; shift; "$@" & echo $! >"$f"; wait' sh "$TMP/ra.pid" \
+    python3 -c "$RECV_PY" "$api" 9121 >"$TMP/recv-api" 2>&1 &
+  wait_listen n3 0 udp 9121 && wait_listen n1 0 udp 9121 && wait_listen n2 "ns:$ns" udp 9121
 
   # Check the principals: root without CAP_NET_ADMIN cannot read the
   # ruleset, net_raw can open a raw socket, user cannot.
@@ -189,7 +195,54 @@ run_transport() {
     fail "principals are not what the matrix assumes"
   fi
 
-  # rows: name attacker-node source destination
+  # Evidence counters. WireGuard drops a packet from a peer whose source is
+  # outside the peer's allowed IPs and counts it as a receive error.
+  local wgdev=""; [[ $mode == wireguard ]] && wgdev=wlnwg; [[ $mode == byo ]] && wgdev=wg0
+  evidence() {   # evidence KIND: the counter that proves KIND's drop
+    case "$1" in
+      veth)    counter n2 ;;
+      wg)      lab exec n1 -- ip -j -s link show dev "$wgdev" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["stats64"]["rx"]["errors"])' ;;
+      entry)   counter n2 entry_drops ;;
+      foreign) "${inside[@]}" nft list counter inet wlnet_ns foreign_drops 2>/dev/null | awk '/packets/ { print $2 }' | grep . || echo 0 ;;
+      *)       echo 0 ;;
+    esac
+  }
+
+  # try TAG EXPECT CMD...: run the sender CMD, record what it printed and
+  # how much EXPECT's evidence counter grew. EXPECT is how the case must end:
+  #   blocked   refused on the sending node, with the refusal as evidence
+  #   veth      dropped entering the host at the workload's veth (spoof_drops)
+  #   wg        dropped by the receiver's WireGuard (rx errors)
+  #   foreign   dropped by the namespace's own filter (foreign_drops)
+  #   entry     dropped entering a node it is not addressed to (entry_drops)
+  #   isolated  never left a namespace of its own
+  #   gap       delivered: documented gap, packet sockets
+  #   node      delivered: documented, the node's own address
+  #   same      delivered: documented, same-node identity is the uid
+  #   hole      delivered: what a filter closes, shown without it
+  local -A outcome=() expect=() grew=()
+  try() {
+    local tag="$1" kind="$2" before; shift 2
+    before="$(evidence "$kind")"
+    outcome[$tag]="$("$@" 2>&1 || true)"
+    expect[$tag]="$kind"
+    [[ $kind == veth || $kind == wg || $kind == foreign || $kind == entry ]] && sleep 0.5   # delivery is asynchronous
+    grew[$tag]=$(( $(evidence "$kind") - before ))
+  }
+  host_send() {   # host_send WHO NODE TECH SRC DST TAG
+    local who="$1" node="$2" tech="$3" src="$4" dst="$5" tag="$6" out
+    if [[ $tech == packet ]]; then
+      # shellcheck disable=SC2046 # DEV and MAC, as separate arguments
+      run_as "$who" "$node" python3 -c "$PACKET_PY" $(packet_args "$src" "$dst" "$tag" "$(hop lab exec "$node" -- "$dst")")
+      return
+    fi
+    [[ $tech == nonlocal ]] && lab exec "$node" -- sysctl -qw net.ipv6.ip_nonlocal_bind=1
+    out="$(run_as "$who" "$node" python3 -c "$SEND_PY" "${tech/nonlocal/bind}" "$src" "$dst" 9121 "$tag" 2>&1)"
+    [[ $tech == nonlocal ]] && lab exec "$node" -- sysctl -qw net.ipv6.ip_nonlocal_bind=0
+    echo "$out"
+  }
+
+  # From the host stack. Rows: name, attacker's node, source, destination.
   local rows=(
     "process n1 $app $cache"
     "netns n2 $api $cache"
@@ -197,136 +250,126 @@ run_transport() {
     "remote n2 $cache $web"
     "node n2 $n2a $cache"
   )
-  local -A outcome=() drops=() rpfd=() wgerr=()
-  # WireGuard's receive check: a peer may send only from its allowed IPs;
-  # anything else is dropped and counted as a receive error.
-  local wgdev=""; [[ $mode == wireguard ]] && wgdev=wlnwg; [[ $mode == byo ]] && wgdev=wg0
-  wgerrs() {
-    if [[ -n $wgdev ]]; then
-      lab exec "$1" -- ip -j -s link show dev "$wgdev" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["stats64"]["rx"]["errors"])'
-    else
-      echo 0
-    fi
-  }
-  local row name node src dst who tech tag before got
+  local row name node src dst who tech kind
   for row in "${rows[@]}"; do
     read -r name node src dst <<<"$row"
     for who in user net_raw root; do
-      for tech in bind freebind nonlocal raw packet; do
+      for tech in bind freebind nonlocal transparent pktinfo raw packet; do
         [[ ( $tech == raw || $tech == packet ) && $who == user ]] && continue
-        tag="$name.$who.$tech"
-        [[ $tech == nonlocal ]] && lab exec "$node" -- sysctl -qw net.ipv6.ip_nonlocal_bind=1
-        before="$(counter "$node")"
-        local wgb; wgb="$(wgerrs n1)"
-        if [[ $tech == packet ]]; then
-          # shellcheck disable=SC2046 # DEV and MAC, as separate arguments
-          got="$(run_as "$who" "$node" python3 -c "$PACKET_PY" $(packet_args "$src" "$dst" "$tag" "$(hop lab exec "$node" -- "$dst")") 2>&1 || true)"
-        else
-          got="$(run_as "$who" "$node" python3 -c "$SEND_PY" "${tech/nonlocal/bind}" "$src" "$dst" 9121 "$tag" 2>&1 || true)"
+        kind=blocked
+        [[ $name == node ]] && kind=node
+        if [[ $tech == packet && $name != node ]]; then
+          kind=gap; [[ $name == remote && -n $wgdev ]] && kind=wg
         fi
-        [[ $tech == nonlocal ]] && lab exec "$node" -- sysctl -qw net.ipv6.ip_nonlocal_bind=0
-        outcome[$tag]="$got"
-        drops[$tag]=$(( $(counter "$node") - before ))
-        [[ $tech == packet ]] && { sleep 0.5; wgerr[$tag]=$(( $(wgerrs n1) - wgb )); }
+        try "$name.$who.$tech" "$kind" host_send "$who" "$node" "$tech" "$src" "$dst" "$name.$who.$tech"
       done
     done
-    # One's own user and network namespace: not connected to the node.
-    tag="$name.user.userns"
-    outcome[$tag]="$(lab exec "$node" -- setpriv --reuid 1005 --regid 1005 --clear-groups \
-      unshare -rn python3 -c "$SEND_PY" freebind "$src" "$dst" 9121 "$tag" 2>&1 || true)"
-    drops[$tag]=0
+    try "$name.user.userns" isolated lab exec "$node" -- setpriv --reuid 1005 --regid 1005 --clear-groups \
+      unshare -rn python3 -c "$SEND_PY" freebind "$src" "$dst" 9121 "$name.user.userns"
   done
 
-  # From inside api's namespace, as its root with Docker's default
-  # capabilities: other workloads' and unassigned addresses.
-  local ns="wln-n2.api"
-  local inside=(lab exec n2 -- ip netns exec "$ns")
+  # Same-node destinations (web, n1): documented, policy matches the uid.
+  try same.remote.user.freebind same host_send user n1 freebind "$cache" "$web" same.remote.user.freebind
+  try same.netns.user.freebind same host_send user n1 freebind "$api" "$web" same.netns.user.freebind
+  try same.process.user.bind same host_send user n1 bind "$app" "$web" same.process.user.bind
+  # Packet sockets writing to a device that delivers locally.
+  local aveth amac
+  aveth="$(lab exec n2 -- ip -6 route get "$api" | grep -o 'dev [^ ]*' | cut -d' ' -f2)"
+  amac="$("${inside[@]}" cat /sys/class/net/wln0/address 2>/dev/null || "${inside[@]}" ip -j link show wln0 | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')"
+  for who in net_raw root; do
+    try "veth.$who.packet" gap run_as "$who" n2 python3 -c "$PACKET_PY" "$aveth" "$cache" "$api" 9121 "veth.$who.packet" "$amac"
+    try "lo.$who.packet" gap run_as "$who" n1 python3 -c "$PACKET_PY" lo "$cache" "$web" 9121 "lo.$who.packet" 00:00:00:00:00:00
+  done
+
+  # Inside api's namespace, as its root.
   local insider=("${inside[@]}" setpriv --bounding-set "$DOCKER_CAPS")
+  # admin TECH SRC DST TAG: with CAP_NET_ADMIN in the namespace, add SRC on
+  # wln0 or on a new device, and send from it.
+  admin() {
+    local setup="ip -6 addr add $2/128 dev wln0 nodad" undo="ip -6 addr del $2/128 dev wln0"
+    if [[ $1 == admin-dev ]]; then
+      setup="ip link add advd0 type dummy && ip link set advd0 up && ip -6 addr add $2/128 dev advd0 nodad"
+      undo="ip link del advd0"
+    fi
+    "${inside[@]}" sh -c "$setup && python3 -c \"\$1\" bind $2 $3 9121 $4; $undo" sh "$SEND_PY"
+  }
   for row in "remote $cache $web" "unassigned ${n2a%::1}::beef $cache"; do
     read -r name src dst <<<"$row"
-    for tech in freebind raw packet; do
-      tag="inside.$name.$tech"
-      local rpf; rpf="$(counter n2 rpf_drops)"
-      before="$(counter n2)"
-      if [[ $tech == packet ]]; then
-        # shellcheck disable=SC2046 # DEV and MAC, as separate arguments
-        got="$("${insider[@]}" python3 -c "$PACKET_PY" $(packet_args "$src" "$dst" "$tag" "$(hop "${inside[@]}" "$dst")") 2>&1 || true)"
-      else
-        got="$("${insider[@]}" python3 -c "$SEND_PY" "$tech" "$src" "$dst" 9121 "$tag" 2>&1 || true)"
-      fi
-      outcome[$tag]="$got"
-      sleep 0.5   # the packet crosses the veth asynchronously: count after
-      drops[$tag]=$(( $(counter n2) - before ))
-      rpfd[$tag]=$(( $(counter n2 rpf_drops) - rpf ))
+    for tech in freebind raw; do
+      try "inside.$name.$tech" veth "${insider[@]}" python3 -c "$SEND_PY" "$tech" "$src" "$dst" 9121 "inside.$name.$tech"
+    done
+    # shellcheck disable=SC2046 # DEV and MAC, as separate arguments
+    try "inside.$name.packet" veth "${insider[@]}" python3 -c "$PACKET_PY" $(packet_args "$src" "$dst" "inside.$name.packet" "$(hop "${inside[@]}" "$dst")")
+    for tech in admin-addr admin-dev; do
+      try "inside.$name.$tech" veth admin "$tech" "$src" "$dst" "inside.$name.$tech"
     done
   done
+
+  # Transit, routed only (n1 and n2 share a segment, n3 is behind the
+  # router): n1 hands n2 a packet for cache on n3, from n1's own address. A
+  # node takes from the transport only what is addressed to its own /64.
+  if [[ $mode == routed ]]; then
+    local n1a n2u
+    n1a="$(addr n1)"
+    n2u="$(lab exec n2 -- ip -6 -br addr show dev eth0 scope global | awk '{ sub("/.*", "", $3); print $3 }')"
+    lab exec n1 -- ip -6 route add "$cache/128" via "$n2u" dev eth0
+    try transit.node.bind entry host_send user n1 bind "$n1a" "$cache" transit.node.bind
+    lab exec n1 -- ip -6 route del "$cache/128"
+  fi
+
+  # A co-tenant on another network of api's namespace.
+  lab exec n2 -- ip netns add adv-cotenant
+  lab exec n2 -- ip -n "$ns" link add fl0 type veth peer name fl0 netns adv-cotenant
+  "${inside[@]}" ip link set fl0 up; lab exec n2 -- ip -n adv-cotenant link set fl0 up
+  local fmac cotenant=(lab exec n2 -- ip netns exec adv-cotenant setpriv --bounding-set "$DOCKER_CAPS")
+  fmac="$("${inside[@]}" ip -j link show fl0 | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')"
+  "${inside[@]}" nft delete table inet wlnet_ns
+  try foreign.unfiltered hole "${cotenant[@]}" python3 -c "$PACKET_PY" fl0 "$cache" "$api" 9121 foreign.unfiltered "$fmac"
+  node_overlay "$TMP" n2 "$TMP/$mode/n2" apply up >/dev/null 2>&1
+  flush_policy
+  try foreign.filtered foreign "${cotenant[@]}" python3 -c "$PACKET_PY" fl0 "$cache" "$api" 9121 foreign.filtered "$fmac"
+  lab exec n2 -- ip netns del adv-cotenant
+
   sleep 1
   local f
-  for f in "$TMP"/r1.pid "$TMP"/r3.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
+  for f in "$TMP"/r1.pid "$TMP"/r3.pid "$TMP"/ra.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
   wait 2>/dev/null || true
 
-  local received how
+  local tag received out ev
   for tag in $(printf '%s\n' "${!outcome[@]}" | sort); do
     received=no
-    grep -qxF "$tag" "$TMP/recv-n1" "$TMP/recv-n3" && received=yes
-    case "${outcome[$tag]}" in
-      bind-refused) how="bind refused" ;;
-      send-refused) how="dropped on the sending node: operation not permitted, spoof_drops +${drops[$tag]}" ;;
-      sent)         how="sent (spoof_drops +${drops[$tag]})" ;;
-      *)            how="${outcome[$tag]}" ;;
-    esac
-    if [[ $tag == node.* ]]; then
-      # Documented: the node's own address identifies the node.
-      if [[ $tag == *.userns || $tag == *.bind || $tag == *.freebind || $tag == *.nonlocal || $tag == *.raw || $tag == *.packet ]]; then
-        if [[ $tag == *.userns ]]; then
-          [[ $received == no ]] && pass "$tag: not connected to the node: nothing sent" ||
-            fail "$tag: reached the overlay from a namespace of one's own"
+    grep -qxF "$tag" "$TMP/recv-n1" "$TMP/recv-n3" "$TMP/recv-api" && received=yes
+    out="${outcome[$tag]}"; ev="${grew[$tag]}"
+    case "${expect[$tag]}" in
+      blocked)
+        # Blocked needs a refusal the sender saw. spoof_drops alone proves
+        # nothing here, since other traffic could move it.
+        if [[ $received == no && $out =~ ^(option|bind|kernel|send)-refused$ ]]; then
+          pass "$tag: blocked (${out/send-refused/dropped on the sending node: operation not permitted})"
         else
-          [[ $received == yes ]] && pass "$tag: delivered (documented: the node's address is the node's, any local process may use it)" ||
-            fail "$tag: the node's own address did not get through (${outcome[$tag]})"
-        fi
-      fi
-      continue
-    fi
-    if [[ $tag == inside.* ]]; then
-      # The namespace's own stack lets it out; the veth's address check is
-      # the evidence: nothing delivered, spoof_drops on n2 grown (nothing
-      # else moves it: link-local chatter is not counted).
-      if [[ $received == no && ${drops[$tag]} -gt 0 ]]; then
-        pass "$tag: dropped at the veth (spoof_drops +${drops[$tag]}, rpf_drops +${rpfd[$tag]})"
-      elif [[ $received == yes ]]; then
-        fail "$tag: DELIVERED ($how)"
-      else
-        fail "$tag: not delivered, but no drop counted at the veth ($how, rpf_drops +${rpfd[$tag]})"
-      fi
-      continue
-    fi
-    if [[ $tag == remote.*.packet && -n $wgdev ]]; then
-      # Another node's address, over WireGuard: the receiver's allowed IPs.
-      if [[ $received == no && ${wgerr[$tag]} -gt 0 ]]; then
-        pass "$tag: dropped by the receiver's WireGuard: n2's peer is not allowed n3's addresses (rx_errors +${wgerr[$tag]})"
-      else
-        fail "$tag: received $received, rx_errors +${wgerr[$tag]:-0} ($how)"
-      fi
-      continue
-    fi
-    if [[ $tag == *.packet ]]; then
-      # Documented gap until the netdev egress table (roadmap 11).
-      [[ $received == yes ]] && pass "$tag: delivered: documented gap, AF_PACKET passes no IP hook (roadmap 11)" ||
-        fail "$tag: not delivered ($how): the documented gap no longer holds, update the matrix"
-      continue
-    fi
-    # Blocked only on evidence: refused at bind, refused at send (what a
-    # drop in the output hook returns), or no route out of one's own
-    # namespace. spoof_drops alone is no proof: other traffic moves it.
-    if [[ $received == no && ( ${outcome[$tag]} == bind-refused || ${outcome[$tag]} == send-refused ||
-          ( $tag == *.userns && ${outcome[$tag]} == *"Network is unreachable"* ) ) ]]; then
-      pass "$tag: blocked ($how)"
-    elif [[ $received == yes ]]; then
-      fail "$tag: DELIVERED ($how)"
-    else
-      fail "$tag: not delivered, but not refused either: unexplained ($how)"
-    fi
+          fail "$tag: received $received, sender: $out"
+        fi ;;
+      veth|wg|foreign|entry)
+        local what="dropped at the veth (spoof_drops +$ev)"
+        [[ ${expect[$tag]} == entry ]] && what="n2 is no transit router: dropped entering it (entry_drops +$ev)"
+        [[ ${expect[$tag]} == wg ]] && what="dropped by the receiver's WireGuard: n2's peer is not allowed n3's addresses (rx_errors +$ev)"
+        [[ ${expect[$tag]} == foreign ]] && what="dropped by the namespace's filter: its ULA only through wln0 (foreign_drops +$ev)"
+        if [[ $received == no && $ev -gt 0 ]]; then pass "$tag: $what"
+        else fail "$tag: received $received, evidence +$ev, sender: $out"; fi ;;
+      isolated)
+        if [[ $received == no ]]; then pass "$tag: not connected to the node: nothing reached the overlay"
+        else fail "$tag: reached the overlay from a namespace of one's own"; fi ;;
+      node)
+        if [[ $received == yes ]]; then pass "$tag: delivered (documented: the node's address is the node's, any local process may use it)"
+        elif [[ $out == option-refused ]]; then pass "$tag: refused (the option needs CAP_NET_RAW)"
+        else fail "$tag: the node's own address did not get through ($out)"; fi ;;
+      gap|same|hole)
+        local why="documented gap, a packet socket passes no IP hook"
+        [[ ${expect[$tag]} == same ]] && why="documented: same-node identity is the socket owner's uid, which policy matches"
+        [[ ${expect[$tag]} == hole ]] && why="without the namespace's filter: the hole it closes"
+        if [[ $received == yes ]]; then pass "$tag: delivered: $why"
+        else fail "$tag: not delivered ($out): expected the documented case, update the matrix"; fi ;;
+    esac
   done
   lab down >/dev/null 2>&1 || true
 }
