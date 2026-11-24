@@ -23,6 +23,7 @@ import (
 
 	"github.com/osservatorionessuno/wlnet/internal/apply"
 	"github.com/osservatorionessuno/wlnet/internal/decl"
+	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
 
 // cgnat is the shared address space (RFC 6598), as unreachable to a peer
@@ -46,7 +47,7 @@ type Discoverer struct {
 
 // New returns a Discoverer for the host.
 func New() *Discoverer {
-	return &Discoverer{Run: apply.Exec{}, KeyFile: "/etc/wlnet/wireguard.key", LookupUID: func(name string) (int, error) {
+	return &Discoverer{Run: apply.Exec{}, KeyFile: filepath.Join(apply.DefaultDir, plan.KeyFile), LookupUID: func(name string) (int, error) {
 		u, err := user.Lookup(name)
 		if err != nil {
 			return 0, err

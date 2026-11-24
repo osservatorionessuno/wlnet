@@ -1,42 +1,26 @@
-// Command wlnet compiles overlay declarations into per-node configuration,
-// and applies it on the node.
+// Command wlnet compiles declarations into per-node configuration and
+// applies it on the node. Its commands (flags: wlnet COMMAND -h):
 //
-//	wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
-//
-// Without -o, the rendered files are printed to stdout; with -o they are
-// written under DIR (paths relative to /). -plan prints the plan as JSON
-// instead of rendering it.
-//
-//	wlnet hosts -d decl.yml [-json]
-//
-// prints every node's and workload's overlay address, computed from the
-// declarations alone: an /etc/hosts fragment, or JSON for deploy tooling.
-//
-//	wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] up|down
-//
-// on a node, applies the compiled files in DIR (/etc/wlnet), or removes
-// everything the overlay owns.
-//
-//	wlnet watch [-d DIR] [-state DIR] [-run-user DIR]
-//
-// on a node with namespaces adopted from containers, runs apply up whenever
-// one of their containers starts.
-//
-//	wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]
-//
-// on a node, prints its facts as a facts.yml fragment: underlay, MTU, uids
-// of the users its workloads declare, WireGuard public key.
-//
-//	wlnet check [-d DIR] [-state DIR] [-run-user DIR]
-//
-// on a node, reports what apply cannot see: the ruleset as rendered, peers
-// reachable, forwarding, holders, listeners and their owners, other
-// firewalls on the overlay's hooks. Exits 1 if anything needs attention.
+//   - compile: renders one node's files from the declarations and facts,
+//     printed or written under a directory (-o), or its plan as JSON (-plan).
+//   - hosts: prints every node's and workload's overlay address as an
+//     /etc/hosts fragment, or as JSON (-json).
+//   - facts: on a node, prints its facts as a facts.yml fragment.
+//   - apply up|down: on a node, applies the compiled files, or removes
+//     everything wlnet owns.
+//   - watch: on a node, keeps what apply up placed: re-applies when the
+//     table, routes or rules are undone, when an adopted container starts,
+//     and to retry a failed apply.
+//   - check: on a node, reports what apply cannot see: the ruleset as
+//     rendered, peers reachable, forwarding, holders, listeners and their
+//     owners, other firewalls on the overlay's hooks. Exits 1 if anything
+//     needs attention.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"maps"
@@ -61,52 +45,55 @@ func main() {
 	if len(os.Args) < 2 {
 		usage()
 	}
-	switch os.Args[1] {
+	var err error
+	ok := true
+	switch cmd, args := os.Args[1], os.Args[2:]; cmd {
 	case "compile":
-		if err := cmdCompile(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "wlnet:", err)
-			os.Exit(1)
-		}
+		err = cmdCompile(args)
 	case "hosts":
-		if err := cmdHosts(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "wlnet:", err)
-			os.Exit(1)
-		}
+		err = cmdHosts(args)
 	case "apply", "watch":
-		if err := cmdApply(os.Args[1], os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "wlnet:", err)
-			os.Exit(1)
-		}
+		err = cmdApply(cmd, args)
 	case "facts":
-		if err := cmdFacts(os.Args[2:]); err != nil {
-			fmt.Fprintln(os.Stderr, "wlnet:", err)
-			os.Exit(1)
-		}
+		err = cmdFacts(args)
 	case "check":
-		ok, err := cmdCheck(os.Args[2:])
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "wlnet:", err)
-			os.Exit(1)
-		}
-		if !ok {
-			os.Exit(1)
-		}
+		ok, err = cmdCheck(args)
 	case "version":
 		fmt.Println(version)
 	default:
 		usage()
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "wlnet:", err)
+		os.Exit(1)
+	}
+	if !ok {
+		os.Exit(1)
 	}
 }
 
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage: wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]\n"+
 		"       wlnet hosts -d decl.yml [-json]\n"+
-		"       wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] up|down\n"+
-		"       wlnet watch [-d DIR] [-state DIR] [-run-user DIR]\n"+
 		"       wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]\n"+
+		"       wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] [-retry] up|down\n"+
+		"       wlnet watch [-d DIR] [-state DIR] [-run-user DIR]\n"+
 		"       wlnet check [-d DIR] [-state DIR] [-run-user DIR]\n"+
 		"       wlnet version")
 	os.Exit(2)
+}
+
+// applier defines the flags apply, watch and check share, and returns a
+// function that builds the Applier once they are parsed.
+func applier(fs *flag.FlagSet) func() *apply.Applier {
+	dir := fs.String("d", apply.DefaultDir, "the compiled files: plan.json and the rendered ruleset, config and batches")
+	state := fs.String("state", apply.DefaultStateDir, "apply's state and lock")
+	runUser := fs.String("run-user", "/run/user", "users' runtime directories, where rootless Podman keeps its pause PID")
+	return func() *apply.Applier {
+		a := apply.New(*dir)
+		a.StateDir, a.RunUser = *state, *runUser
+		return a
+	}
 }
 
 func cmdCompile(args []string) error {
@@ -214,13 +201,11 @@ func cmdHosts(args []string) error {
 
 func cmdApply(cmd string, args []string) error {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
-	dir := fs.String("d", "/etc/wlnet", "the compiled files: plan.json and the rendered ruleset, config and batches")
-	state := fs.String("state", "/run/wlnet", "apply's state and lock")
-	runUser := fs.String("run-user", "/run/user", "users' runtime directories, where rootless Podman keeps its pause PID")
+	newApplier := applier(fs)
 	node := fs.String("node", "", "down: the node, when the plan cannot be loaded")
+	retry := fs.Bool("retry", false, "up: exit 0 when it fails part-way, recorded for wlnet watch to retry (wlnet.service's start)")
 	_ = fs.Parse(args)
-	a := apply.New(*dir)
-	a.StateDir, a.RunUser = *state, *runUser
+	a := newApplier()
 	if cmd == "watch" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -232,7 +217,12 @@ func cmdApply(cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		return a.Up(p)
+		err = a.Up(p)
+		if r := (*apply.Retried)(nil); *retry && errors.As(err, &r) {
+			fmt.Fprintln(os.Stderr, "wlnet:", err)
+			return nil
+		}
+		return err
 	case "down":
 		// Down needs only the node, so it works without a readable plan.
 		n := *node
@@ -244,8 +234,7 @@ func cmdApply(cmd string, args []string) error {
 		}
 		return a.Down(n)
 	}
-	fmt.Fprintln(os.Stderr, "usage: wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] up|down")
-	os.Exit(2)
+	usage()
 	return nil
 }
 
@@ -283,12 +272,9 @@ func cmdFacts(args []string) error {
 
 func cmdCheck(args []string) (bool, error) {
 	fs := flag.NewFlagSet("check", flag.ExitOnError)
-	dir := fs.String("d", "/etc/wlnet", "the compiled files")
-	state := fs.String("state", "/run/wlnet", "apply's state")
-	runUser := fs.String("run-user", "/run/user", "users' runtime directories, where rootless Podman keeps its pause PID")
+	newApplier := applier(fs)
 	_ = fs.Parse(args)
-	a := apply.New(*dir)
-	a.StateDir, a.RunUser = *state, *runUser
+	a := newApplier()
 	p, err := a.Load()
 	if err != nil {
 		return false, err

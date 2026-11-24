@@ -83,9 +83,12 @@ type Applier struct {
 	Log      io.Writer // notices: workloads left unwired, and why
 }
 
+// DefaultDir holds the compiled files and DefaultStateDir apply's state.
+const DefaultDir, DefaultStateDir = "/etc/wlnet", "/run/wlnet"
+
 // New returns an Applier for the host's standard paths.
 func New(dir string) *Applier {
-	return &Applier{Dir: dir, StateDir: "/run/wlnet", NetnsDir: "/run/netns", Proc: "/proc",
+	return &Applier{Dir: dir, StateDir: DefaultStateDir, NetnsDir: "/run/netns", Proc: "/proc",
 		RunUser: "/run/user", Run: Exec{}, Log: os.Stderr}
 }
 
@@ -145,9 +148,45 @@ func (a *Applier) notice(format string, args ...any) {
 // Up applies p and records whether it is incomplete: it failed, or left a
 // workload waiting, such as a rootless user without a Podman user namespace.
 // The watcher retries an incomplete apply.
-func (a *Applier) Up(p *plan.Plan) error {
+func (a *Applier) Up(p *plan.Plan) error { return a.apply(p, false) }
+
+// reapply is the watcher's Up: only on a node whose overlay is up, decided
+// under apply's lock: a watcher must never bring back a wlnet apply down
+// stopped, or start one no apply up has. Up writes the node's name first
+// thing, failing or not, and down removes it, so a failed first apply up is
+// still retried.
+func (a *Applier) reapply(p *plan.Plan) error { return a.apply(p, true) }
+
+// errStopped is reapply's error on a node whose overlay is not up.
+var errStopped = errors.New("the overlay is not up on this node (apply down, or no apply up yet)")
+
+// Retried is an apply up that failed after recording the node, so the
+// watcher retries it. wlnet.service starts with `apply -retry up`, which
+// then exits 0 so that stopping the service still runs apply down; its
+// reload uses plain `apply up`, which reports the failure.
+type Retried struct{ Err error }
+
+func (e *Retried) Error() string { return e.Err.Error() + " (recorded; wlnet watch retries it)" }
+func (e *Retried) Unwrap() error { return e.Err }
+
+// apply runs up and records its outcome under one hold of the lock, so no
+// other apply's outcome can come between them.
+func (a *Applier) apply(p *plan.Plan, onlyIfUp bool) error {
+	unlock, err := a.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if onlyIfUp && !Exists(filepath.Join(a.StateDir, "node")) {
+		return errStopped
+	}
+	if a.Withdrawn() {
+		// Recorded first, so an apply that dies halfway leaves a failure the
+		// next watcher retries even though the mark is gone by then.
+		a.record("putting back an overlay a watcher withdrew")
+	}
 	var waiting []string
-	err := a.up(p, &waiting)
+	err = a.up(p, &waiting)
 	why := ""
 	switch {
 	case err != nil:
@@ -156,10 +195,27 @@ func (a *Applier) Up(p *plan.Plan) error {
 		why = waitingFor + strings.Join(waiting, ", ")
 	}
 	a.record(why)
+	if err != nil && Exists(filepath.Join(a.StateDir, "node")) {
+		return &Retried{err}
+	}
 	return err
 }
 
-// record keeps why an apply up was incomplete, for the watcher; "" clears it.
+// failed records why an apply could not start, such as a plan that does
+// not load, if the overlay is up, so the watcher retries it.
+func (a *Applier) failed(why string) {
+	unlock, err := a.lock()
+	if err != nil {
+		return
+	}
+	defer unlock()
+	if Exists(filepath.Join(a.StateDir, "node")) {
+		a.record(why)
+	}
+}
+
+// record keeps why an apply up was incomplete, for the watcher; "" clears
+// it. The caller holds the lock.
 func (a *Applier) record(why string) {
 	f := filepath.Join(a.StateDir, "incomplete")
 	if why == "" {
@@ -179,13 +235,17 @@ func (a *Applier) Incomplete() string {
 	return strings.TrimSpace(string(b))
 }
 
-func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
-	unlock, err := a.lock()
-	if err != nil {
-		return err
+// Failed returns why the last apply up failed, or "" if it completed or
+// only waits for rootless workloads.
+func (a *Applier) Failed() string {
+	if why := a.Incomplete(); failure(why) {
+		return why
 	}
-	defer unlock()
+	return ""
+}
 
+// up applies p. The caller holds the lock.
+func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 	if err := os.WriteFile(filepath.Join(a.StateDir, "node"), []byte(p.Node), 0o644); err != nil {
 		return err
 	}
@@ -193,7 +253,12 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 		return err
 	}
 	// The identity filter goes first, so no overlay address exists without it.
-	if err := a.loadFilter(); err != nil {
+	err := a.loadFilter()
+	if err == nil {
+		// With the filter in place a withdrawal is over, whatever fails next.
+		_ = os.Remove(filepath.Join(a.StateDir, withdrawnFile))
+	}
+	if err != nil {
 		if errors.Is(err, errUnrecorded) {
 			return err
 		}
@@ -220,14 +285,8 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 	}
 
 	// Routes and rules are flushed and re-added, a gap of milliseconds.
-	proto := strconv.Itoa(plan.RouteProtocol)
-	for _, s := range [][]string{
-		{"-6", "rule", "flush", "protocol", proto},
-		{"-6", "route", "flush", "table", "all", "proto", proto},
-	} {
-		if err := a.ip(s...); err != nil {
-			return err
-		}
+	if err := a.flushRouting(); err != nil {
+		return err
 	}
 	// -force goes on past a bad line, such as a next hop not reachable yet at
 	// boot, so one failure costs only that route.
@@ -388,21 +447,54 @@ func (a *Applier) failClosed(p *plan.Plan, loadErr error) error {
 		"unprotected; it rejoins at the next apply that loads the filter: %w", state, loadErr)
 }
 
+// withdrawnFile marks an overlay a watcher withdrew while backing off. It
+// is written before the withdrawal and removed once an apply up loads the
+// filter, or by apply down. A watcher that starts and finds it re-applies.
+const withdrawnFile = "withdrawn"
+
+// Withdrawn reports whether a watcher withdrew the overlay and no apply has
+// loaded the filter since.
+func (a *Applier) Withdrawn() bool { return Exists(filepath.Join(a.StateDir, withdrawnFile)) }
+
+// Exists reports whether path exists, whatever it is.
+func Exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// flushRouting removes every route and rule of wlnet's protocol.
+func (a *Applier) flushRouting() error {
+	proto := strconv.Itoa(plan.RouteProtocol)
+	if err := a.ip("-6", "rule", "flush", "protocol", proto); err != nil {
+		return err
+	}
+	return a.ip("-6", "route", "flush", "table", "all", "proto", proto)
+}
+
+// namespacesOf returns the names of node's namespaces, by their prefix.
+func (a *Applier) namespacesOf(node string) ([]string, error) {
+	out, err := a.Run.Run("ip", "netns", "list")
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) > 0 && strings.HasPrefix(f[0], plan.NamespacePrefix+node+".") {
+			names = append(names, f[0])
+		}
+	}
+	return names, nil
+}
+
 // withdraw removes node's overlay addresses, namespace wiring, routes and
 // rules, keeping links and namespace names so the workloads are wired again
 // once the filter is back.
 func (a *Applier) withdraw(node string) {
-	proto := strconv.Itoa(plan.RouteProtocol)
-	_ = a.ip("-6", "rule", "flush", "protocol", proto)
-	_ = a.ip("-6", "route", "flush", "table", "all", "proto", proto)
+	_ = a.flushRouting()
 	_ = a.ip("-6", "addr", "flush", "dev", plan.DummyLink, "scope", "global")
-	if out, err := a.Run.Run("ip", "netns", "list"); err == nil {
-		prefix := plan.NamespacePrefix + node + "."
-		for _, line := range strings.Split(out, "\n") {
-			if f := strings.Fields(line); len(f) > 0 && strings.HasPrefix(f[0], prefix) {
-				_ = a.ip("-n", f[0], "link", "del", plan.NamespaceLink)
-			}
-		}
+	names, _ := a.namespacesOf(node)
+	for _, name := range names {
+		_ = a.ip("-n", name, "link", "del", plan.NamespaceLink)
 	}
 }
 
@@ -532,7 +624,7 @@ func (a *Applier) transport(p *plan.Plan) (bool, error) {
 	// re-handshake.
 	for _, args := range [][]string{
 		{"syncconf", plan.WireGuardLink, filepath.Join(a.Dir, "wireguard.conf")},
-		{"set", plan.WireGuardLink, "private-key", filepath.Join(a.Dir, "wireguard.key")},
+		{"set", plan.WireGuardLink, "private-key", filepath.Join(a.Dir, plan.KeyFile)},
 	} {
 		if _, err := a.Run.Run("wg", args...); err != nil {
 			return false, err
@@ -616,14 +708,13 @@ func (a *Applier) namespaces(p *plan.Plan) (wired, waiting []string, err error) 
 		}
 	}
 
-	out, err := a.Run.Run("ip", "netns", "list")
+	names, err := a.namespacesOf(p.Node)
 	if err != nil {
 		return nil, nil, err
 	}
-	prefix := plan.NamespacePrefix + p.Node + "."
-	for _, line := range strings.Split(out, "\n") {
-		if f := strings.Fields(line); len(f) > 0 && strings.HasPrefix(f[0], prefix) && !planned[f[0]] {
-			a.retire(f[0])
+	for _, name := range names {
+		if !planned[name] {
+			a.retire(name)
 		}
 	}
 	return wired, waiting, nil
@@ -992,21 +1083,15 @@ func (a *Applier) Down(node string) error {
 		return err
 	}
 	defer unlock()
-	proto := strconv.Itoa(plan.RouteProtocol)
-	_ = a.ip("-6", "rule", "flush", "protocol", proto)
-	_ = a.ip("-6", "route", "flush", "table", "all", "proto", proto)
-	if out, err := a.Run.Run("ip", "netns", "list"); err == nil {
-		prefix := plan.NamespacePrefix + node + "."
-		for _, line := range strings.Split(out, "\n") {
-			if f := strings.Fields(line); len(f) > 0 && strings.HasPrefix(f[0], prefix) {
-				a.retire(f[0])
-			}
-		}
+	_ = a.flushRouting()
+	names, _ := a.namespacesOf(node)
+	for _, name := range names {
+		a.retire(name)
 	}
 	_ = a.ip("link", "del", plan.WireGuardLink)
 	_ = a.ip("link", "del", plan.DummyLink)
 	_, _ = a.Run.Run("nft", "delete", "table", "inet", plan.Table)
-	for _, f := range []string{"wlnet.nft", "ruleset.sha256", "node", "incomplete"} {
+	for _, f := range []string{"wlnet.nft", "ruleset.sha256", "node", "incomplete", withdrawnFile} {
 		_ = os.Remove(filepath.Join(a.StateDir, f))
 	}
 	return nil

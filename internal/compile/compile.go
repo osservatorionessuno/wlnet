@@ -34,8 +34,6 @@ const (
 	// Interface IDs below this are reserved for the node itself (::1) and
 	// infrastructure. Hashed IDs never land there.
 	reservedLowIID = 0x10000
-	// Generated on the node; never leaves it.
-	PrivateKeyFile = "/etc/wlnet/wireguard.key"
 )
 
 // Compile returns the plan for node.
@@ -218,9 +216,8 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		}
 		p.MTU = underlayMTU - overhead
 		wg := &plan.WireGuard{
-			Link:           plan.WireGuardLink,
-			ListenPort:     orDefault(self.WireGuardPort, defaultWireGuardPort),
-			PrivateKeyFile: PrivateKeyFile,
+			Link:       plan.WireGuardLink,
+			ListenPort: orDefault(self.WireGuardPort, defaultWireGuardPort),
 		}
 		if l := d.Transport.Link; l != "" {
 			p.MTU = linkMTU

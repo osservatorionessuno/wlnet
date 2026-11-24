@@ -294,8 +294,8 @@ func prefixes(ps []netip.Prefix) []string {
 func wireguardConf(wg *plan.WireGuard) *strings.Builder {
 	var b strings.Builder
 	b.WriteString(header)
-	b.WriteString("# For `wg syncconf`. The private key is set separately from " + wg.PrivateKeyFile + ",\n" +
-		"# generated on this node (wg genkey, mode 0600); it never leaves it.\n")
+	b.WriteString("# For `wg syncconf`. The private key is set separately, from " + plan.KeyFile + " next to\n" +
+		"# this file, generated on this node (mode 0600); it never leaves it.\n")
 	fmt.Fprintf(&b, "[Interface]\nListenPort = %d\n", wg.ListenPort)
 	for _, peer := range wg.Peers {
 		allowed := make([]string, len(peer.AllowedIPs))

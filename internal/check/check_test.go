@@ -220,3 +220,22 @@ func TestListenerKinds(t *testing.T) {
 	has(t, out, "ok    cache:redis (tcp 6379): listening",
 		"WARN  cache:metrics (udp 9121): the socket was created by root: its replies leave as root and are dropped")
 }
+
+func TestApplied(t *testing.T) {
+	// A recorded failure and a withdrawal are warned about. Waiting
+	// rootless workloads are not, since they have their own line.
+	a, _ := setup(t, "n1")
+	state := func(name, content string) {
+		if err := os.WriteFile(filepath.Join(a.StateDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	state("incomplete", "waiting: pod\n")
+	if out := findings(t, a); strings.Contains(out, "apply up incomplete") || strings.Contains(out, "withdrawn:") {
+		t.Errorf("waiting reported as a failure:\n%s", out)
+	}
+	state("incomplete", "a next hop not reachable\n")
+	state("withdrawn", "")
+	has(t, findings(t, a), "WARN  apply up incomplete, wlnet watch retrying: a next hop not reachable",
+		"WARN  withdrawn: wlnet watch took the overlay off this node")
+}

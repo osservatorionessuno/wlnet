@@ -65,6 +65,7 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 		c.warn("lock: %v: an apply may be in progress", err)
 	}
 	c.ruleset()
+	c.applied()
 	c.peers()
 	if len(p.Namespaces) > 0 {
 		c.forwarding()
@@ -74,6 +75,19 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 	c.networkd()
 	c.firewalls()
 	return c.findings
+}
+
+// applied warns if the last apply up failed or the watcher withdrew the
+// overlay. Either leaves the node short of its plan while the service is
+// active.
+func (c *checker) applied() {
+	if c.a.Withdrawn() {
+		c.warn("withdrawn: wlnet watch took the overlay off this node because something kept undoing table inet %s "+
+			"(its journal says what); it is put back when that stops", plan.Table)
+	}
+	if why := c.a.Failed(); why != "" {
+		c.warn("apply up incomplete, wlnet watch retrying: %s", why)
+	}
 }
 
 // ruleset checks that the table holds what apply loaded, set elements
@@ -155,7 +169,7 @@ func (c *checker) holders() {
 			// On systemd hosts, without lingering, logging out removes
 			// /run/user/<uid>, and with it what apply finds the user
 			// namespace by. Elsewhere, lingering means nothing.
-			if exists(SystemdDir) && !exists(filepath.Join(LingerDir, n.Owner)) {
+			if apply.Exists(SystemdDir) && !apply.Exists(filepath.Join(LingerDir, n.Owner)) {
 				c.warn("%s: user %s does not linger (loginctl enable-linger %s): when they log out, "+
 					"their Podman user namespace can no longer be found", n.Workload, n.Owner, n.Owner)
 			}
@@ -480,9 +494,4 @@ func walkVerdicts(v any, f func(verdict, target string)) {
 			walkVerdicts(e, f)
 		}
 	}
-}
-
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }

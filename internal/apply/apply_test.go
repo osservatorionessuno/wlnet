@@ -30,9 +30,13 @@ type fake struct {
 	out         map[string]string
 	seq         map[string][]string // outputs for successive calls, before out
 	netns, proc string
+	hook        func(call string) // called before each command, outside the lock
 }
 
 func (f *fake) Run(name string, args ...string) (string, error) {
+	if f.hook != nil {
+		f.hook(name + " " + strings.Join(args, " "))
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	c := name + " " + strings.Join(args, " ")
@@ -729,59 +733,329 @@ func TestDrifted(t *testing.T) {
 	}
 }
 
-func TestRepair(t *testing.T) {
+// keeperAt returns a keeper on a clock the test moves.
+func keeperAt(clock *time.Time) *keeper { return &keeper{now: func() time.Time { return *clock }} }
+
+func TestKeeperTable(t *testing.T) {
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	up := observation{up: true}
+	drift := observation{up: true, drifted: true}
+	at := func(d time.Duration) time.Time { clock = clock.Add(d); return clock }
+
+	// A tool reloading in steps gets burst repairs at once.
+	for i := range burst {
+		if act, _ := k.decide(at(time.Second), onTable, drift); act != doApply {
+			t.Fatalf("repair %d: %v, want an apply", i+1, act)
+		}
+	}
+	// One more means something keeps undoing it: the overlay is withdrawn.
+	act, msg := k.decide(at(time.Second), onTable, drift)
+	if act != doWithdraw || !strings.Contains(msg, "withdrawn") {
+		t.Fatalf("past the burst: %v %q", act, msg)
+	}
+	withdrawn := observation{up: true, withdrawn: true, incomplete: "failed"}
+	// Meanwhile nothing brings it back: not another undo, a retry due, a
+	// container starting, or the time.
+	for _, tr := range []trigger{onTable, onTick, onStart} {
+		if act, _ := k.decide(at(time.Second), tr, withdrawn); act != none {
+			t.Errorf("during the backoff, %v: %v", tr, act)
+		}
+	}
+	if d := k.next(clock); d <= 0 || d > minGap {
+		t.Errorf("next look %v, want within the backoff", d)
+	}
+	// Once the backoff is over, it is put back.
+	if act, _ := k.decide(at(minGap), onTick, withdrawn); act != doApply {
+		t.Errorf("after the backoff: %v, want an apply", act)
+	}
+	// Undone again at once, it is withdrawn again for longer.
+	if act, _ := k.decide(at(time.Second), onTable, drift); act != doWithdraw || k.until.Sub(clock) <= minGap {
+		t.Errorf("undone again: %v, until in %v", act, k.until.Sub(clock))
+	}
+	// A deploy puts it back during the backoff (the mark is gone), so it is
+	// no longer withdrawn, and the tool still at it gets it withdrawn again.
+	if act, _ := k.decide(at(time.Second), onTick, up); act != none || !k.until.IsZero() {
+		t.Errorf("mark gone during the backoff: %v, until %v", act, k.until)
+	}
+	if act, _ := k.decide(at(time.Second), onTable, drift); act != doWithdraw {
+		t.Errorf("still undone after a deploy: %v, want withdrawn again", act)
+	}
+	// After a quiet gap, burst repairs in a row at once again.
+	at(2 * maxGap)
+	for i := range burst {
+		if act, _ := k.decide(at(time.Second), onTable, drift); act != doApply {
+			t.Errorf("after a quiet gap, repair %d: %v", i+1, act)
+		}
+	}
+	if act, _ := k.decide(at(time.Second), onTable, up); act != none {
+		t.Errorf("no drift: %v", act)
+	}
+}
+
+func TestKeeperStopped(t *testing.T) {
+	// After apply down, or before any apply up, nothing is done whatever
+	// happens, and nothing is kept for later.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	k.until, k.quick = clock.Add(time.Minute), 5
+	for _, tr := range []trigger{onTable, onStart, onTick} {
+		o := observation{withdrawn: true, drifted: true, adopted: true, owners: true, incomplete: "failed"}
+		if act, _ := k.decide(clock, tr, o); act != none {
+			t.Errorf("%v on a stopped overlay: %v", tr, act)
+		}
+	}
+	if !k.until.IsZero() || k.quick != 0 {
+		t.Error("state kept across a stop")
+	}
+}
+
+func TestKeeperResumesAWithdrawal(t *testing.T) {
+	// A mark this watcher did not leave is put back at once, then retried
+	// as a failed apply is.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	o := observation{up: true, withdrawn: true}
+	act, msg := k.decide(clock, onTick, o)
+	if act != doApply || msg == "" {
+		t.Fatalf("a mark left by a stopped watcher: %v %q", act, msg)
+	}
+	k.applied(clock, "", "a plan that does not load") // failed: still withdrawn
+	if act, _ := k.decide(clock.Add(time.Second), onTable, o); act != none {
+		t.Errorf("retried before its backoff: %v", act)
+	}
+	if act, msg := k.decide(clock.Add(minGap), onTick, o); act != doApply || msg != "" {
+		t.Errorf("retry: %v %q (want an apply, logged only the first time)", act, msg)
+	}
+}
+
+func TestKeeperRetries(t *testing.T) {
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	failed := observation{up: true, incomplete: "a next hop not reachable"}
+	// A failure recorded elsewhere (the boot apply) is retried at once.
+	if act, _ := k.decide(clock, onTick, failed); act != doApply {
+		t.Fatalf("first retry: %v", act)
+	}
+	if msg := k.applied(clock, failed.incomplete, failed.incomplete); !strings.Contains(msg, "retrying") {
+		t.Errorf("first failure not logged: %q", msg)
+	}
+	// Backoff waits minGap, then doubles, and is logged once.
+	if act, _ := k.decide(clock.Add(time.Second), onTick, failed); act != none {
+		t.Errorf("retried early: %v", act)
+	}
+	clock = clock.Add(minGap)
+	if act, _ := k.decide(clock, onTick, failed); act != doApply {
+		t.Errorf("retry due: %v", act)
+	}
+	if msg := k.applied(clock, failed.incomplete, failed.incomplete); msg != "" {
+		t.Errorf("the same failure logged again: %q", msg)
+	}
+	if k.wait != 2*minGap {
+		t.Errorf("wait %v, want %v", k.wait, 2*minGap)
+	}
+	if msg := k.applied(clock, failed.incomplete, ""); msg != "apply up complete again" || !k.retryAt.IsZero() {
+		t.Errorf("recovery: %q, retry at %v", msg, k.retryAt)
+	}
+	// When a failure another apply recorded (the service's) is recovered
+	// by this watcher's first retry, the recovery is logged too.
+	other := keeperAt(&clock)
+	if msg := other.applied(clock, failed.incomplete, ""); msg != "apply up complete again" {
+		t.Errorf("recovery of a failure recorded elsewhere: %q", msg)
+	}
+	// Waiting rootless workloads are not failures and are applied only
+	// when an owner changed.
+	waiting := observation{up: true, incomplete: waitingFor + "pod"}
+	if act, _ := k.decide(clock, onTick, waiting); act != none {
+		t.Errorf("waiting, no owner change: %v", act)
+	}
+	waiting.owners = true
+	if act, _ := k.decide(clock, onTick, waiting); act != doApply {
+		t.Errorf("waiting, an owner changed: %v", act)
+	}
+}
+
+func TestKeeperContainers(t *testing.T) {
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	if act, _ := k.decide(clock, onStart, observation{up: true, adopted: true}); act != doApply {
+		t.Errorf("an adopted container started: %v", act)
+	}
+	if act, _ := k.decide(clock, onStart, observation{up: true}); act != none {
+		t.Errorf("another container started: %v", act)
+	}
+}
+
+func TestReapplyOnlyIfUp(t *testing.T) {
+	// The watcher's applies never bring back a stopped overlay, nor start
+	// one. A failed first apply is retried, since the node is recorded
+	// first.
+	a, p, run, _ := setup(t, "n2", nil)
+	if err := a.reapply(p); !errors.Is(err, errStopped) {
+		t.Errorf("before any apply up: %v", err)
+	}
+	run.fail = []string{"nft -f"}
+	err := a.Up(p)
+	var r *Retried
+	if !errors.As(err, &r) {
+		t.Errorf("a failed apply up after recording the node: %v, want Retried", err)
+	}
+	run.fail = nil
+	run.calls = nil
+	if err := a.reapply(p); err != nil {
+		t.Errorf("retry of a failed first apply: %v", err)
+	}
+	run.has(t, "nft -f")
+	if err := a.Down(p.Node); err != nil {
+		t.Fatal(err)
+	}
+	run.calls = nil
+	if err := a.reapply(p); !errors.Is(err, errStopped) {
+		t.Errorf("after apply down: %v", err)
+	}
+	run.lacks(t, "nft -f")
+	if a.Incomplete() != "" {
+		t.Errorf("a skipped reapply recorded %q", a.Incomplete())
+	}
+}
+
+func TestWithdrawnMark(t *testing.T) {
+	// The mark is on disk before anything is withdrawn and stays through
+	// an apply that does not load the filter. It goes with one that does,
+	// even if that apply fails later (recorded and retried as any failure),
+	// and with apply down. An apply that starts on a withdrawn overlay
+	// records a failure first, so one that dies half-way is retried.
+	a, p, run, _ := setup(t, "n2", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	mark := filepath.Join(a.StateDir, withdrawnFile)
+	markedFirst := false
+	run.hook = func(c string) {
+		if strings.HasPrefix(c, "ip -6 rule flush") && !markedFirst {
+			markedFirst = Exists(mark)
+		}
+	}
+	a.withdrawNow()
+	run.hook = nil
+	if !Exists(mark) || !markedFirst {
+		t.Fatalf("mark after the withdrawal %v, before its first flush %v", Exists(mark), markedFirst)
+	}
+	recordedFirst := ""
+	run.hook = func(c string) {
+		if strings.HasPrefix(c, "nft -f") && recordedFirst == "" {
+			recordedFirst = a.Incomplete()
+		}
+	}
+	run.fail = []string{"nft -f"}
+	_ = a.Up(p)
+	run.hook, run.fail = nil, nil
+	if !strings.Contains(recordedFirst, "withdrew") {
+		t.Errorf("recorded before putting it back: %q", recordedFirst)
+	}
+	if !Exists(mark) {
+		t.Fatal("mark gone after an apply that did not load the filter")
+	}
+	run.fail = []string{"ip -6 route flush"}
+	_ = a.Up(p)
+	run.fail = nil
+	if Exists(mark) {
+		t.Error("mark left after an apply that loaded the filter")
+	}
+	if a.Failed() == "" {
+		t.Error("the later failure not recorded")
+	}
+	a.withdrawNow()
+	if err := a.Down(p.Node); err != nil {
+		t.Fatal(err)
+	}
+	if Exists(mark) {
+		t.Error("mark left after apply down")
+	}
+	// With no overlay up there is nothing to withdraw and no mark.
+	a.withdrawNow()
+	if Exists(mark) {
+		t.Error("a mark on a stopped overlay")
+	}
+}
+
+func TestKeeperTick(t *testing.T) {
+	// Events never push the tick back, so retries and rootless users are
+	// looked at every minGap however busy nftables or the runtime are.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	if d := k.next(clock); d != 0 {
+		t.Fatalf("first look in %v, want at once", d)
+	}
+	k.decide(clock, onTick, observation{up: true})
+	for range 20 {
+		clock = clock.Add(time.Second)
+		k.decide(clock, onTable, observation{up: true})
+		k.decide(clock, onStart, observation{up: true})
+		if d := k.next(clock); d > minGap {
+			t.Fatalf("next look in %v after an event", d)
+		}
+	}
+	if d := k.next(clock); d != 0 {
+		t.Errorf("after 20 s of events every second, next look in %v, want overdue (0)", d)
+	}
+	// A retry due sooner than the tick is looked at then.
+	k.decide(clock, onTick, observation{up: true})
+	k.retryAt = clock.Add(time.Second)
+	if d := k.next(clock); d != time.Second {
+		t.Errorf("retry due in 1 s, next look in %v", d)
+	}
+}
+
+func TestStep(t *testing.T) {
+	// What the loop observes, and acts on, per trigger.
 	a, p, run, log := setup(t, "n2", nil)
 	if err := a.Up(p); err != nil {
 		t.Fatal(err)
 	}
 	clock := time.Unix(1000, 0)
-	var waited []time.Duration
-	r := &repairer{a: a, gap: minGap, now: func() time.Time { return clock },
-		wait: func(d time.Duration) { waited = append(waited, d); clock = clock.Add(d) }}
-	withdrawn := "ip -6 addr flush dev wln0 scope global"
+	k := keeperAt(&clock)
+	table := "nft -j list table inet wlnet"
 
-	// First drift: re-applied at once, nothing withdrawn.
+	// The table as loaded is looked at, and nothing is done.
 	run.calls = nil
-	r.repair()
+	a.step(k, onTable, "")
+	run.has(t, table)
+	run.lacks(t, "nft -f")
+
+	// A container the plan does not adopt changes nothing.
+	run.calls = nil
+	a.step(k, onStart, "unrelated")
+	run.lacks(t, "nft -f")
+
+	// An altered table is re-applied with a notice.
+	run.seq = map[string][]string{table: {`{"nftables": [{"table": {}}]}`}}
+	run.calls = nil
+	a.step(k, onTable, "")
 	run.has(t, "nft -f")
-	run.lacks(t, withdrawn)
-	if len(waited) != 0 {
-		t.Errorf("waited %v before the first repair", waited)
-	}
-
-	// Again within a second, up to burst in a row (a tool reloading in
-	// steps): at once, nothing withdrawn.
-	for i := 1; i < burst; i++ {
-		clock = clock.Add(time.Second)
-		run.calls = nil
-		r.repair()
-		run.has(t, "nft -f")
-		run.lacks(t, withdrawn)
-	}
-	if len(waited) != 0 {
-		t.Errorf("waited %v within the burst", waited)
-	}
-
-	// Once more: something keeps undoing the table. The overlay is
-	// withdrawn before the wait, never left up without its filter.
-	clock = clock.Add(time.Second)
-	run.calls = nil
-	r.repair()
-	run.ordered(t, withdrawn, "nft -f")
-	if len(waited) != 1 || waited[0] != minGap-time.Second || r.gap != 2*minGap {
-		t.Errorf("waited %v, gap %v: want %v, then %v", waited, r.gap, minGap-time.Second, 2*minGap)
-	}
-	if !strings.Contains(log.String(), "overlay withdrawn") {
+	if !strings.Contains(log.String(), "is not what apply loaded") {
 		t.Errorf("notice: %q", log.String())
 	}
 
-	// After a quiet gap: at once again, and the gap resets.
-	clock = clock.Add(maxGap)
-	run.calls, waited = nil, nil
-	r.repair()
-	run.lacks(t, withdrawn)
-	if len(waited) != 0 || r.gap != minGap {
-		t.Errorf("after a quiet gap: waited %v, gap %v", waited, r.gap)
+	// After this watcher withdraws the overlay, the table is not read.
+	a.withdrawNow()
+	k.until = clock.Add(time.Minute)
+	run.calls = nil
+	a.step(k, onTable, "")
+	run.lacks(t, table, "nft -f")
+
+	// An altered table and a plan that does not load: withdrawn.
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	*k = keeper{now: k.now}
+	if err := os.Rename(filepath.Join(a.Dir, "plan.json"), filepath.Join(a.Dir, "plan.json.away")); err != nil {
+		t.Fatal(err)
+	}
+	run.seq = map[string][]string{table: {`{"nftables": [{"table": {}}]}`}}
+	a.step(k, onTable, "")
+	if !a.Withdrawn() || a.Failed() == "" {
+		t.Errorf("unloadable plan, table altered: withdrawn %v, failure %q", a.Withdrawn(), a.Failed())
 	}
 }
 

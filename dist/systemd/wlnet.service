@@ -9,7 +9,10 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/wlnet apply up
+# -retry: a start that fails part-way is recorded for wlnet watch to retry,
+# and the unit still counts as started, so stopping it runs apply down.
+# A reload (a deploy) runs without -retry and reports the failure.
+ExecStart=/usr/bin/wlnet apply -retry up
 ExecReload=/usr/bin/wlnet apply up
 ExecStop=/usr/bin/wlnet apply down
 

@@ -7,6 +7,9 @@ Wants=wlnet.service
 [Service]
 ExecStart=/usr/bin/wlnet watch
 Restart=always
+# Stopping signals only the watcher, so an apply it is running (ip, nft)
+# finishes before it exits instead of being killed half-way.
+KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target

@@ -49,6 +49,16 @@ const UserTableBase = 4700
 // Version is the plan format's version. Apply refuses a plan with another.
 const Version = 1
 
+// Files next to the plan, besides those the plan renders.
+const (
+	// KeyFile is the node's WireGuard private key, generated on the node.
+	// It never leaves it.
+	KeyFile = "wireguard.key"
+	// RoutesBatch holds the routes apply runs as a whole. A namespace that
+	// waits has its own batch (Namespace.Batch), run once it is wired.
+	RoutesBatch = "routes.batch"
+)
+
 type Plan struct {
 	Version   int
 	Node      string
@@ -223,10 +233,9 @@ type WireGuard struct {
 	Link string
 	// External means Link is managed elsewhere: wlnet only checks that
 	// each peer's AllowedIPs carry the peer's /64.
-	External       bool
-	ListenPort     int
-	PrivateKeyFile string
-	Peers          []Peer
+	External   bool
+	ListenPort int
+	Peers      []Peer
 }
 
 type Peer struct {
