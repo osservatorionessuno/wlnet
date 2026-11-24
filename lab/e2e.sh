@@ -337,14 +337,17 @@ EOF
     fail "policy: ${wrong[*]}"
   fi
 
-  # wlnet check, with every server up: nothing to report on n1 and n3.
-  local out1="" out3=""
-  if out1="$(node_check n1)" && out3="$(node_check n3)" &&
+  # wlnet check with every server up: nothing to report on n1 and n3. The
+  # lab's nodes share the host's systemd, so networkd warnings are ignored.
+  local out1 out3 warns
+  out1="$(node_check n1 || true)"; out3="$(node_check n3 || true)"
+  warns="$(grep WARN <<<"$out1"$'\n'"$out3" | grep -v 'WARN  systemd-networkd:' || true)"
+  if [[ -z $warns ]] &&
      grep -q 'web:http (tcp 8080): listening' <<<"$out1" &&
      grep -q 'cache:metrics (udp 9121): listening' <<<"$out3" && grep -q 'agent.n3:scrape (tcp 9100): listening' <<<"$out3"; then
     pass "wlnet check: n1 and n3 healthy (ruleset, peers, listeners by owner, namespaces, no other firewall)"
   else
-    fail "wlnet check on a healthy node: $(grep WARN <<<"$out1$out3" | tr '\n' ' ')"
+    fail "wlnet check on a healthy node: $(tr '\n' ' ' <<<"$warns")"
   fi
 
   # With n1's sender-side policy gone, n3 must still refuse on its own.
@@ -436,9 +439,9 @@ EOF
     fi
   done
 
-  # A failed apply up is retried by the watcher. web's per-user table holds
-  # a route the overlay did not add: apply up adds no rule for web and
-  # fails. Once the route is gone, the watcher alone brings web's rule back.
+  # The watcher retries a failed apply up. A route wlnet did not add in
+  # web's per-user table makes apply up skip web's rule and fail. Once the
+  # route is gone, the watcher alone brings web's rule back.
   local wtable="4700" retried=no
   lab exec n1 -- ip -6 route add fd00:dead::/64 dev lo table "$wtable"
   node_overlay "$TMP" n1 "$TMP/$mode/n1" apply up 2>"$TMP/fail-up.err" && retried=no-failure
@@ -491,13 +494,13 @@ EOF
   fi
   rm -rf "$broken"
 
-  # Another firewall on a hook the overlay uses: reported if it can drop
-  # (here a rule for an unrelated port), not if it only accepts.
+  # Another firewall on a hook wlnet uses is noted if it can drop (here a
+  # rule for an unrelated port), not if it only accepts.
   lab exec n2 -- nft -f - <<<$'table inet other {\n chain input { type filter hook input priority 0; policy accept; tcp dport 9 drop; }\n}\ntable inet quiet {\n chain input { type filter hook input priority 0; policy accept; accept; }\n}'
   out1="$(node_check n2 || true)"
-  if grep -q 'WARN  other firewall: inet other chain input on input (drop or reject rules)' <<<"$out1" &&
+  if grep -q 'note  other firewall: table inet other (input on input: drop or reject rules)' <<<"$out1" &&
      ! grep -q 'inet quiet' <<<"$out1"; then
-    pass "wlnet check: another firewall that can drop is reported, an accept-only one is not"
+    pass "wlnet check: another firewall that can drop is noted, an accept-only one is not"
   else
     fail "wlnet check, other firewalls: $(grep firewall <<<"$out1" | tr '\n' ' ')"
   fi
@@ -880,7 +883,7 @@ docker_checks() {
     fail "holder stopped: $(cat "$TMP/stopped.err")"
   fi
 
-  # A holder on Docker's own network, publishing a port: the overlay attaches
+  # A holder on Docker's own network, publishing a port: wlnet attaches
   # alongside, and Docker's interface, default route and published port stay.
   local port=$(( 18000 + RANDOM % 1000 ))
   docker rm -f "$HOLDER" "$HOLDER-app" >/dev/null

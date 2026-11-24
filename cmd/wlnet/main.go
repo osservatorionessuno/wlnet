@@ -296,7 +296,7 @@ func cmdCheck(args []string) (bool, error) {
 	ok := true
 	for _, f := range check.Run(a, p) {
 		fmt.Println(f)
-		ok = ok && f.OK
+		ok = ok && f.Level != check.Warn
 	}
 	return ok, nil
 }

@@ -1,9 +1,9 @@
-// Package check verifies, on a node, what wlnet apply cannot see: that the
-// node is actually as the plan says, and that the operator's side is in
-// place: servers listening on their workload's address and port, owned by
-// its uid; Docker holders running and adopted; IPv6 forwarding; peers
-// reachable; no other firewall on the hooks the overlay uses. It reports
-// and changes nothing.
+// Package check verifies on a node what wlnet apply cannot see: that the
+// node matches the plan, and that the operator's side is in place, such as
+// servers listening as their workload's uid, Docker holders running, IPv6
+// forwarding, reachable peers, and systemd-networkd leaving the overlay's
+// routing alone. It only reports. Other firewalls on the overlay's hooks
+// are noted, since it cannot tell whether they let overlay traffic through.
 package check
 
 import (
@@ -22,17 +22,23 @@ import (
 	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
 
+// Level is a finding's severity. Only Warn means the node needs attention.
+type Level int
+
+const (
+	OK   Level = iota
+	Note       // worth knowing, not wrong as far as the check can tell
+	Warn
+)
+
 // Finding is one check's result.
 type Finding struct {
-	OK     bool
+	Level  Level
 	Detail string
 }
 
 func (f Finding) String() string {
-	if f.OK {
-		return "ok    " + f.Detail
-	}
-	return "WARN  " + f.Detail
+	return [...]string{OK: "ok    ", Note: "note  ", Warn: "WARN  "}[f.Level] + f.Detail
 }
 
 type checker struct {
@@ -41,13 +47,13 @@ type checker struct {
 	findings []Finding
 }
 
-func (c *checker) ok(format string, args ...any) {
-	c.findings = append(c.findings, Finding{true, fmt.Sprintf(format, args...)})
+func (c *checker) add(l Level, format string, args ...any) {
+	c.findings = append(c.findings, Finding{l, fmt.Sprintf(format, args...)})
 }
 
-func (c *checker) warn(format string, args ...any) {
-	c.findings = append(c.findings, Finding{false, fmt.Sprintf(format, args...)})
-}
+func (c *checker) ok(format string, args ...any)   { c.add(OK, format, args...) }
+func (c *checker) note(format string, args ...any) { c.add(Note, format, args...) }
+func (c *checker) warn(format string, args ...any) { c.add(Warn, format, args...) }
 
 // Run checks the node against plan p, using a's paths and runner.
 func Run(a *apply.Applier, p *plan.Plan) []Finding {
@@ -65,6 +71,7 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 	}
 	c.holders()
 	c.listeners()
+	c.networkd()
 	c.firewalls()
 	return c.findings
 }
@@ -293,6 +300,57 @@ func (c *checker) listeners() {
 	}
 }
 
+// networkd checks that systemd-networkd will not delete the overlay's
+// routing. By default it deletes foreign routes and rules whenever it
+// configures a link. At risk are routed mode's routes on the underlay and
+// process workloads' per-user rules; other routes are on wlnet's own links,
+// which networkd does not manage.
+func (c *checker) networkd() {
+	var keys []string
+	if c.p.Transport == decl.ModeRouted {
+		keys = append(keys, "ManageForeignRoutes")
+	}
+	if len(c.p.UserRules) > 0 {
+		keys = append(keys, "ManageForeignRoutingPolicyRules")
+	}
+	if len(keys) == 0 {
+		return
+	}
+	if _, err := c.a.Run.Run("systemctl", "is-active", "--quiet", "systemd-networkd"); err != nil {
+		return
+	}
+	// The merged configuration with drop-ins; the last assignment wins.
+	conf, _ := c.a.Run.Run("systemd-analyze", "cat-config", "systemd/networkd.conf")
+	set := map[string]string{}
+	section := ""
+	for _, line := range strings.Split(conf, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "["):
+			section = line
+		case section == "[Network]":
+			if k, v, ok := strings.Cut(line, "="); ok {
+				set[strings.TrimSpace(k)] = strings.ToLower(strings.TrimSpace(v))
+			}
+		}
+	}
+	var on []string
+	for _, k := range keys {
+		switch set[k] {
+		case "no", "false", "off", "0":
+		default:
+			on = append(on, k)
+		}
+	}
+	if len(on) == 0 {
+		c.ok("systemd-networkd: leaves the overlay's routes and rules alone")
+		return
+	}
+	c.warn("systemd-networkd: deletes the overlay's routing whenever it configures a link (networkctl reload, netplan apply): "+
+		"set %s=no under [Network] in /etc/systemd/networkd.conf.d/ (operations: When things go wrong)",
+		strings.Join(on, "=no, "))
+}
+
 const legacyNote = "iptables-legacy rules are not visible to this check"
 
 // firewalls notes other tables' filter chains that can drop overlay
@@ -361,7 +419,8 @@ func (c *checker) firewalls() {
 		}
 		return false
 	}
-	found := false
+	var tables []string             // in the ruleset's order
+	chains := map[string][]string{} // table -> "chain on hook (how)"
 	for _, e := range doc.Nftables {
 		ch := e.Chain
 		switch {
@@ -383,11 +442,17 @@ func (c *checker) firewalls() {
 		default:
 			continue
 		}
-		found = true
-		c.warn("other firewall: %s %s chain %s on %s (%s) can drop what the overlay allows: make sure it "+
-			"accepts the overlay's traffic (design: Host firewalls); %s", ch.Family, ch.Table, ch.Name, ch.Hook, how, legacyNote)
+		t := ch.Family + " " + ch.Table
+		if chains[t] == nil {
+			tables = append(tables, t)
+		}
+		chains[t] = append(chains[t], fmt.Sprintf("%s on %s: %s", ch.Name, ch.Hook, how))
 	}
-	if !found {
+	for _, t := range tables {
+		c.note("other firewall: table %s (%s) can drop overlay traffic unless it allows it "+
+			"(adopting: Firewalls already on the machines); %s", t, strings.Join(chains[t], "; "), legacyNote)
+	}
+	if len(tables) == 0 {
 		c.ok("other firewalls: no other IPv6 filter chain on the overlay's hooks drops traffic (%s)", legacyNote)
 	}
 }

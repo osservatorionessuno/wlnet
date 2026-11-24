@@ -58,7 +58,8 @@ func setup(t *testing.T, node string) (*apply.Applier, *fake) {
 		"nft -j list table inet wlnet": `{"nftables": [{"table": {}}, {"set": {"name": "flows", "elem": ["a"]}}, {"rule": {}}]}`,
 		"nft -j list ruleset": `{"nftables": [{"metainfo": {}},
 		{"chain": {"family": "inet", "table": "wlnet", "name": "entry", "type": "filter", "hook": "prerouting", "policy": "accept"}},
-		{"rule": {"family": "inet", "table": "wlnet", "chain": "entry", "expr": [{"drop": null}]}}]}`}}
+		{"rule": {"family": "inet", "table": "wlnet", "chain": "entry", "expr": [{"drop": null}]}}]}`},
+		fail: []string{"systemctl is-active --quiet systemd-networkd"}}
 	a := &apply.Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
 		NetnsDir: filepath.Join(root, "run/netns"), Proc: filepath.Join(root, "proc"), Run: run}
 	// apply records the digest after loading.
@@ -118,7 +119,7 @@ func TestProblems(t *testing.T) {
 		"WARN  peer n3 (fdca:cf60:e073:3::1): unreachable",
 		"WARN  app:http (tcp 3000): a listener owned by uid 1005, not app's (uid 1002): it answers for app",
 		"WARN  web:http (tcp 8080): nothing listening",
-		"WARN  other firewall: inet filter chain input on input (policy drop)", "iptables-legacy rules are not visible")
+		"note  other firewall: table inet filter (input on input: policy drop)", "iptables-legacy rules are not visible")
 }
 
 func TestNamespacesAndHolders(t *testing.T) {
@@ -163,14 +164,39 @@ func TestFirewalls(t *testing.T) {
 		{"chain": {"family": "inet", "table": "quiet", "name": "input", "type": "filter", "hook": "input", "policy": "accept"}},
 		{"rule": {"family": "inet", "table": "quiet", "chain": "input", "expr": [{"accept": null}]}}]}`
 	out := findings(t, a)
-	// Drops reached through a jump, and a policy drop on IPv6: reported.
-	has(t, out, "WARN  other firewall: inet firewalld chain filter_INPUT on input (drop or reject rules)",
-		"WARN  other firewall: ip6 filter chain FORWARD on forward (policy drop)")
+	// Drops reached through a jump, and a policy drop on IPv6, give one
+	// note per table: the rules may well allow the overlay.
+	has(t, out, "note  other firewall: table inet firewalld (filter_INPUT on input: drop or reject rules)",
+		"note  other firewall: table ip6 filter (FORWARD on forward: policy drop)")
+	if strings.Contains(out, "WARN  other firewall") {
+		t.Errorf("a firewall warned:\n%s", out)
+	}
 	// IPv4-only, nat, and accept-only chains cannot drop overlay traffic.
 	for _, quiet := range []string{"ip filter", "nat", "quiet"} {
-		if strings.Contains(out, "other firewall: "+quiet) || strings.Contains(out, " "+quiet+" chain") {
+		if strings.Contains(out, "table "+quiet+" ") {
 			t.Errorf("%q reported:\n%s", quiet, out)
 		}
+	}
+}
+
+func TestNetworkd(t *testing.T) {
+	const active, conf = "systemctl is-active --quiet systemd-networkd", "systemd-analyze cat-config systemd/networkd.conf"
+	// n1 has process workloads (per-user rules) and routes over WireGuard.
+	a, run := setup(t, "n1")
+	run.fail = nil
+	run.out[conf] = "# /etc/systemd/networkd.conf\n[Network]\n#ManageForeignRoutes=yes\n"
+	has(t, findings(t, a), "WARN  systemd-networkd: deletes the overlay's routing",
+		"set ManageForeignRoutingPolicyRules=no under [Network]")
+	if out := findings(t, a); strings.Contains(out, "ManageForeignRoutes=") {
+		t.Errorf("routes in WireGuard mode are on the overlay's own links:\n%s", out)
+	}
+	// A drop-in turns it off, and the last assignment wins.
+	run.out[conf] += "\n# /etc/systemd/networkd.conf.d/wlnet.conf\n[Network]\nManageForeignRoutingPolicyRules = no\n"
+	has(t, findings(t, a), "ok    systemd-networkd: leaves the overlay's routes and rules alone")
+	// With networkd not running there is nothing to report.
+	run.fail = []string{active}
+	if out := findings(t, a); strings.Contains(out, "systemd-networkd") {
+		t.Errorf("networkd inactive, reported:\n%s", out)
 	}
 }
 
