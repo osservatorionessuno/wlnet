@@ -50,6 +50,13 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	var errs []error
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
 
+	switch l := d.Transport.Link; {
+	case l == "":
+	case strings.HasPrefix(l, plan.LinkPrefix):
+		add("transport.link: %q starts with %s, the prefix of links wlnet owns and removes", l, plan.LinkPrefix)
+	case !validIfname(l):
+		add("transport.link: %q is not a valid interface name", l)
+	}
 	routed := d.Transport.Mode == decl.ModeRouted
 	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
 		nf, ok := f.Nodes[n]

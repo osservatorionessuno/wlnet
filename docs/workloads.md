@@ -13,8 +13,8 @@ its namespace in one of three ways.
 
 Prefer `netns`: nothing else can send from a namespaced workload's
 address. Use `process` only for software that must share the host's
-network ([threat model](threat-model.md)). Every key is in
-[architecture](architecture.md#declarations-declyml).
+network ([threat model](threat-model.md)). Every key is in the
+[reference](reference.md#workloadsname).
 
 ## What every netns workload gets
 
@@ -238,5 +238,4 @@ Each node is named `<node>.<domain>`, each workload
 
 A name says where a workload is, not that it may be reached. A
 workload reaches another's declared ports only where a flow allows it,
-unless policy is `log` or `off`
-([architecture](architecture.md#policy-on-both-ends)).
+unless policy is `log` or `off` ([reference](reference.md#flows)).

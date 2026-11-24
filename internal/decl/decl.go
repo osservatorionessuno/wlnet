@@ -69,11 +69,10 @@ const (
 
 type Transport struct {
 	Mode Mode `yaml:"mode"`
-	MTU  int  `yaml:"mtu"` // 0 = auto: underlay MTU minus transport overhead
-	// Underlay (routed only): "private" declares the underlay a private
-	// network even though its IPv6 addresses are global (a VPC with
-	// provider-assigned IPv6). Unset, routed mode refuses global underlay
-	// addresses, which it cannot tell from the public internet.
+	MTU  int  `yaml:"mtu"` // 0: the smallest underlay MTU minus transport overhead
+	// Underlay "private" (routed only) declares a private underlay whose
+	// IPv6 addresses are global, as in a VPC. Unset, routed mode refuses
+	// global underlay addresses, which it cannot tell from the internet.
 	Underlay string `yaml:"underlay"`
 	// Link (wireguard only) names an existing WireGuard device managed
 	// elsewhere. The overlay routes over it but never configures it, so the
@@ -150,9 +149,8 @@ type Workload struct {
 	// netns, it is the rootless Podman user whose user namespace owns the
 	// namespace, unset for root's.
 	User string `yaml:"user"`
-	// Source (process only): "bound" when the application makes its
-	// connections leave from its ULA itself (its own bind setting), so it
-	// needs no per-user routing rule. Unset: the overlay adds one.
+	// Source "bound" (process only) says the application binds its
+	// connections to its ULA itself, so it needs no per-user routing rule.
 	Source Source          `yaml:"source"`
 	Ports  map[string]Port `yaml:"ports"`
 	// Address pins the workload's overlay address inside its node's /64.
@@ -264,8 +262,7 @@ type NodeFacts struct {
 	Underlay6 netip.Prefix `yaml:"underlay6"`
 	Gateway6  netip.Addr   `yaml:"gateway6"`
 
-	// Users: numeric uid of each process workload user on this
-	// node. Anti-spoofing and per-user routing rules work on uids.
+	// Users maps each workload user on this node to its numeric uid.
 	Users map[string]int `yaml:"users"`
 
 	WireGuardPublicKey string `yaml:"wireguard_public_key"`
@@ -347,15 +344,8 @@ func (d *Declarations) Validate() error {
 	default:
 		add("transport.mode: %q, want %q or %q", d.Transport.Mode, ModeRouted, ModeWireGuard)
 	}
-	if l := d.Transport.Link; l != "" {
-		switch {
-		case d.Transport.Mode != ModeWireGuard:
-			add("transport.link: only with mode wireguard")
-		case strings.HasPrefix(l, "wln"):
-			add("transport.link: %q starts with wln, the prefix of links the overlay owns and removes", l)
-		case len(l) > 15 || strings.ContainsAny(l, " /"):
-			add("transport.link: %q is not a valid interface name", l)
-		}
+	if d.Transport.Link != "" && d.Transport.Mode != ModeWireGuard {
+		add("transport.link: only with mode wireguard")
 	}
 	switch u := d.Transport.Underlay; {
 	case u != "" && u != "private":

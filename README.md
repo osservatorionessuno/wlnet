@@ -115,8 +115,10 @@ Your deployment tool places the compiled files under `/etc/wlnet`, and
   the overlay, host firewalls included.
 - [Operations](docs/operations.md): deploying, health checks,
   troubleshooting, upgrades and removal.
-- [Architecture](docs/architecture.md): how it is built, the reasons
-  behind the main decisions, and every key, command and name.
+- [Reference](docs/reference.md): every declaration key, facts field,
+  command, flag, name and path.
+- [Architecture](docs/architecture.md): how it is built, and the reasons
+  behind the main decisions.
 - [Threat model](docs/threat-model.md): what is protected, against whom,
   and where that stops.
 

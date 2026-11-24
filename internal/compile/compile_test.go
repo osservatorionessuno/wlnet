@@ -746,3 +746,23 @@ func TestRoutesNameTheirPeer(t *testing.T) {
 		}
 	}
 }
+
+func TestTransportLinkName(t *testing.T) {
+	for link, want := range map[string]string{
+		"wg0":   "",
+		"wlnwg": "starts with wln",
+		"a/b":   "not a valid interface name",
+		"a:b":   "not a valid interface name",
+	} {
+		d, f := lab(t)
+		d.Transport.Link = link
+		_, err := Compile(d, f, "n1")
+		if want == "" {
+			if err != nil {
+				t.Errorf("link %q: %v", link, err)
+			}
+			continue
+		}
+		wantErr(t, err, want)
+	}
+}

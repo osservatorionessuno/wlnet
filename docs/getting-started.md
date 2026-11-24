@@ -214,5 +214,4 @@ The database sees the connection come from `app`'s address, and only
   linger (`loginctl enable-linger`). See [workloads](workloads.md).
 
 Next, [operations](operations.md) covers running this day to day, and
-[architecture](architecture.md#inputs-commands-and-files) lists every
-key, command and flag.
+[reference](reference.md) lists every key, command and flag.

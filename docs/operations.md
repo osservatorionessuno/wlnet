@@ -1,7 +1,7 @@
 # Operations
 
 Running the overlay day to day. Paths, flags and names are listed in
-[architecture](architecture.md#inputs-commands-and-files).
+the [reference](reference.md).
 
 ## What runs on a machine
 

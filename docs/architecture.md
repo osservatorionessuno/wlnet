@@ -2,8 +2,8 @@
 
 How wlnet is built and why. To use it, start with the [README](../README.md)
 and [getting started](getting-started.md). Every key, command and name is
-[listed below](#inputs-commands-and-files), and what each layer protects
-against is in the [threat model](threat-model.md).
+in the [reference](reference.md), and what each layer protects against is
+in the [threat model](threat-model.md).
 
 ## Goals and non-goals
 
@@ -251,73 +251,6 @@ because bindings and flows live in hashed sets. Connection tracking is
 the largest single cost, so only policy turns it on. Per-user routing
 rules are the one cost that grows linearly. `lab/bench.sh` reproduces the
 measurements.
-
-## Inputs, commands and files
-
-Loading is strict: an unknown key or an out-of-range value is refused
-with its line.
-
-### Declarations (`decl.yml`)
-
-| key | |
-|---|---|
-| `overlay.prefix` | required: a random ULA `/48`. Node *K* owns `<prefix>:K::/64` and is `<prefix>:K::1`. |
-| `overlay.domain` | the suffix of the names in the hosts file (`db.wln`) |
-| `transport.mode` | required: `wireguard` or `routed` |
-| `transport.mtu` | `0` (default) derives it from the underlay; else 1280 to 9000 |
-| `transport.link` | wireguard: an existing WireGuard interface to use instead of `wlnwg` |
-| `transport.underlay` | routed: `private` for a private network with global IPv6 |
-| `policy.mode` | `enforce` (default), `log` or `off` |
-| `nodes.<name>.index` | required: 1 to 65535, unique |
-| `nodes.<name>.policy` | overrides `policy.mode` on this node |
-| `workloads.<name>.node` | required: a node, a list of nodes or `"*"`, one instance per node, `<name>.<node>` |
-| `workloads.<name>.kind` | required: `netns` or `process` |
-| `workloads.<name>.user` | `process`: required, the socket owner; `netns`: the rootless Podman user |
-| `workloads.<name>.ports` | named ports: `{ http: 8080 }` (TCP) or `{ dns: { port: 53, proto: udp } }` |
-| `workloads.<name>.netns_from` | `docker:<container>`: adopt that container's namespace |
-| `workloads.<name>.source` | `process`: `bound` if the application binds its address itself |
-| `workloads.<name>.address` | pins a single-node workload's address in its node's `/64` |
-| `flows` | a list of `{ from, to }`: `from` names workloads, `to` names `workload` (all its ports) or `workload:port` |
-
-Node and workload names share one namespace of `a-z0-9-`.
-
-### Facts (`facts.yml`)
-
-Per node, under `nodes:`, merged from each machine's `wlnet facts`:
-`underlay` (where peers reach it, the public address behind 1:1 NAT),
-`interface`, `mtu`, `link_mtu`, in routed mode `underlay6` and
-`gateway6`, `users` (uid of each workload user),
-`wireguard_public_key` and `wireguard_port` (default 51820).
-
-### Commands
-
-```
-wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
-wlnet hosts -d decl.yml [-json]
-wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]
-wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] [-retry] up|down
-wlnet watch [-d DIR] [-state DIR] [-run-user DIR]
-wlnet check [-d DIR] [-state DIR] [-run-user DIR]
-```
-
-`compile` and `hosts` run anywhere; the others run on a node as root.
-`-d` is the compiled files (default `/etc/wlnet`), `-state` apply's
-state and lock (default `/run/wlnet`). `facts -genkey` creates the
-private key if it is missing, and writes nothing else. `apply -retry up`
-exits 0 on a partial failure, left for `watch` to retry.
-
-### Files and names on a machine
-
-`/etc/wlnet` holds `plan.json`, the ruleset `wlnet.nft`,
-`wireguard.conf`, the route batches, the hosts fragment `hosts`,
-`provider-routes.txt` in routed mode, and `wireguard.key`, which never
-leaves the machine. Namespaces are at `/run/netns/wln-<node>.<workload>`,
-and a rootless workload's also at
-`/run/wlnet/netns/wln-<node>.<workload>`. The interfaces are `wln0`,
-`wlnwg` and the host veth ends `wlnv<8 hex digits>`. Routes and rules
-carry route protocol 47, a `process` workload's routing uses table and rule
-preference 4700+*n*, and the firewall is `table inet wlnet` on the host
-and `table inet wlnet_ns` in each namespace.
 
 ## Related projects
 

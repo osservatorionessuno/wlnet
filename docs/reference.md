@@ -1,0 +1,196 @@
+# Reference
+
+Inputs, commands, and what wlnet creates on a machine. Loading is
+strict: an unknown key or an out-of-range value is refused with its line.
+
+## Declarations (`decl.yml`)
+
+The whole network. Every address follows from this file alone.
+
+```yaml
+overlay:
+  prefix: "fd3c:91a7:52e4::/48"
+  domain: wln
+transport:
+  mode: wireguard
+policy:
+  mode: enforce
+nodes:
+  node1: { index: 1 }
+workloads:
+  web: { node: node1, kind: netns, ports: { http: 8080 } }
+  db: { node: node1, kind: netns, ports: { sql: 5432 } }
+flows:
+  - { from: web, to: db:sql }
+```
+
+### `overlay`
+
+| key | | |
+|---|---|---|
+| `prefix` | required | a random ULA `/48` (in `fd00::/8`, not `fd00::/48`, no host bits): `printf 'fd%s:%s%s:%s%s::/48\n' $(od -An -N5 -tx1 /dev/urandom)`. Node *K* owns `<prefix>:K::/64`, address `<prefix>:K::1`. |
+| `domain` | | the suffix of the names in the hosts file (`db.wln`); unset, bare names |
+
+### `transport`
+
+| key | | |
+|---|---|---|
+| `mode` | required | `wireguard` (encrypted) or `routed` (plain IPv6 on a private network you trust) |
+| `mtu` | | `0` (default): wireguard, the smallest underlay MTU minus 60 (80 if any endpoint is IPv6), or with `link` the smallest `link_mtu`; routed, this node's `mtu`. Else 1280 to 9000. |
+| `link` | wireguard only | an existing WireGuard interface used instead of `wlnwg`, not named `wln…`. Each peer's `AllowedIPs` must carry its node's `/64`. |
+| `underlay` | routed only | `private`: a private network with global IPv6 (a cloud VPC). Unset, global `underlay6` and `gateway6` are refused. |
+
+### `policy`
+
+| key | | |
+|---|---|---|
+| `mode` | | `enforce` (default): traffic no flow allows is dropped. `log`: counted, logged, let through. `off`: identity checks only. |
+
+### `nodes.<name>`
+
+Names: `a-z0-9-`, not starting with `-`, shared with workloads. At
+least one node.
+
+| key | | |
+|---|---|---|
+| `index` | required | 1 to 65535, unique. Every address on the node contains it. |
+| `policy` | | overrides `policy.mode` on this node |
+
+### `workloads.<name>`
+
+Names: as nodes', and not a node's.
+
+| key | | |
+|---|---|---|
+| `node` | required | a node, a list (`[node1, node2]`), or `"*"` (every node). A list or `"*"` makes one instance per node, named `<name>.<node>`. |
+| `kind` | required | `netns` or `process` ([workloads](workloads.md)) |
+| `user` | process: required; netns: optional | `process`: whose sockets may send from the address. `netns`: the rootless Podman user owning the namespace. uid from the facts, not 0, one workload per uid per node. |
+| `ports` | | named ports flows may reach: `{ http: 8080 }` (TCP) or `{ dns: { port: 53, proto: udp } }`. Names as nodes'. |
+| `netns_from` | netns only | `docker:<container>`: adopt that container's namespace. Not with `user`. |
+| `source` | process only | `bound`: the application binds its source address; no per-user rule |
+| `address` | | pins the address: in the node's `/64`, interface ID ≥ `::1:0`, single-node only. Unset: the `/64` plus a hash of the name. |
+
+Workloads sharing an address, or netns workloads whose host interface
+names collide ([names](#names-on-a-machine)), are refused; rename one
+or pin an address.
+
+### `flows`
+
+A list of `{ from, to }`, each a name or a list of names.
+
+`from` names workloads (every instance); `to` names `workload` (all
+its ports) or `workload:port`. Destinations must declare ports.
+
+## Facts (`facts.yml`)
+
+What only the machines know. `wlnet facts` prints each node's part;
+merge them under `nodes:`, one per declared node.
+
+```yaml
+nodes:
+  node1:
+    underlay: 203.0.113.11/24
+    interface: eth0
+    mtu: 1500
+    users: { deploy: 1001 }
+    wireguard_public_key: 2vjQ…
+```
+
+| key | | |
+|---|---|---|
+| `underlay` | required, except with `transport.link` | where peers reach this node, with prefix, either family (behind 1:1 NAT, the public one) |
+| `interface` | routed: required | the interface carrying the underlay |
+| `mtu` | | underlay MTU (default 1500) |
+| `link_mtu` | | `transport.link`'s MTU (default 1420) |
+| `underlay6` | routed: required | this node's underlay IPv6 address and on-link prefix, not link-local |
+| `gateway6` | routed | the segment's router, for off-link peers; it must carry the routes in `provider-routes.txt` |
+| `users` | | uid of each workload user |
+| `wireguard_public_key` | wireguard: required | the node's public key |
+| `wireguard_port` | | UDP port (default 51820) |
+
+## Commands
+
+### Anywhere
+
+```
+wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
+```
+
+Prints one node's files, or writes them under `DIR` (`-o /`: in
+place). `-plan` prints the plan as JSON.
+
+```
+wlnet hosts -d decl.yml [-json]
+```
+
+Every name and address as a hosts file, or `-json`: `{"domain",
+"nodes": {node: addr}, "workloads": {workload: {node: addr}}}`.
+
+```
+wlnet version
+```
+
+### On a node, as root
+
+```
+wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]
+```
+
+Prints this node's facts, problems as `# warning:` comments.
+
+| flag | |
+|---|---|
+| `-interface` | underlay interface (default: the default route's) |
+| `-underlay` | the address peers reach, behind 1:1 NAT |
+| `-key` | private key (default `/etc/wlnet/wireguard.key`) |
+| `-genkey` | create it if missing (`facts` writes nothing else) |
+
+```
+wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] [-retry] up|down
+wlnet watch [-d DIR] [-state DIR] [-run-user DIR]
+wlnet check [-d DIR] [-state DIR] [-run-user DIR]
+```
+
+`apply up` makes the node match its files; `apply down` removes what
+wlnet added, except namespaces in use. `watch`
+re-applies when something is undone or a holder or rootless namespace
+changes, and retries failed applies. `check` exits 1 if anything needs
+attention ([operations](operations.md)).
+
+| flag | |
+|---|---|
+| `-d` | the compiled files (default `/etc/wlnet`) |
+| `-state` | apply's state and lock (default `/run/wlnet`) |
+| `-run-user` | where rootless Podman's pause PID is (default `/run/user`) |
+| `-node` | `down`: the node, if the plan is unreadable |
+| `-retry` | `up`: exit 0 on a partial failure, left for `watch` to retry |
+
+## Names on a machine
+
+`apply` touches nothing without one of these names.
+
+| name | what |
+|---|---|
+| `wln0` | host: dummy with the node's and `process` addresses; namespace: the workload's veth end |
+| `wlnwg` | WireGuard interface |
+| `wlnv<8 hex digits>` | host veth end, from the interface ID |
+| `/run/netns/wln-<node>.<workload>` | a netns workload's namespace |
+| `/run/wlnet/netns/wln-<node>.<workload>` | a rootless one's, for its user's containers |
+| `table inet wlnet` | host firewall; counters `spoof_drops`, `rpf_drops`, `outside_drops`, `entry_drops`, `policy_denied` |
+| `table inet wlnet_ns` | in each namespace; counter `foreign_drops` |
+| route protocol 47, `wlnet` | its routes and rules (`/etc/iproute2/rt_protos.d/wlnet.conf`) |
+| table and rule pref 4700+*n* | a `process` workload's routing (*n*: its position on the node) |
+
+### `/etc/wlnet`
+
+| file | |
+|---|---|
+| `plan.json` | what `apply` reads |
+| `wlnet.nft` | host ruleset |
+| `wireguard.conf` | `wlnwg`'s configuration (0600) |
+| `routes.batch` | routes; `routes-<workload>.batch` per adopted or rootless workload |
+| `hosts` | every name |
+| `provider-routes.txt` | routes the underlay's router must carry (routed) |
+| `wireguard.key` | private key, from `facts -genkey`; never leaves |
+
+`/run/wlnet` holds apply's state and lock.
