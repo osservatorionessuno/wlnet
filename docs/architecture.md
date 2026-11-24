@@ -36,6 +36,18 @@ trustworthy sources may reach which destinations.
 
 ## The pieces and where they run
 
+```
+   anywhere (laptop, CI)                  each machine
+ ┌───────────────────────┐   facts    ┌─────────────────────────────┐
+ │ decl.yml   (git)      │ ◄───────── │ wlnet facts                 │
+ │ facts.yml  (collected)│            │                             │
+ │                       │   files    │ /etc/wlnet/                 │
+ │ wlnet compile -n NODE │ ─────────► │ wlnet apply up | down       │
+ │ wlnet hosts           │  (deploy)  │ wlnet watch   (always on)   │
+ └───────────────────────┘            │ wlnet check   (read-only)   │
+                                      └─────────────────────────────┘
+```
+
 The declarations live in git: the prefix, the transport, the machines,
 the workloads and the flows. Facts are what only the machines know:
 WireGuard public keys, the uids of workload users, the underlay addresses
@@ -53,10 +65,6 @@ On each machine, `wlnet apply up` makes the kernel match the files.
 `wlnet check` reports what `apply` cannot see and changes nothing.
 Running them is covered in [operations](operations.md).
 
-Everything wlnet creates is named `wln…`, tagged with route protocol 47,
-or lives in its own nftables table. It never touches anything else, and
-`apply down` finds it all by these markers, without a plan.
-
 ## Addresses
 
 ```
@@ -68,6 +76,59 @@ or lives in its own nftables table. It never touches anything else, and
 The prefix is a random ULA `/48`. Each machine owns a `/64`, numbered by
 its declared index, and is `::1` in it. A workload's address is its
 machine's `/64` plus a hash of its name.
+
+## What is in the kernel, per machine
+
+| object | layer | what |
+|---|---|---|
+| `wlnwg`, or an existing link | transport | the WireGuard interface; each peer's AllowedIPs is its `/64` |
+| routes, route protocol 47 | transport | other machines' `/64`s via the transport; each local workload's address via its interface |
+| `wln0` (dummy) | attachment | the machine's address and its `process` workloads' addresses |
+| `wln-<node>.<workload>` | attachment | a `netns` workload's network namespace |
+| `wlnv<hex>` and `wln0` | attachment | a `netns` workload's veth pair, host end and namespace end |
+| rules, route protocol 47 | attachment | per-user routing that gives `process` workloads their source address |
+| `table inet wlnet` | identity, policy | source and entry checks, then the flow checks |
+| `table inet wlnet_ns` | identity | inside each namespace: its address accepted only through `wln0` |
+
+Everything wlnet owns is named `wln…`, tagged with route protocol 47, or
+lives in its own table. It never touches anything else, and `apply down`
+finds it all by these markers, without a plan.
+
+## A packet's path
+
+### Between namespaced workloads
+
+A `netns` workload on machine 1 opens a connection to one on machine 2,
+over WireGuard.
+
+1. The workload's namespace has one route, for the overlay prefix,
+   through `wln0`.
+2. Where the packet enters the host from the veth, the identity filter
+   drops any source except the workload's own address.
+3. The sender's policy drops the packet if no declared flow allows it.
+4. WireGuard encrypts it to machine 2's key.
+5. Machine 2's WireGuard accepts it only if the inner source is in
+   machine 1's `/64`. The entry filter accepts traffic from the transport
+   only for machine 2's own `/64`, and a reverse-path check drops sources
+   that would not route back the way they came.
+6. Machine 2's policy checks the flow again, and the packet is forwarded
+   into the destination's veth.
+
+Replies follow connection tracking back.
+
+### From a process workload
+
+A `process` workload has no namespace. It is a Unix user on the host's
+network, and its address sits on the host's `wln0`.
+
+1. The client usually does not choose a source address. A routing rule
+   for its user (`uidrange`) sends overlay traffic through a table whose
+   routes carry the workload's address as source.
+2. The packet leaves the host's own stack, so the identity check is on
+   the output hook: an overlay source must belong to the uid that created
+   the sending socket.
+3. The sender's policy matches the uid, destination and port.
+4. From here the path is the same as above.
 
 ## Key decisions
 

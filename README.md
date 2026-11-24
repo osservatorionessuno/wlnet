@@ -119,6 +119,8 @@ Your deployment tool places the compiled files under `/etc/wlnet`, and
   command, flag, name and path.
 - [Architecture](docs/architecture.md): how it is built, and the reasons
   behind the main decisions.
+- [Related projects](docs/related.md): how wlnet compares with other
+  overlays and meshes.
 - [Threat model](docs/threat-model.md): what is protected, against whom,
   and where that stops.
 
@@ -138,7 +140,9 @@ namespaces, run without root. `lab/e2e.sh` applies `testdata/lab` there
 for each transport and checks reachability, forged sources, flows and
 repairs. Run as root with Docker (`sudo make e2e`), it also adopts real
 containers. `lab/adversarial.sh` tries each way a local principal could
-send from an address it does not own.
+send from an address it does not own. `vmtest/vm.sh up` starts Debian,
+Ubuntu and Fedora VMs under QEMU, and `vmtest/run.sh` deploys wlnet on
+them with each distribution's firewall, network manager and runtimes.
 
 ## License
 
