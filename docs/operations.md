@@ -1,0 +1,145 @@
+# Operations
+
+Running the overlay day to day. Paths, flags and names are listed in
+[architecture](architecture.md#inputs-commands-and-files).
+
+## What runs on a machine
+
+**`wlnet.service`** is a oneshot unit. It runs `wlnet apply -retry up`
+at boot once the network is online, `wlnet apply up` on
+`systemctl reload wlnet`, and `wlnet apply down` on stop. A boot apply
+that fails part-way is recorded for the watcher to retry, and the unit
+still counts as started, so stopping it still removes the overlay. A
+reload reports the failure.
+
+**`wlnet-watch.service`** runs `wlnet watch`, which re-applies when:
+
+- the table `inet wlnet` is gone or differs from what apply loaded,
+  for example after a stock `nftables.service` restart flushed it;
+- the overlay's routes or routing rules are gone or changed, for
+  example after a network manager deleted them;
+- an adopted Docker holder starts, so its new namespace is wired;
+- the last apply failed or left a workload waiting;
+- a workload's namespace is gone, a rootless user's Podman user
+  namespace appeared or changed, or a rootless workload's namespace is
+  missing from `/run/wlnet/netns`.
+
+The watcher reads the plan from `/etc/wlnet` each time and keeps no
+state. If it stops, only the repairs stop. Both units log to the
+journal, and `apply` takes a lock so they never apply at once.
+
+## Deploying a change
+
+Compile, place the new files in `/etc/wlnet`, then run
+`systemctl reload wlnet`. An apply is idempotent: the firewall is
+replaced atomically with its counters carried over, addresses and
+routes are synced, and namespaces are kept, so traffic keeps flowing.
+
+A restart (`down`, then `up`) recreates the overlay's WireGuard
+interface, though a link you manage yourself is left alone. Namespaces
+a process is still in are kept and wired again, and the machine pings
+each peer so they pick the new interface up at once.
+
+To bring in machines that already run services, with their firewalls,
+an existing WireGuard mesh and the deploy order, see
+[adopting](adopting.md).
+
+## Is it healthy?
+
+`wlnet check` changes nothing. It prints one line per finding, `ok`,
+`note` or `WARN`, and exits 1 on any `WARN`. It looks at the firewall
+table and its set elements, a ping to every peer, IPv6 forwarding,
+every namespace and Docker holder, rootless users' Podman user
+namespaces and lingering, whether each
+declared port is served on IPv6 by the right user, systemd-networkd's
+settings, a failed or withdrawn apply, and other firewalls. Other
+firewalls are a `note`, since whether their rules let overlay traffic
+through cannot be read from them (see
+[adopting](adopting.md#firewalls-already-on-the-machines)).
+
+## What to watch
+
+Counters in `nft list counters table inet wlnet` survive a re-apply but
+start from zero after a restart, so read them as deltas.
+
+| counter | counts | normally |
+|---|---|---|
+| `spoof_drops` | packets from a workload or the host with a source not its own | 0 |
+| `outside_drops` | packets from a workload's interface to anything but the overlay | 0 |
+| `rpf_drops` | overlay sources arriving where their replies would not leave | 0 |
+| `entry_drops` | packets for overlay addresses arriving where the overlay does not enter | 0, or underlay noise |
+| `policy_denied` | undeclared flows (absent in policy `off`) | a missing flow, or probing |
+
+Inside each workload's namespace, `foreign_drops` in table
+`inet wlnet_ns` counts packets for its address from another network of
+the namespace, and should be 0:
+
+```
+ip netns exec wln-<node>.<workload> nft list counter inet wlnet_ns foreign_drops
+```
+
+Denied flows are logged at up to 10 per second with the prefix
+`wlnet policy denied:`, and `UID=` for packets sent from the machine.
+
+With policy enforced, every connection takes a connection-tracking
+entry, kept 120 s after a TCP connection closes. On machines with many
+short connections, watch `nf_conntrack_count` against
+`net.netfilter.nf_conntrack_max`. wlnet never changes host-wide
+settings.
+
+## When things go wrong
+
+**The underlay link goes down.** In routed mode the kernel drops the
+routes through it. The watcher puts them back within seconds of the
+link and its address returning, and retries at once a failed apply
+that was waiting for it.
+
+**The firewall is flushed or edited.** The watcher puts the table back
+at once, so `systemctl restart nftables` costs no traffic. After three
+quick repairs in a row it backs off, from 5 seconds up to a minute.
+While it waits, the machine leaves the overlay rather than run without
+its filter. Only the overlay's table comes back; Docker restores its own
+rules only when it restarts.
+
+**A ruleset that does not load**, for example with a missing kernel
+module. `apply` keeps the previous table if it is intact. Otherwise the
+machine leaves the overlay until an apply loads.
+
+**An apply that fails part-way**, such as a route whose next hop is not
+up yet at boot. The rest is applied. The watcher retries every 5
+seconds, backing off to a minute, and logs each new reason once.
+
+**A workload that waits**, such as a stopped Docker holder or a
+rootless user without a Podman user namespace yet. Only that workload
+is unwired, and the watcher wires it when it can.
+
+**systemd-networkd** deletes routes and rules it did not create
+whenever it configures an interface (`networkctl reload`,
+`netplan apply`). That takes `process` workloads' routing rules and, in
+routed mode, the routes to other machines. The watcher puts them back,
+but traffic stops until it does. On those machines, add
+`/etc/systemd/networkd.conf.d/wlnet.conf`:
+
+```ini
+[Network]
+ManageForeignRoutes=no
+ManageForeignRoutingPolicyRules=no
+```
+
+This covers every tool's routes and rules, not only the overlay's.
+`wlnet check` warns while it is missing.
+
+## Upgrading
+
+A `wlnet` binary refuses a plan of another format version, so upgrade
+the binary and recompile together. `apply down` needs no plan, so
+stopping the service always works. If the table is gone and the plan
+does not load, the watcher keeps the machine off the overlay until one
+does.
+
+## Removing it
+
+`systemctl disable --now wlnet-watch wlnet` runs `apply down`, which
+removes the firewall table, interfaces, addresses, routes and rules,
+keeping only namespaces a process is still in. Finally remove
+`/etc/wlnet`, the units and the binary.

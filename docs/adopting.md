@@ -2,7 +2,8 @@
 
 Moving machines and services that already run onto the overlay without
 a flag day. wlnet attaches next to what is there, so old paths keep
-working while clients move, and you remove them last.
+working while clients move, and you remove them last. Day-to-day running
+is in [operations](operations.md).
 
 ## Deploy order
 
@@ -114,4 +115,5 @@ Its guarantees are weaker than a `netns` workload's; see the
 
 `systemctl stop wlnet` runs `apply down`, which removes everything wlnet
 added except namespaces a process is still in. Services that kept their
-previous network keep working.
+previous network keep working. To remove wlnet for good, see
+[operations](operations.md#removing-it).

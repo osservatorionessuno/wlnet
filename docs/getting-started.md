@@ -213,5 +213,6 @@ The database sees the connection come from `app`'s address, and only
   `user:` set to its Podman user. On systemd hosts that user should
   linger (`loginctl enable-linger`). See [workloads](workloads.md).
 
-Next, [architecture](architecture.md) explains how it works and lists
-every key, command and flag.
+Next, [operations](operations.md) covers running this day to day, and
+[architecture](architecture.md#inputs-commands-and-files) lists every
+key, command and flag.

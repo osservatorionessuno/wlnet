@@ -51,17 +51,7 @@ is the job of whatever deploy tool you already use.
 On each machine, `wlnet apply up` makes the kernel match the files.
 `wlnet watch` runs all the time and keeps it that way between deploys.
 `wlnet check` reports what `apply` cannot see and changes nothing.
-
-`wlnet.service` runs `apply up` at boot and on `systemctl reload wlnet`,
-and `apply down` when stopped. `wlnet-watch.service` runs `watch`. Both
-log to the journal, and `apply` takes a lock so they never apply at
-once. `wlnet check` prints one line per finding, `ok`, `note` or `WARN`,
-and exits 1 on any `WARN`. The firewall's counters (`spoof_drops`,
-`rpf_drops`, `outside_drops`, `entry_drops`, `policy_denied`, and
-`foreign_drops` in each namespace) stay at 0 in normal running, apart
-from underlay noise in `entry_drops` and denied flows in
-`policy_denied`, which are also logged with the prefix
-`wlnet policy denied:`.
+Running them is covered in [operations](operations.md).
 
 Everything wlnet creates is named `wln…`, tagged with route protocol 47,
 or lives in its own nftables table. It never touches anything else, and
