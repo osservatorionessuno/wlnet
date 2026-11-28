@@ -31,8 +31,13 @@
 #     (systemd-networkd with and without the setting docs/operations.md
 #     gives), and the underlay link going down and up: the overlay's routes
 #     and rules kept, or put back by the watcher.
-# The first firewall round is expected to fail where a firewall drops
-# overlay traffic: its failures are findings.
+# The first firewall round checks that the defaults block what
+# docs/adopting.md and docs/operations.md say they block: a declared flow
+# through a firewall as installed is expected to fail, and wlnet check to
+# warn about nothing but systemd-networkd. A flow getting through means
+# those docs are out of date. A failure is not traced to the firewall:
+# the second round, with the allowances, runs the same flows and must
+# pass.
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -244,13 +249,16 @@ except urllib.error.HTTPError as e: print(e.code)   # an answer: reached
 except Exception as e: print("err: %s" % e)' "$dst" "$port" "$t" 2>&1
 }
 
-checks() {   # the round's checks; $1 names the round
-  local round="$1" n m got
-  section "$round"
+checks() {   # checks 1|2 TITLE: the round's checks
+  local round="$1" n m got other
+  section "$2"
   for n in "${NODES[@]}"; do
     got="$(on "$n" wlnet check 2>&1)"
-    if grep -q WARN <<<"$got"; then
-      fail "$n: wlnet check:"; grep WARN <<<"$got" | while read -r l; do info "$l"; done
+    # Round 1 runs without the networkd setting, so its warning is expected.
+    other="$(grep WARN <<<"$got" | { [[ $round == 1 ]] && grep -v '^WARN  systemd-networkd:' || cat; })"
+    if [[ -n $other ]]; then
+      fail "$n: wlnet check:"; while read -r l; do info "$l"; done <<<"$other"
+    elif grep -q WARN <<<"$got"; then pass "$n: wlnet check warns only about systemd-networkd, as expected without its setting"
     else pass "$n: wlnet check clean"; fi
   done
   for n in "${NODES[@]}"; do
@@ -261,18 +269,28 @@ checks() {   # the round's checks; $1 names the round
     done
     [[ ${#bad[@]} -eq 0 ]] && pass "$n reaches every other machine's overlay address" || fail "$n does not reach: ${bad[*]}"
   done
-  local a=${NODES[0]} b=${NODES[1]} c=${NODES[2]}
-  while read -r desc n who dst port want; do check_flow "$desc" "$n" "$who" "$dst" "$port" "$want"; done <<EOF
-svc-$a->svc-$b(declared) $a ns:wln-$a.svc-$a svc-$b 8080 allow
-svc-$b->svc-$c(declared) $b ns:wln-$b.svc-$b svc-$c 8080 allow
-proc-$p->svc-$a(declared,process) $p procuser svc-$a 8080 allow
-svc-$c->proc-$p(declared,to-process) $c ns:wln-$c.svc-$c proc-$p 8081 allow
-svc-$c->svc-$a(undeclared) $c ns:wln-$c.svc-$c svc-$a 8080 deny
-svc-$b->db-$a(declared,docker) $b ns:wln-$b.svc-$b db-$a 8080 allow
-svc-$c->db-$a(undeclared,docker) $c ns:wln-$c.svc-$c db-$a 8080 deny
-svc-$b->rootful-$c(declared,podman) $b ns:wln-$b.svc-$b rootful-$c 8080 allow
-svc-$a->pod-$c(declared,rootless) $a ns:wln-$a.svc-$a pod-$c 8080 allow
-svc-$b->pod-$c(undeclared,rootless) $b ns:wln-$b.svc-$b pod-$c 8080 deny
+  local a=${NODES[0]} b=${NODES[1]} c=${NODES[2]} desc who dst dn port want fw
+  while read -r desc n who dst dn port want; do
+    # Round 1: a declared flow is dropped by a firewall as installed at
+    # its destination, or at its source when that is a namespace (its
+    # traffic is forwarded there; not exercised while every machine has
+    # a firewall).
+    fw="${FW[$dn]}"; [[ $fw == none && $who == ns:* ]] && fw="${FW[$n]}"
+    if [[ $round == 1 && $want == allow && $fw != none ]]; then
+      desc+=" $fw as installed"; want=deny
+    fi
+    check_flow "$desc" "$n" "$who" "$dst" "$port" "$want"
+  done <<EOF
+svc-$a->svc-$b(declared) $a ns:wln-$a.svc-$a svc-$b $b 8080 allow
+svc-$b->svc-$c(declared) $b ns:wln-$b.svc-$b svc-$c $c 8080 allow
+proc-$p->svc-$a(declared,process) $p procuser svc-$a $a 8080 allow
+svc-$c->proc-$p(declared,to-process) $c ns:wln-$c.svc-$c proc-$p $p 8081 allow
+svc-$c->svc-$a(undeclared) $c ns:wln-$c.svc-$c svc-$a $a 8080 deny
+svc-$b->db-$a(declared,docker) $b ns:wln-$b.svc-$b db-$a $a 8080 allow
+svc-$c->db-$a(undeclared,docker) $c ns:wln-$c.svc-$c db-$a $a 8080 deny
+svc-$b->rootful-$c(declared,podman) $b ns:wln-$b.svc-$b rootful-$c $c 8080 allow
+svc-$a->pod-$c(declared,rootless) $a ns:wln-$a.svc-$a pod-$c $c 8080 allow
+svc-$b->pod-$c(undeclared,rootless) $b ns:wln-$b.svc-$b pod-$c $c 8080 deny
 EOF
 }
 
@@ -294,20 +312,32 @@ for n in "${NODES[@]}"; do
     elif command -v ufw >/dev/null; then ufw --force reset >/dev/null && ufw allow 22/tcp >/dev/null && ufw --force enable >/dev/null; fi
     if command -v ip6tables >/dev/null && ip6tables -S DOCKER-USER >/dev/null 2>&1; then ip6tables -F DOCKER-USER; ip6tables -A DOCKER-USER -j RETURN; fi'
 done
-checks "round 1: the distributions' firewalls as installed"
+# The firewall that drops traffic forwarded to namespaces by default, if
+# any: Docker only when its IPv6 filtering set the forwarding policy to
+# drop.
+declare -A FW
+for n in "${NODES[@]}"; do
+  FW[$n]="$(on "$n" sh -c 'if systemctl is-active -q firewalld; then echo firewalld
+    elif ufw status 2>/dev/null | grep -q "Status: active"; then echo ufw
+    elif ip6tables -S FORWARD 2>/dev/null | grep -qx -- "-P FORWARD DROP" &&
+      ip6tables -S DOCKER-USER >/dev/null 2>&1; then echo docker; else echo none; fi')"
+  [[ ${FW[$n]} =~ ^(firewalld|ufw|docker|none)$ ]] || { fail "firewall detection failed on $n: got '${FW[$n]}'"; exit 1; }
+done
+checks 1 "round 1: the distributions' firewalls as installed"
 
 section "allowances from docs/adopting.md, the networkd setting from docs/operations.md"
 for n in "${NODES[@]}"; do
   networkd_keep "$n" 1
-  fw="$(on "$n" sh -c 'if systemctl is-active -q firewalld; then echo firewalld; elif ufw status 2>/dev/null | grep -q "Status: active"; then echo ufw; elif systemctl is-active -q docker; then echo docker; else echo none; fi')"
-  case "$fw" in
+  case "${FW[$n]}" in
     ufw)
       on "$n" sh -c 'ufw allow 51820/udp >/dev/null && ufw allow in on wlnwg >/dev/null &&
         ufw route allow in on wlnwg >/dev/null && ufw route allow out on wlnwg >/dev/null &&
         ufw route allow in on wlnv+ >/dev/null && ufw route allow out on wlnv+ >/dev/null' \
         && info "$n: ufw: allowed 51820/udp, input on wlnwg, routing to and from wlnwg and wlnv+" \
         || fail "$n: ufw refused the allowances"
-      [[ $MODE == routed ]] && on "$n" ufw allow in on "${IFACE[$n]}" to fd3c:91a7:52e4::/48 >/dev/null ;;
+      if [[ $MODE == routed ]]; then
+        on "$n" ufw allow in on "${IFACE[$n]}" to fd3c:91a7:52e4::/48 >/dev/null || fail "$n: ufw refused the routed allowance"
+      fi ;;
     firewalld)
       # The overlay prefix as a source of the trusted zone covers every
       # overlay packet on any interface (the transport, the workloads'
@@ -317,15 +347,18 @@ for n in "${NODES[@]}"; do
         && info "$n: firewalld: the overlay prefix as a source of the trusted zone$([[ $MODE == wireguard ]] && echo "; 51820/udp") (runtime only)" \
         || fail "$n: firewalld refused the allowances" ;;
     docker)
-      on "$n" sh -c 'ip6tables -I DOCKER-USER -i wlnwg -j ACCEPT; ip6tables -I DOCKER-USER -o wlnwg -j ACCEPT;
-        ip6tables -I DOCKER-USER -i wlnv+ -j ACCEPT; ip6tables -I DOCKER-USER -o wlnv+ -j ACCEPT' 2>/dev/null \
+      on "$n" sh -c 'ip6tables -I DOCKER-USER -i wlnwg -j ACCEPT && ip6tables -I DOCKER-USER -o wlnwg -j ACCEPT &&
+        ip6tables -I DOCKER-USER -i wlnv+ -j ACCEPT && ip6tables -I DOCKER-USER -o wlnv+ -j ACCEPT' \
         && info "$n: docker: DOCKER-USER accepts wlnwg and wlnv+ both ways" \
-        || info "$n: docker: no ip6tables DOCKER-USER chain (Docker's IPv6 filtering off?)"
-      [[ $MODE == routed ]] && on "$n" sh -c 'ip6tables -I DOCKER-USER -i "$1" -d fd3c:91a7:52e4::/48 -j ACCEPT; ip6tables -I DOCKER-USER -o "$1" -s fd3c:91a7:52e4::/48 -j ACCEPT' sh "${IFACE[$n]}" ;;
+        || fail "$n: ip6tables refused the DOCKER-USER allowances"
+      if [[ $MODE == routed ]]; then
+        on "$n" sh -c 'ip6tables -I DOCKER-USER -i "$1" -d fd3c:91a7:52e4::/48 -j ACCEPT && ip6tables -I DOCKER-USER -o "$1" -s fd3c:91a7:52e4::/48 -j ACCEPT' sh "${IFACE[$n]}" ||
+          fail "$n: ip6tables refused the routed DOCKER-USER allowances"
+      fi ;;
     none) info "$n: no firewall found" ;;
   esac
 done
-checks "round 2: with the allowances"
+checks 2 "round 2: with the allowances"
 
 section "the watcher: a stock nftables restart"
 d="${NODES[0]}"
@@ -476,4 +509,4 @@ for n in "${NODES[@]}"; do
 done
 
 echo
-[[ $FAILS -eq 0 ]] && echo "vmtest: all checks passed" || echo "vmtest: $FAILS check(s) failed (round 1 failures are findings)"
+[[ $FAILS -eq 0 ]] && echo "vmtest: all checks passed" || { echo "vmtest: $FAILS check(s) failed"; exit 1; }
