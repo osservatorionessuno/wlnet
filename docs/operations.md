@@ -37,6 +37,9 @@ Compile, place the new files in `/etc/wlnet`, then run
 replaced atomically with its counters carried over, addresses and
 routes are synced, and namespaces are kept, so traffic keeps flowing.
 
+The Ansible role in [contrib/ansible](../contrib/ansible) runs these
+steps, and the facts and first start before them.
+
 A restart (`down`, then `up`) recreates the overlay's WireGuard
 interface, though a link you manage yourself is left alone. Namespaces
 a process is still in are kept and wired again, and the machine pings

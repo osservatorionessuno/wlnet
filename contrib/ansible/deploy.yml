@@ -1,0 +1,13 @@
+# Compiles each machine's files on the controller, places them in
+# /etc/wlnet and applies them. Run after collect-facts.yml and on every
+# change to the declarations.
+- name: Deploy wlnet
+  hosts: wlnet
+  become: true
+  force_handlers: true
+  gather_facts: false
+  tasks:
+    - name: Deploy
+      ansible.builtin.import_role:
+        name: wlnet
+        tasks_from: deploy

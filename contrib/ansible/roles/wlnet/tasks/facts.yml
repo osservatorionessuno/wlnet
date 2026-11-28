@@ -1,0 +1,56 @@
+- name: Check the node names
+  ansible.builtin.import_tasks: nodes.yml
+
+- name: Install wlnet where missing
+  ansible.builtin.import_tasks: install.yml
+  vars:
+    wlnet_upgrade: false
+
+- name: Look for the WireGuard key
+  ansible.builtin.stat:
+    path: /etc/wlnet/wireguard.key
+  register: wlnet_key
+
+# -genkey creates the private key only where it is missing and only for
+# wlnet's own WireGuard link; it never leaves the machine.
+- name: Discover this machine's facts
+  ansible.builtin.command:
+    argv: >-
+      {{ ['wlnet', 'facts', '-d', '/dev/stdin', '-n', wlnet_node, '-genkey']
+         + (['-interface', wlnet_interface] if wlnet_interface else [])
+         + (['-underlay', wlnet_underlay] if wlnet_underlay else []) }}
+    stdin: "{{ lookup('ansible.builtin.file', wlnet_decl) }}"
+  register: wlnet_facts_out
+  changed_when: >-
+    not wlnet_key.stat.exists and transport.mode == 'wireguard'
+    and not transport.link | default('')
+  vars:
+    transport: "{{ (lookup('ansible.builtin.file', wlnet_decl) | from_yaml).transport }}"
+
+- name: Show what wlnet facts warns about
+  ansible.builtin.debug:
+    msg: "{{ wlnet_facts_out.stdout_lines | select('match', '# warning') | list }}"
+  when: "'# warning' in wlnet_facts_out.stdout"
+
+# Entries of machines outside this run are kept, those of machines no
+# longer declared are dropped.
+- name: Merge the facts on the controller
+  ansible.builtin.copy:
+    dest: "{{ wlnet_facts }}"
+    content: "{{ {'nodes': merged} | to_nice_yaml(indent=2) }}"
+    mode: "0644"
+  vars:
+    declared: "{{ (lookup('ansible.builtin.file', wlnet_decl) | from_yaml).nodes.keys() | list }}"
+    previous: >-
+      {{ (lookup('ansible.builtin.file', wlnet_facts, errors='ignore') or '{}')
+         | from_yaml | default({}, true) }}
+    kept: >-
+      {{ previous.nodes | default({}, true) | dict2items
+         | selectattr('key', 'in', declared) | items2dict }}
+    fresh: >-
+      {{ ansible_play_hosts | map('extract', hostvars, ['wlnet_facts_out', 'stdout'])
+         | map('from_yaml') | map(attribute='nodes') | list }}
+    merged: "{{ ([kept] + fresh) | combine }}"
+  run_once: true
+  delegate_to: localhost
+  become: false

@@ -1,0 +1,14 @@
+# Host names are the node names in decl.yml, unless wlnet_node says
+# otherwise.
+wlnet:
+  hosts:
+    node1:
+      ansible_host: 203.0.113.11
+    node2:
+      ansible_host: 203.0.113.12
+    node3.example.org:
+      wlnet_node: node3
+      ansible_host: 192.0.2.13
+      wlnet_underlay: 198.51.100.13/24   # behind 1:1 NAT: the public address
+  vars:
+    ansible_user: admin

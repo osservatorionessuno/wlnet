@@ -1,0 +1,14 @@
+# In this order: systemd sees changed units before wlnet is reloaded.
+# The try- forms do nothing while a unit is stopped, so installing
+# before the first deploy starts nothing.
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+- name: Reload wlnet
+  ansible.builtin.command: systemctl try-reload-or-restart wlnet.service
+  changed_when: true
+
+- name: Restart wlnet-watch
+  ansible.builtin.command: systemctl try-restart wlnet-watch.service
+  changed_when: true

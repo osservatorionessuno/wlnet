@@ -11,12 +11,14 @@
 # The first three machines are used; their names become the node names.
 # The first needs Docker, the third Podman (and pasta).
 #
-#   - deploy: the binary and units, wlnet facts, compile per machine,
-#     /etc/wlnet placed, the units enabled; workloads: a namespaced service
-#     on every machine (svc-<name>), a process workload on the second
-#     (proc-<name>), a Docker holder's namespace on the first (db-<name>), a
-#     rootless Podman user's (pod-<name>) and a rootful Podman container's
-#     (rootful-<name>) on the third;
+#   - deploy with contrib/ansible (needs ansible-core): the binary and
+#     units, wlnet facts, compile per machine, /etc/wlnet placed, the units
+#     enabled, and a second deploy that changes nothing;
+#   - workloads: a namespaced service on every machine (svc-<name>), a
+#     process workload on the second (proc-<name>), a Docker holder's
+#     namespace on the first (db-<name>), a rootless Podman user's
+#     (pod-<name>) and a rootful Podman container's (rootful-<name>) on the
+#     third;
 #   - firewalls: wlnet check, every machine reaching every other's overlay
 #     address, declared and undeclared flows, first with each machine's
 #     firewall as installed, then with the allowances docs/adopting.md gives;
@@ -36,6 +38,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 MODE="${1:-wireguard}"
 [[ $MODE == wireguard || $MODE == routed ]] || { echo "usage: run.sh [wireguard|routed]" >&2; exit 2; }
+command -v ansible-playbook >/dev/null || { echo "run: needs ansible-playbook (ansible-core)" >&2; exit 2; }
 W="$(mktemp -d "${TMPDIR:-/tmp}/wlnet-vmtest.XXXXXX")"
 trap 'rm -rf "$W"' EXIT
 
@@ -65,9 +68,6 @@ on() {   # on NODE CMD...: as root on NODE; the arguments arrive as given
   local n="$1"; shift
   ssh -q -i "${KEY[$n]}" -p "${PORT[$n]}" "${SSHOPTS[@]}" -o ConnectTimeout=5 -n "${TARGET[$n]}" "cd / && $(printf '%q ' sudo "$@")"
 }
-put() {  # put NODE LOCAL REMOTE
-  scp -q -i "${KEY[$1]}" -P "${PORT[$1]}" "${SSHOPTS[@]}" "$2" "${TARGET[$1]}:$3"
-}
 
 section "$MODE on ${NODES[*]}"
 for n in "${NODES[@]}"; do
@@ -77,9 +77,6 @@ done
 section "deploy"
 (cd "$ROOT" && CGO_ENABLED=0 go build -o "$W/wlnet" ./cmd/wlnet) || { fail "build"; exit 1; }
 for n in "${NODES[@]}"; do
-  put "$n" "$W/wlnet" /tmp/wlnet
-  for u in "$ROOT"/dist/systemd/*.service; do put "$n" "$u" "/tmp/${u##*/}"; done
-  on "$n" sh -c 'install -m 0755 /tmp/wlnet /usr/bin/wlnet && install -m 0644 /tmp/wlnet*.service /etc/systemd/system/ && systemctl daemon-reload'
   IFACE[$n]="$(on "$n" ip -o link | grep -i "${MAC[$n]}" | awk -F': ' '{ print $2 }' | cut -d@ -f1)"
   [[ -n ${IFACE[$n]} ]] || { fail "$n: no interface with ${MAC[$n]}"; exit 1; }
   on "$n" sysctl -qw net.ipv6.conf.all.forwarding=1
@@ -144,23 +141,43 @@ EOF
 EOF
 } >"$W/decl.yml"
 
-echo "nodes:" >"$W/facts.yml"
+# contrib/ansible deploys, as an operator would, with inventory names
+# that are not the node names; a second deploy must change nothing.
+{
+  echo "wlnet:"
+  echo "  hosts:"
+  for n in "${NODES[@]}"; do
+    echo "    vm-$n: { wlnet_node: $n, ansible_host: ${TARGET[$n]#*@},$([[ ${TARGET[$n]} == *@* ]] && echo " ansible_user: ${TARGET[$n]%@*},") ansible_port: ${PORT[$n]},"
+    echo "          ansible_ssh_private_key_file: ${KEY[$n]}, wlnet_interface: ${IFACE[$n]}, wlnet_underlay: ${U4[$n]} }"
+  done
+  echo "  vars:"
+  echo "    ansible_ssh_common_args: -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+  echo "    ansible_python_interpreter: auto_silent"
+} >"$W/inventory.yml"
+playbook() {   # playbook NAME: its output in $W/NAME.log
+  ANSIBLE_NOCOLOR=1 ANSIBLE_NOCOWS=1 ANSIBLE_PIPELINING=1 \
+    ansible-playbook -i "$W/inventory.yml" -e "wlnet_binary=$W/wlnet" "$ROOT/contrib/ansible/$1.yml" >"$W/$1.log" 2>&1
+}
+if playbook collect-facts; then
+  awk -F'"' '/^ok: \[/ { h = $0; sub(/^ok: \[/, "", h); sub(/\].*/, "", h) }
+    /# warning: / { for (i = 1; i <= NF; i++) if ($i ~ /^# warning: /) print h ": " substr($i, 12) }' \
+    "$W/collect-facts.log" | while read -r l; do info "$l"; done
+  pass "collect-facts.yml"
+else
+  fail "collect-facts.yml: $(grep -E 'FAILED|fatal|ERROR' "$W/collect-facts.log" | head -3)"; exit 1
+fi
+playbook deploy || fail "deploy.yml: $(grep -E 'FAILED|fatal|ERROR' "$W/deploy.log" | head -3)"
 for n in "${NODES[@]}"; do
-  put "$n" "$W/decl.yml" /tmp/decl.yml
-  out="$(on "$n" wlnet facts -d /tmp/decl.yml -n "$n" -genkey -interface "${IFACE[$n]}" -underlay "${U4[$n]}" 2>&1)" ||
-    { fail "$n: wlnet facts: $out"; exit 1; }
-  grep '^# warning' <<<"$out" | sed "s/^# /$n: /" | while read -r l; do info "$l"; done
-  sed -n '/^nodes:/,$p' <<<"$out" | tail -n +2 >>"$W/facts.yml"
+  if on "$n" systemctl is-active -q wlnet.service wlnet-watch.service; then pass "$n: applied"
+  else fail "$n: apply: $(on "$n" journalctl -u wlnet.service -n 5 --no-pager -o cat)"; fi
 done
-
-for n in "${NODES[@]}"; do
-  "$W/wlnet" compile -d "$W/decl.yml" -f "$W/facts.yml" -n "$n" -o "$W/out-$n" >/dev/null ||
-    { fail "$n: compile"; exit 1; }
-  tar -C "$W/out-$n" --owner=0 --group=0 -cf "$W/$n.tar" etc
-  put "$n" "$W/$n.tar" /tmp/wlnet-files.tar
-  on "$n" sh -c 'tar -C / --no-same-owner --no-overwrite-dir -xf /tmp/wlnet-files.tar && systemctl enable -q wlnet.service wlnet-watch.service && systemctl restart wlnet.service wlnet-watch.service' \
-    && pass "$n: applied" || fail "$n: apply: $(on "$n" journalctl -u wlnet.service -n 5 --no-pager -o cat)"
-done
+if ! playbook deploy; then
+  fail "deploy.yml again: $(grep -E 'FAILED|fatal|ERROR' "$W/deploy.log" | head -3)"
+elif grep -E '^\S+ +: ok=' "$W/deploy.log" | grep -qv ' changed=0 '; then
+  fail "deploy.yml again changed: $(awk '/^(TASK|RUNNING HANDLER) /{t=$0} /^changed:/{print t, $2}' "$W/deploy.log" | tr '\n' ';')"
+else
+  pass "deploy.yml again: nothing changed"
+fi
 on "$F" sh -c 'podman rm -f rootful >/dev/null 2>&1; podman run -d --name rootful --network "ns:/run/netns/wln-$1.rootful-$1" '"$IMG"' httpd -f -p "[::]:8080" >/dev/null' sh "$F" \
   && pass "$F: rootful Podman accepts --network ns: for a namespace wlnet created" || fail "$F: rootful podman run --network ns:"
 U="$(on "$F" id -u poduser)"
@@ -181,7 +198,8 @@ if asuser systemctl --user start pod.service; then
 else
   fail "$F: Quadlet: $(asuser journalctl --user -u pod -n 5 --no-pager -o cat 2>&1)"
 fi
-addr() { awk -v n="$1.wln" '$2 == n { print $1 }' "$W/out-${NODES[0]}/etc/wlnet/hosts"; }
+"$W/wlnet" hosts -d "$W/decl.yml" >"$W/names"
+addr() { awk -v n="$1.wln" '$2 == n { print $1 }' "$W/names"; }
 
 # Names (overlay.hosts): every machine resolves them from /etc/hosts, the
 # container joining the Docker holder from the holder's hosts file, and the

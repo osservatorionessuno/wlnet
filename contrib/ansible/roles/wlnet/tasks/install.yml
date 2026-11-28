@@ -1,0 +1,18 @@
+# wlnet_upgrade false installs the binary and units only where missing:
+# upgrades belong to deploy, which recompiles in the same run.
+- name: Install the wlnet binary
+  ansible.builtin.copy:
+    src: "{{ wlnet_binary }}"
+    dest: /usr/bin/wlnet
+    mode: "0755"
+    force: "{{ wlnet_upgrade }}"
+  notify: [Reload wlnet, Restart wlnet-watch]
+
+- name: Install the wlnet units
+  ansible.builtin.copy:
+    src: "{{ wlnet_units }}/{{ item }}"
+    dest: /etc/systemd/system/{{ item }}
+    mode: "0644"
+    force: "{{ wlnet_upgrade }}"
+  loop: [wlnet.service, wlnet-watch.service]
+  notify: [Reload systemd, Restart wlnet-watch]
