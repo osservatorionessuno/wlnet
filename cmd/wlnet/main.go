@@ -27,6 +27,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"syscall"
 
@@ -38,7 +39,19 @@ import (
 	"github.com/osservatorionessuno/wlnet/internal/render"
 )
 
-var version = "dev"
+// version can be set at link time (-ldflags "-X main.version=...");
+// otherwise it is the module version the go command stamps from VCS.
+var version string
+
+func moduleVersion() string {
+	if version != "" {
+		return version
+	}
+	if bi, ok := debug.ReadBuildInfo(); ok {
+		return bi.Main.Version
+	}
+	return "(devel)"
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -58,7 +71,7 @@ func main() {
 	case "check":
 		ok, err = cmdCheck(args)
 	case "version":
-		fmt.Println(version)
+		fmt.Println(moduleVersion())
 	default:
 		usage()
 	}
