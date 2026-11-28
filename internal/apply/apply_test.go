@@ -381,15 +381,12 @@ func TestCreatedNamespace(t *testing.T) {
 	run.ordered(t, "ip link del wlnv673e8dc0", "ip netns add wln-n2.api")
 
 	// A leftover published path from when it was rootless, which cannot be
-	// removed, is a failure, but the plain namespace is still created.
+	// removed (a non-empty directory, so not even by root), is a failure,
+	// but the plain namespace is still created.
 	if err := os.Remove(filepath.Join(a.NetnsDir, "wln-n2.api")); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, a.JoinPath("wln-n2.api"), "")
-	if err := os.Chmod(a.JoinDir, 0o555); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.Chmod(a.JoinDir, 0o755) }()
+	writeFile(t, filepath.Join(a.JoinPath("wln-n2.api"), "busy"), "")
 	run.calls = nil
 	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "cannot remove") {
 		t.Errorf("want the leftover path's failure, got %v", err)
@@ -453,8 +450,11 @@ func TestOwnedNamespace(t *testing.T) {
 	// pod's namespace belongs to a rootless Podman user. It is created in
 	// that user's Podman user namespace (the pause process's) once there is
 	// one, and again whenever the pause process is recreated.
-	a, p, run, log := setup(t, "n2", nil)
 	uid := os.Getuid() // the test's own files stand in for the user's
+	if uid == 0 {
+		t.Skip("needs a non-root uid to stand in for the rootless user's")
+	}
+	a, p, run, log := setup(t, "n2", nil)
 	var pod plan.Namespace
 	for i := range p.Namespaces {
 		if p.Namespaces[i].Workload == "pod" {
