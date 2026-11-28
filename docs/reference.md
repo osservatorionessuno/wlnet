@@ -132,6 +132,10 @@ Every name and address as a hosts file, or `-json`: `{"domain",
 wlnet version
 ```
 
+The release tag the binary was built from, a Go pseudo-version for an
+untagged checkout (`+dirty` with local changes), or `(devel)` for a
+build without version control information.
+
 ### On a node, as root
 
 ```
