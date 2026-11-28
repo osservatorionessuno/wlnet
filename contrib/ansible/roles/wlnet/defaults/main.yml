@@ -1,0 +1,12 @@
+# On the controller, next to the inventory by default: the declarations,
+# the merged facts (written by the facts tasks), the wlnet binary for the
+# machines, and one that runs on the controller to compile.
+wlnet_decl: "{{ inventory_dir }}/decl.yml"
+wlnet_facts: "{{ inventory_dir }}/facts.yml"
+wlnet_binary: "{{ inventory_dir }}/wlnet"
+wlnet_controller_binary: "{{ wlnet_binary }}"
+wlnet_units: "{{ role_path }}/../../../../dist/systemd"
+
+# Per machine, optional: wlnet facts' -interface and -underlay.
+wlnet_interface: ""
+wlnet_underlay: ""

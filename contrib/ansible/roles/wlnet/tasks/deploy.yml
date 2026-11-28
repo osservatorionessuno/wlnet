@@ -1,0 +1,105 @@
+# The controller-side tasks run in check mode too, so --check --diff
+# shows what a deploy would change.
+- name: Make a directory for the compiled files
+  ansible.builtin.tempfile:
+    state: directory
+    prefix: wlnet-
+  register: wlnet_out
+  changed_when: false
+  check_mode: false
+  run_once: true
+  delegate_to: localhost
+  become: false
+
+- name: Compile, install and place
+  block:
+    # First, so a declaration error changes nothing on the machine.
+    - name: Compile this machine's files
+      ansible.builtin.command:
+        argv:
+          - "{{ wlnet_controller_binary }}"
+          - compile
+          - -d
+          - "{{ wlnet_decl }}"
+          - -f
+          - "{{ wlnet_facts }}"
+          - -n
+          - "{{ inventory_hostname }}"
+          - -o
+          - "{{ wlnet_tree }}"
+      changed_when: false
+      check_mode: false
+      delegate_to: localhost
+      become: false
+
+    - name: Install wlnet
+      ansible.builtin.import_tasks: install.yml
+      vars:
+        wlnet_upgrade: true
+
+    # The tree under /: /etc/wlnet and the route protocol name. One file
+    # at a time, so --diff shows each file's changes.
+    - name: List the compiled files
+      ansible.builtin.find:
+        paths: "{{ wlnet_tree }}"
+        recurse: true
+      register: wlnet_compiled
+      delegate_to: localhost
+      become: false
+
+    - name: Make their directories
+      ansible.builtin.file:
+        path: /{{ item }}
+        state: directory
+      loop: "{{ wlnet_files | map('dirname') | unique }}"
+
+    - name: Place the compiled files
+      ansible.builtin.copy:
+        src: "{{ wlnet_tree }}/{{ item }}"
+        dest: /{{ item }}
+        mode: preserve
+      loop: "{{ wlnet_files }}"
+      notify: Reload wlnet
+
+    - name: List the files in /etc/wlnet
+      ansible.builtin.find:
+        paths: /etc/wlnet
+      register: wlnet_placed
+
+    # Such as a removed workload's routes, or the other transport's files.
+    - name: Remove files the compiler no longer writes
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: >-
+        {{ wlnet_placed.files | map(attribute='path')
+           | difference(wlnet_files | map('regex_replace', '^', '/'))
+           | difference(['/etc/wlnet/wireguard.key']) }}
+      notify: Reload wlnet
+  vars:
+    wlnet_tree: "{{ wlnet_out.path }}/{{ inventory_hostname }}"
+    wlnet_files: >-
+      {{ wlnet_compiled.files | default([]) | map(attribute='path')
+         | map('relpath', wlnet_tree) | list }}
+  always:
+    - name: Remove the compiled files from the controller
+      ansible.builtin.file:
+        path: "{{ wlnet_out.path }}"
+        state: absent
+      changed_when: false
+      check_mode: false
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+# Reloads an already running wlnet with the new files; a first deploy
+# starts it below instead.
+- name: Apply changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start wlnet
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop: [wlnet.service, wlnet-watch.service]

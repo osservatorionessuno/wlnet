@@ -1,0 +1,14 @@
+# Installs wlnet where missing and merges every machine's facts into
+# wlnet_facts on the controller. Run once the workloads' users exist, and
+# again when a machine is added, its underlay changes, or a workload's
+# user is added or changes uid.
+- name: Collect wlnet facts
+  hosts: wlnet
+  become: true
+  force_handlers: true
+  gather_facts: false
+  tasks:
+    - name: Collect the facts
+      ansible.builtin.import_role:
+        name: wlnet
+        tasks_from: facts

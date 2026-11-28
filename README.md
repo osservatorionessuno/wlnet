@@ -102,7 +102,8 @@ systemctl enable wlnet.service wlnet-watch.service
 ```
 
 Your deployment tool places the compiled files under `/etc/wlnet`, and
-`systemctl reload wlnet` applies them.
+`systemctl reload wlnet` applies them. [contrib/ansible](contrib/ansible)
+has an Ansible role that does the whole deploy.
 
 ## Documentation
 
@@ -141,7 +142,9 @@ repairs. Run as root with Docker (`sudo make e2e`), it also adopts real
 containers. `lab/adversarial.sh` tries each way a local principal could
 send from an address it does not own. `vmtest/vm.sh up` starts Debian,
 Ubuntu and Fedora VMs under QEMU, and `vmtest/run.sh` deploys wlnet on
-them with each distribution's firewall, network manager and runtimes.
+them with [contrib/ansible](contrib/ansible) (it needs ansible-core) and
+checks it with each distribution's firewall, network manager and
+runtimes.
 
 ## License
 
