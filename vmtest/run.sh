@@ -15,13 +15,15 @@
 #     units, wlnet facts, compile per machine, /etc/wlnet placed, the units
 #     enabled, and a second deploy that changes nothing;
 #   - workloads: a namespaced service on every machine (svc-<name>), a
-#     process workload on the second (proc-<name>), a Docker holder's
+#     process workload on the second and third (proc-<name>), a Docker holder's
 #     namespace on the first (db-<name>), a rootless Podman user's
 #     (pod-<name>) and a rootful Podman container's (rootful-<name>) on the
 #     third;
 #   - firewalls: wlnet check, every machine reaching every other's overlay
 #     address, declared and undeclared flows, first with each machine's
-#     firewall as installed, then with the allowances docs/adopting.md gives;
+#     firewall as installed, then with the allowances docs/adopting.md gives,
+#     and in routed mode that a datagram from a forged overlay source does
+#     not reach a machine's underlay address;
 #   - the watcher putting the table back after a stock nftables restart;
 #   - Docker: the co-tenant check (another container on the holder's
 #     bridge forging a source) with bridge filtering off;
@@ -55,12 +57,12 @@ FAILS=0
 
 if [[ -n ${VMTEST_HOSTS:-} ]]; then cp "$VMTEST_HOSTS" "$W/hosts"
 else "$ROOT/vmtest/vm.sh" hosts >"$W/hosts"; fi
-declare -A TARGET PORT KEY MAC U4 IFACE
+declare -A TARGET PORT KEY MAC U4 U6 IFACE
 NODES=()
-while read -r name target port key mac u4 _; do   # underlay6: wlnet facts finds it
+while read -r name target port key mac u4 u6 _; do   # wlnet facts finds underlay6 itself
   [[ -z $name || $name == \#* ]] && continue
   NODES+=("$name"); TARGET[$name]=$target PORT[$name]=$port KEY[$name]=$key
-  MAC[$name]=$mac U4[$name]=$u4
+  MAC[$name]=$mac U4[$name]=$u4 U6[$name]=${u6%/*}
 done <"$W/hosts"
 [[ ${#NODES[@]} -ge 3 ]] || { echo "run: need 3 machines, have ${#NODES[@]}" >&2; exit 2; }
 NODES=("${NODES[@]:0:3}")
@@ -86,10 +88,9 @@ for n in "${NODES[@]}"; do
   [[ -n ${IFACE[$n]} ]] || { fail "$n: no interface with ${MAC[$n]}"; exit 1; }
   on "$n" sysctl -qw net.ipv6.conf.all.forwarding=1
 done
-p="${NODES[1]}"
-on "$p" sh -c 'id procuser >/dev/null 2>&1 || useradd -r -M -s /usr/sbin/nologin procuser'
+p="${NODES[1]}" D="${NODES[0]}" F="${NODES[2]}"
+for n in "$p" "$F"; do on "$n" sh -c 'id procuser >/dev/null 2>&1 || useradd -r -M -s /usr/sbin/nologin procuser'; done
 
-D="${NODES[0]}" F="${NODES[2]}"
 IMG=docker.io/library/busybox:1.36
 check_flow() {   # check_flow DESC FROM-NODE FROM-WHO DST PORT allow|deny
   local got; got="$(reach "$2" "$3" "$(addr "$4")" "$5" "$([[ $6 == deny ]] && echo 1 || echo 2)")"
@@ -131,7 +132,7 @@ EOF
   i=1; for n in "${NODES[@]}"; do echo "  $n: { index: $i }"; i=$((i + 1)); done
   echo "workloads:"
   for n in "${NODES[@]}"; do echo "  svc-$n: { node: $n, kind: netns, ports: { http: 8080 } }"; done
-  echo "  proc-$p: { node: $p, kind: process, user: procuser, ports: { http: 8081 } }"
+  for n in "$p" "$F"; do echo "  proc-$n: { node: $n, kind: process, user: procuser, ports: { http: 8081 } }"; done
   echo "  db-${NODES[0]}: { node: ${NODES[0]}, kind: netns, netns_from: \"docker:holder\", ports: { http: 8080 } }"
   echo "  pod-${NODES[2]}: { node: ${NODES[2]}, kind: netns, user: poduser, ports: { http: 8080 } }"
   echo "  rootful-${NODES[2]}: { node: ${NODES[2]}, kind: netns, ports: { http: 8080 } }"
@@ -143,6 +144,8 @@ EOF
   - { from: svc-${NODES[1]}, to: [svc-${NODES[2]}:http] }
   - { from: proc-$p, to: [svc-${NODES[0]}:http] }
   - { from: svc-${NODES[2]}, to: [proc-$p:http] }
+  - { from: svc-$p, to: [proc-$p:http] }
+  - { from: svc-${NODES[0]}, to: [proc-$F:http] }
 EOF
 } >"$W/decl.yml"
 
@@ -231,7 +234,18 @@ serve() {   # serve NODE TAG ADDR PORT CMD-PREFIX...
     setsid "$@" </dev/null >/dev/null 2>&1 & echo $! >"$f"' sh "$tag" "$@" python3 -c "$SERVE_PY" "$a" "$port"
 }
 for n in "${NODES[@]}"; do serve "$n" "svc-$n" :: 8080 ip netns exec "wln-$n.svc-$n"; done
-serve "$p" "proc-$p" "$(addr "proc-$p")" 8081 setpriv --reuid=procuser --regid=procuser --clear-groups
+for n in "$p" "$F"; do serve "$n" "proc-$n" "$(addr "proc-$n")" 8081 setpriv --reuid=procuser --regid=procuser --clear-groups; done
+# On the host's network, for the check that the overlay opens nothing
+# else: a UDP listener noting each sender in /run/vmtest-udp-seen. Left
+# running like the HTTP servers; a rerun replaces it.
+UDP_PY='import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind(("::", 9999))
+while True:
+    d, a = s.recvfrom(64); open("/run/vmtest-udp-seen", "a").write(a[0] + "\n")'
+for n in "${NODES[@]}"; do
+  on "$n" sh -c 'f=/run/vmtest-udp.pid; [ -s "$f" ] && kill "$(cat "$f")" 2>/dev/null && sleep 0.5
+    setsid python3 -c "$1" </dev/null >/dev/null 2>&1 & echo $! >"$f"' sh "$UDP_PY"
+done
 sleep 1
 
 # reach FROM-NODE FROM-WHO DST PORT [TIMEOUT]: an HTTP request from a
@@ -285,6 +299,8 @@ svc-$a->svc-$b(declared) $a ns:wln-$a.svc-$a svc-$b $b 8080 allow
 svc-$b->svc-$c(declared) $b ns:wln-$b.svc-$b svc-$c $c 8080 allow
 proc-$p->svc-$a(declared,process) $p procuser svc-$a $a 8080 allow
 svc-$c->proc-$p(declared,to-process) $c ns:wln-$c.svc-$c proc-$p $p 8081 allow
+svc-$p->proc-$p(declared,to-process,same-node) $p ns:wln-$p.svc-$p proc-$p $p 8081 allow
+svc-$a->proc-$c(declared,to-process) $a ns:wln-$a.svc-$a proc-$c $c 8081 allow
 svc-$c->svc-$a(undeclared) $c ns:wln-$c.svc-$c svc-$a $a 8080 deny
 svc-$b->db-$a(declared,docker) $b ns:wln-$b.svc-$b db-$a $a 8080 allow
 svc-$c->db-$a(undeclared,docker) $c ns:wln-$c.svc-$c db-$a $a 8080 deny
@@ -292,6 +308,32 @@ svc-$b->rootful-$c(declared,podman) $b ns:wln-$b.svc-$b rootful-$c $c 8080 allow
 svc-$a->pod-$c(declared,rootless) $a ns:wln-$a.svc-$a pod-$c $c 8080 allow
 svc-$b->pod-$c(undeclared,rootless) $b ns:wln-$b.svc-$b pod-$c $c 8080 deny
 EOF
+  # Routed: a packet from a peer's overlay address to a machine's
+  # underlay address passes the overlay's filter (it checks overlay
+  # destinations), and anyone on the underlay can forge one. The
+  # allowances must not let it in: a one-way datagram shows it.
+  # Controls: the listener answers over loopback, and a counter at the
+  # receiver's earliest hook shows the datagram arrived.
+  [[ $MODE == routed ]] || return 0
+  local send='import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind((sys.argv[2], 0)); s.sendto(b"x", (sys.argv[1], 9999))'
+  for n in "${NODES[@]}"; do
+    [[ ${FW[$n]} == ufw || ${FW[$n]} == firewalld ]] || continue
+    [[ -n ${U6[$n]} ]] || { fail "$n: no underlay6 in the inventory for the forged-source check"; continue; }
+    m="${NODES[0]}"; [[ $m == "$n" ]] && m="${NODES[1]}"
+    on "$n" sh -c 'rm -f /run/vmtest-udp-seen && python3 -c "$1" ::1 ::1 && sleep 0.5 && test -s /run/vmtest-udp-seen &&
+      rm -f /run/vmtest-udp-seen && nft -f - <<EOF
+table inet vmtest
+delete table inet vmtest
+table inet vmtest { chain pre { type filter hook prerouting priority -300; ip6 saddr $2 udp dport 9999 counter; }; }
+EOF' sh "$send" "$(addr "$m")" || { fail "$n: the UDP listener or the counter for the forged-source check is not ready"; continue; }
+    on "$m" python3 -c "$send" "${U6[$n]}" "$(addr "$m")" || { fail "$m: could not send the forged-source datagram"; continue; }
+    sleep 1
+    got="$(on "$n" sh -c 'nft list chain inet vmtest pre | grep -o "packets [0-9]*"; nft delete table inet vmtest; test -s /run/vmtest-udp-seen && echo seen')"
+    if [[ $got != *"packets "[1-9]* ]]; then fail "$n (${FW[$n]}): the datagram from $m's overlay address never arrived ($got)"
+    elif [[ $got == *seen* ]]; then fail "$n (${FW[$n]}): a datagram from $m's overlay address reached its underlay address"
+    else pass "$n (${FW[$n]}): a datagram from $m's overlay address arrives but does not reach its underlay address"; fi
+  done
 }
 
 # Turns the networkd setting docs/operations.md gives on (1) or off (0).
@@ -308,7 +350,8 @@ networkd_keep() {   # networkd_keep NODE 1|0
 # earlier runs are undone.
 for n in "${NODES[@]}"; do
   networkd_keep "$n" 0
-  on "$n" sh -c 'if systemctl is-active -q firewalld; then firewall-cmd -q --reload
+  on "$n" sh -c 'if systemctl is-active -q firewalld; then
+      for p in wlnet-in wlnet-fwd; do firewall-cmd -q --permanent --delete-policy "$p" 2>/dev/null; done; firewall-cmd -q --reload
     elif command -v ufw >/dev/null; then ufw --force reset >/dev/null && ufw allow 22/tcp >/dev/null && ufw --force enable >/dev/null; fi
     if command -v ip6tables >/dev/null && ip6tables -S DOCKER-USER >/dev/null 2>&1; then ip6tables -F DOCKER-USER; ip6tables -A DOCKER-USER -j RETURN; fi'
 done
@@ -330,31 +373,29 @@ for n in "${NODES[@]}"; do
   networkd_keep "$n" 1
   case "${FW[$n]}" in
     ufw)
-      on "$n" sh -c 'ufw allow 51820/udp >/dev/null && ufw allow in on wlnwg >/dev/null &&
-        ufw route allow in on wlnwg >/dev/null && ufw route allow out on wlnwg >/dev/null &&
-        ufw route allow in on wlnv+ >/dev/null && ufw route allow out on wlnv+ >/dev/null' \
-        && info "$n: ufw: allowed 51820/udp, input on wlnwg, routing to and from wlnwg and wlnv+" \
-        || fail "$n: ufw refused the allowances"
-      if [[ $MODE == routed ]]; then
-        on "$n" ufw allow in on "${IFACE[$n]}" to fd3c:91a7:52e4::/48 >/dev/null || fail "$n: ufw refused the routed allowance"
-      fi ;;
+      on "$n" sh -c '{ [ "$1" != wireguard ] || ufw allow 51820/udp >/dev/null; } &&
+        ufw allow from "$2" to "$2" >/dev/null && ufw route allow from "$2" to "$2" >/dev/null' sh "$MODE" fd3c:91a7:52e4::/48 \
+        && info "$n: ufw: the overlay prefix allowed in and routed$([[ $MODE == wireguard ]] && echo "; 51820/udp")" \
+        || fail "$n: ufw refused the allowances" ;;
     firewalld)
-      # The overlay prefix as a source of the trusted zone covers every
-      # overlay packet on any interface (the transport, the workloads'
-      # veths), including interfaces created later.
-      on "$n" sh -c 'firewall-cmd -q --zone=trusted --add-source=fd3c:91a7:52e4::/48 &&
-        if [ "$1" = wireguard ]; then firewall-cmd -q --add-port=51820/udp; fi' sh "$MODE" \
-        && info "$n: firewalld: the overlay prefix as a source of the trusted zone$([[ $MODE == wireguard ]] && echo "; 51820/udp") (runtime only)" \
+      # Two policies, to the machine and forwarded, accepting overlay to
+      # overlay on any interface, including interfaces created later.
+      on "$n" sh -c 'r="rule family=ipv6 source address=$2 destination address=$2 accept"
+        for p in wlnet-in:HOST wlnet-fwd:ANY; do
+          firewall-cmd -q --permanent --new-policy "${p%:*}" &&
+          firewall-cmd -q --permanent --policy "${p%:*}" --add-ingress-zone ANY &&
+          firewall-cmd -q --permanent --policy "${p%:*}" --add-egress-zone "${p#*:}" &&
+          firewall-cmd -q --permanent --policy "${p%:*}" --add-rich-rule="$r" || exit 1
+        done
+        { [ "$1" != wireguard ] || firewall-cmd -q --permanent --policy wlnet-in --add-port=51820/udp; } && firewall-cmd -q --reload' sh "$MODE" fd3c:91a7:52e4::/48 \
+        && info "$n: firewalld: policies wlnet-in and wlnet-fwd accept overlay to overlay$([[ $MODE == wireguard ]] && echo "; 51820/udp")" \
         || fail "$n: firewalld refused the allowances" ;;
     docker)
-      on "$n" sh -c 'ip6tables -I DOCKER-USER -i wlnwg -j ACCEPT && ip6tables -I DOCKER-USER -o wlnwg -j ACCEPT &&
-        ip6tables -I DOCKER-USER -i wlnv+ -j ACCEPT && ip6tables -I DOCKER-USER -o wlnv+ -j ACCEPT' \
-        && info "$n: docker: DOCKER-USER accepts wlnwg and wlnv+ both ways" \
-        || fail "$n: ip6tables refused the DOCKER-USER allowances"
-      if [[ $MODE == routed ]]; then
-        on "$n" sh -c 'ip6tables -I DOCKER-USER -i "$1" -d fd3c:91a7:52e4::/48 -j ACCEPT && ip6tables -I DOCKER-USER -o "$1" -s fd3c:91a7:52e4::/48 -j ACCEPT' sh "${IFACE[$n]}" ||
-          fail "$n: ip6tables refused the routed DOCKER-USER allowances"
-      fi ;;
+      t=wlnwg; [[ $MODE == routed ]] && t="${IFACE[$n]}"
+      on "$n" sh -c 'ip6tables -I DOCKER-USER -i "$1" -d "$2" -j ACCEPT &&
+        ip6tables -I DOCKER-USER -i wlnv+ -j ACCEPT && ip6tables -I DOCKER-USER -o wlnv+ -j ACCEPT' sh "$t" fd3c:91a7:52e4::/48 \
+        && info "$n: docker: DOCKER-USER accepts the overlay in from $t, and wlnv+ both ways" \
+        || fail "$n: ip6tables refused the DOCKER-USER allowances" ;;
     none) info "$n: no firewall found" ;;
   esac
 done

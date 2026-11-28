@@ -32,43 +32,54 @@ and WireGuard get through, but by default:
 
 - **ufw** drops traffic forwarded to `netns` workloads and rejects
   traffic to `process` workloads;
-- **firewalld** drops traffic forwarded to `netns` workloads;
+- **firewalld** drops traffic forwarded to `netns` workloads and rejects
+  traffic to `process` workloads;
 - **Docker with IPv6 filtering on** (`"ip6tables": true`) drops traffic
   forwarded to `netns` workloads, its own holders included.
 
 A plain `nftables.service` ruleset and Docker without IPv6 filtering
 drop nothing. wlnet never touches another tool's rules, so add these
-allowances in that tool's configuration. The transport interface is
-`wlnwg` in WireGuard mode (your link with `transport.link`) and the
-underlay interface in routed mode.
+allowances in that tool's configuration. Apart from WireGuard's port,
+the ufw and firewalld rules accept traffic whose source and destination
+are both in the overlay prefix, on any interface. In the Docker rules,
+the transport is `wlnwg` in WireGuard mode (your link with
+`transport.link`) and the underlay interface in routed mode.
 
 ```
 # ufw
-ufw allow 51820/udp
-ufw allow in on wlnwg        # routed: ufw allow in on <underlay> to <overlay prefix>
-ufw route allow in on wlnwg
-ufw route allow out on wlnwg
-ufw route allow in on wlnv+
-ufw route allow out on wlnv+
+ufw allow 51820/udp                 # WireGuard mode without transport.link
+ufw allow from <overlay prefix> to <overlay prefix>
+ufw route allow from <overlay prefix> to <overlay prefix>
 
-# firewalld
-firewall-cmd --permanent --zone=trusted --add-source=<overlay prefix>
-firewall-cmd --permanent --add-port=51820/udp      # WireGuard mode
+# firewalld: a policy to the machine (HOST) and one forwarded (ANY)
+r='rule family=ipv6 source address=<overlay prefix> destination address=<overlay prefix> accept'
+for p in wlnet-in:HOST wlnet-fwd:ANY; do
+  firewall-cmd --permanent --new-policy "${p%:*}"
+  firewall-cmd --permanent --policy "${p%:*}" --add-ingress-zone ANY
+  firewall-cmd --permanent --policy "${p%:*}" --add-egress-zone "${p#*:}"
+  firewall-cmd --permanent --policy "${p%:*}" --add-rich-rule="$r"
+done
+firewall-cmd --permanent --policy wlnet-in --add-port=51820/udp   # as for ufw
 firewall-cmd --reload
 
 # Docker's IPv6 filtering (persist with whatever restores ip6tables rules)
-ip6tables -I DOCKER-USER -i wlnwg -j ACCEPT
-ip6tables -I DOCKER-USER -o wlnwg -j ACCEPT
+ip6tables -I DOCKER-USER -i <transport> -d <overlay prefix> -j ACCEPT
 ip6tables -I DOCKER-USER -i wlnv+ -j ACCEPT
 ip6tables -I DOCKER-USER -o wlnv+ -j ACCEPT
-# routed: -i/-o <underlay> with -d/-s <overlay prefix> instead of wlnwg
 ```
 
-Docker, Podman and pasta need none of these rules. Allowing the paths
-wholesale is safe, because the overlay's own filter checks identity and
-policy on them. `wlnet check` keeps noting other firewall chains that
-can drop overlay traffic, since it cannot tell whether their rules let
-it through, so test with a declared flow.
+51820 is the default WireGuard port; a node with `wireguard_port` in
+its facts needs that one instead. Running the firewalld commands again
+reports `NAME_CONFLICT` for the existing policies and changes nothing.
+Workloads need no further rules for Docker, Podman or pasta.
+
+In policy `enforce`, allowing the overlay prefix is safe, because the
+overlay's own filter checks identity and policy on it. In `log` or
+`off`, the ufw and firewalld rules also open the machine's own services
+on its overlay addresses to every workload and peer. `wlnet check`
+keeps noting other firewall chains that can drop overlay traffic, since
+it cannot tell whether their rules let it through, so test with a
+declared flow.
 
 ## An existing WireGuard mesh
 
