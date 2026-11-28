@@ -231,9 +231,31 @@ can pin one with `address:`.
 
 Each node is named `<node>.<domain>`, each workload
 `<workload>.<domain>`, and each instance of a multi-node workload
-`<workload>.<node>.<domain>`, in the generated hosts file
-`/etc/wlnet/hosts`. wlnet does not install it: merge it into
-`/etc/hosts` on the machines, or give containers `--add-host` or Compose
+`<workload>.<node>.<domain>`. The names are always in
+`/etc/wlnet/hosts`. With `overlay.hosts: true`, `apply up` also puts
+them where each kind of workload looks, in a block between
+`# BEGIN wlnet` and `# END wlnet`:
+
+- `/etc/hosts`, read by host processes, `process` workloads and units
+  with `NetworkNamespacePath=`. Podman copies it into each container it
+  starts, rootful or rootless.
+- Each adopted Docker holder's hosts file, which every container joined
+  to the holder shares. Docker rewrites it when the holder starts, and
+  the watcher puts the names back.
+
+Lines outside the block are left alone. The names stay through
+`apply down`, so they resolve at boot. A tool that rewrites
+`/etc/hosts` removes them until the next `apply up`; `wlnet check`
+reports it.
+
+A Podman container, or anything bind-mounting `/etc/hosts`, sees new
+names only after a restart. A damaged block in `/etc/hosts` (a marker
+line removed by hand) is refused until you fix it; in a holder's file,
+which its containers can write, it is replaced with a notice.
+
+With `hosts: false`, `apply up` removes a block of its own if it finds
+one and otherwise leaves the files alone. Merge `/etc/wlnet/hosts` into
+`/etc/hosts` yourself, or give containers `--add-host` or Compose
 `extra_hosts:`.
 
 A name says where a workload is, not that it may be reached. A

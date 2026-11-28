@@ -10,6 +10,7 @@ import (
 	"github.com/osservatorionessuno/wlnet/internal/apply"
 	"github.com/osservatorionessuno/wlnet/internal/compile"
 	"github.com/osservatorionessuno/wlnet/internal/labtest"
+	"github.com/osservatorionessuno/wlnet/internal/plan"
 	"github.com/osservatorionessuno/wlnet/internal/render"
 )
 
@@ -37,7 +38,7 @@ func setup(t *testing.T, node string) (*apply.Applier, *fake) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, err := render.Files(p, nil, "")
+	files, err := render.Files(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,7 +62,10 @@ func setup(t *testing.T, node string) (*apply.Applier, *fake) {
 		{"rule": {"family": "inet", "table": "wlnet", "chain": "entry", "expr": [{"drop": null}]}}]}`},
 		fail: []string{"systemctl is-active --quiet systemd-networkd"}}
 	a := &apply.Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
-		NetnsDir: filepath.Join(root, "run/netns"), Proc: filepath.Join(root, "proc"), Run: run}
+		NetnsDir: filepath.Join(root, "run/netns"), Proc: filepath.Join(root, "proc"),
+		HostsFile: filepath.Join(root, "etc/hosts"), Run: run}
+	// The names are installed as apply writes them.
+	write(a.HostsFile, "127.0.0.1\tlocalhost\n"+namesBlock(p))
 	// apply records the digest after loading.
 	digest, err := a.Digest()
 	if err != nil {
@@ -289,4 +293,126 @@ func TestPublished(t *testing.T) {
 	}
 	mountinfo("master:3")
 	has(t, findings(t, a), "WARN  mount "+filepath.Dir(a.JoinDir)+" is not shared")
+}
+
+func TestNames(t *testing.T) {
+	a, _ := setup(t, "n1")
+	a.HostsFile = filepath.Join(t.TempDir(), "hosts")
+	if err := os.WriteFile(a.HostsFile, []byte("127.0.0.1\tlocalhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p, err := a.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func() string {
+		var lines []string
+		for _, f := range Run(a, p) {
+			lines = append(lines, f.String())
+		}
+		return strings.Join(lines, "\n")
+	}
+	// Off and no names installed.
+	p.InstallNames = false
+	if out := run(); strings.Contains(out, "names in") {
+		t.Errorf("names off:\n%s", out)
+	}
+	// On, but not installed yet.
+	p.InstallNames = true
+	has(t, run(), "WARN  names in "+a.HostsFile+": not the overlay's")
+	// Installed as apply would write them.
+	if err := os.WriteFile(a.HostsFile, []byte("127.0.0.1\tlocalhost\n"+namesBlock(p)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	has(t, run(), "ok    names in "+a.HostsFile)
+	// Off again, with the names still there.
+	p.InstallNames = false
+	has(t, run(), "WARN  names in "+a.HostsFile+", though overlay.hosts is off")
+	// Off, with a damaged wlnet block, which is reported. A missing
+	// /etc/hosts is not wlnet's to report.
+	if err := os.WriteFile(a.HostsFile, []byte("127.0.0.1\tlocalhost\n"+apply.HostsEnd+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	has(t, run(), "WARN  names in "+a.HostsFile+": its wlnet block is damaged")
+	if err := os.Remove(a.HostsFile); err != nil {
+		t.Fatal(err)
+	}
+	if out := run(); strings.Contains(out, "names in") {
+		t.Errorf("off, no /etc/hosts:\n%s", out)
+	}
+}
+
+func TestHolderNames(t *testing.T) {
+	// n2's db is adopted from a running Docker holder, whose hosts file
+	// must hold the names. A file written earlier for a holder no longer
+	// adopted must hold none.
+	a, run := setup(t, "n2")
+	p, err := a.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	holder, gone := filepath.Join(dir, "holder"), filepath.Join(dir, "gone")
+	run.out["docker inspect -f {{.State.Pid}} wln-db-ns"] = "4242\n"
+	run.out["docker inspect -f {{.HostsPath}} wln-db-ns"] = holder + "\n"
+	if err := os.WriteFile(holder, []byte("127.0.0.1\tlocalhost\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(gone, []byte("127.0.0.1\tlocalhost\n"+namesBlock(p)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.StateDir, "names"), []byte(holder+"\n"+gone+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := findings(t, a)
+	has(t, out, "WARN  names in "+holder+": not the overlay's",
+		"WARN  names in "+gone+", though overlay.hosts is off or the holder no longer adopted")
+	if err := os.WriteFile(holder, []byte("127.0.0.1\tlocalhost\n"+namesBlock(p)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	has(t, findings(t, a), "ok    names in "+holder)
+
+	// The holder's file is unknown (dockerd busy). That is reported, and the
+	// recorded files are not taken for those of holders no longer adopted.
+	run.fail = []string{"docker inspect -f {{.HostsPath}} wln-db-ns"}
+	out = findings(t, a)
+	has(t, out, "WARN  names: wln-db-ns's hosts file: failed")
+	if strings.Contains(out, "names in "+holder) {
+		t.Errorf("a holder whose file is not known:\n%s", out)
+	}
+	run.fail = nil
+
+	// A symlink in place of the file is reported, since apply refuses it.
+	if err := os.Rename(holder, holder+".real"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(holder+".real", holder); err != nil {
+		t.Fatal(err)
+	}
+	has(t, findings(t, a), "WARN  names in "+holder+": open "+holder+": too many levels of symbolic links")
+	// A stopped holder's file is unused until Docker rewrites it at start.
+	run.out["docker inspect -f {{.State.Pid}} wln-db-ns"] = "0\n"
+	if out := findings(t, a); strings.Contains(out, "names in "+holder) {
+		t.Errorf("a stopped holder's file:\n%s", out)
+	}
+	// A recorded file that is gone (its container removed) is not reported.
+	if err := os.WriteFile(filepath.Join(a.StateDir, "names"), []byte(holder+"\n"+filepath.Join(dir, "removed")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out := findings(t, a); strings.Contains(out, "removed") {
+		t.Errorf("a recorded file gone:\n%s", out)
+	}
+	// A running holder apply has not written to is left to the holders' check.
+	run.out["docker inspect -f {{.State.Pid}} wln-db-ns"] = "4242\n"
+	if err := os.WriteFile(filepath.Join(a.StateDir, "names"), []byte(gone+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out := findings(t, a); strings.Contains(out, "names in "+holder) {
+		t.Errorf("a holder apply did not write:\n%s", out)
+	}
+}
+
+// namesBlock returns p's names as apply writes them in a hosts file.
+func namesBlock(p *plan.Plan) string {
+	return apply.HostsBegin + "\n" + plan.HostsLines(p.Names) + apply.HostsEnd + "\n"
 }

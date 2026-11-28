@@ -232,3 +232,32 @@ func TestTransportUnderlay(t *testing.T) {
 		}
 	}
 }
+
+func TestHostsNeedsDomain(t *testing.T) {
+	_, err := load(t, strings.Replace(valid, `overlay: { prefix: "fdca:cf60:e073::/48" }`,
+		`overlay: { prefix: "fdca:cf60:e073::/48", hosts: true }`, 1))
+	if err == nil || !strings.Contains(err.Error(), "overlay.hosts: needs overlay.domain") {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := load(t, strings.Replace(valid, `overlay: { prefix: "fdca:cf60:e073::/48" }`,
+		`overlay: { prefix: "fdca:cf60:e073::/48", domain: wln, hosts: true }`, 1)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDomain(t *testing.T) {
+	for domain, ok := range map[string]bool{
+		"wln": true, "overlay.example": true, "wln localhost": false, "wln #x": false,
+		".wln": false, "wln.": false, "WLN": false, "a-.b": false,
+		"0.0.1": false, "wln.42": false, "42.wln": true, "localhost": false, "wln.localhost": false,
+		"0x1f": false, "wln.0x1f": false, "x0.wln": true, "localhost.wln": true,
+		strings.Repeat("a", 63): true, strings.Repeat("a", 64): false,
+		strings.Repeat("a.", 126) + "a": true, strings.Repeat("a.", 126) + "ab": false,
+	} {
+		_, err := load(t, strings.Replace(valid, `overlay: { prefix: "fdca:cf60:e073::/48" }`,
+			`overlay: { prefix: "fdca:cf60:e073::/48", domain: "`+domain+`" }`, 1))
+		if ok != (err == nil) {
+			t.Errorf("domain %q: %v", domain, err)
+		}
+	}
+}

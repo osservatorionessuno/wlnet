@@ -3,6 +3,7 @@
 overlay:
   prefix: fdca:cf60:e073::/48   # ULA; node nK owns fdca:cf60:e073:K::/64
   domain: wln
+  hosts: true                   # names in /etc/hosts and Docker holders' hosts files
 
 transport:
   mode: wireguard               # routed | wireguard

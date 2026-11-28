@@ -104,9 +104,9 @@ Then:
 4. **Detach.** Drop the holder's published ports and Compose network,
    and finally run it with `network_mode: none`.
 
-Containers get their own `/etc/hosts`, so give the holder the overlay
-names in `extra_hosts:`, generated from `wlnet hosts -json`, or configure
-the service with addresses.
+With `overlay.hosts: true` the names appear in the holder's hosts file,
+which the service shares. Without it, give the holder `extra_hosts:`
+from `wlnet hosts -json`.
 
 ## Rootless Podman services
 

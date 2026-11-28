@@ -67,7 +67,7 @@ python3 -c 'import secrets; b = secrets.token_bytes(5); print("fd%02x:%02x%02x:%
 Then write `decl.yml`:
 
 ```yaml
-overlay: { prefix: "fd3c:91a7:52e4::/48", domain: wln }
+overlay: { prefix: "fd3c:91a7:52e4::/48", domain: wln, hosts: true }
 transport: { mode: wireguard }
 policy: { mode: enforce }
 
@@ -168,9 +168,8 @@ NetworkNamespacePath=/run/netns/wln-node1.app
 ExecStart=/usr/local/bin/app
 ```
 
-`/etc/wlnet/hosts` maps `db.wln`, `app.wln`, `node1.wln` and
-`node2.wln` to their addresses. Append it to `/etc/hosts` on both
-machines, or give containers `--add-host`.
+With `hosts: true`, the names `db.wln`, `app.wln`, `node1.wln` and
+`node2.wln` resolve on both machines and in their workloads.
 
 ### See it work
 

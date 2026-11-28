@@ -10,8 +10,7 @@ into plain configuration that each machine applies.
 ## What you get
 
 - **An address and a name per workload**, known from the declarations
-  before anything is installed (`wlnet hosts`), the names in a generated
-  hosts file.
+  before anything is installed (`wlnet hosts`).
 - **Source addresses you can trust.** Each machine drops what its
   workloads send from an address that is not theirs.
 - **Policy as a list of flows**, checked by the sending machine and again
@@ -33,7 +32,7 @@ connect over IPv6.
 The declarations for the whole network:
 
 ```yaml
-overlay: { prefix: "fdca:cf60:e073::/48", domain: wln }
+overlay: { prefix: "fdca:cf60:e073::/48", domain: wln, hosts: true }
 transport: { mode: wireguard }
 policy: { mode: enforce }
 
@@ -74,8 +73,8 @@ wlnet is experimental, and its formats and commands may change.
 
 Everything described here is covered by the unit tests, which run in CI,
 and by the local suites under [Development](#development): both
-transports, the identity filter, policy, every workload kind and the
-watcher.
+transports, the identity filter, policy, every workload kind, the
+watcher and names.
 
 Known limits:
 

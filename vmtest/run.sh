@@ -121,7 +121,7 @@ on "$F" sh -c 'id poduser >/dev/null 2>&1 || useradd -m poduser; loginctl enable
 
 {
   cat <<EOF
-overlay: { prefix: "fd3c:91a7:52e4::/48", domain: wln }
+overlay: { prefix: "fd3c:91a7:52e4::/48", domain: wln, hosts: true }
 transport: { mode: $MODE$([[ $MODE == routed ]] && echo ", underlay: private") }
 policy: { mode: enforce }
 nodes:
@@ -182,6 +182,20 @@ else
   fail "$F: Quadlet: $(asuser journalctl --user -u pod -n 5 --no-pager -o cat 2>&1)"
 fi
 addr() { awk -v n="$1.wln" '$2 == n { print $1 }' "$W/out-${NODES[0]}/etc/wlnet/hosts"; }
+
+# Names (overlay.hosts): every machine resolves them from /etc/hosts, the
+# container joining the Docker holder from the holder's hosts file, and the
+# rootless container from its copy of /etc/hosts.
+name="svc-${NODES[1]}.wln" want="$(addr "svc-${NODES[1]}")" bad=()
+for n in "${NODES[@]}"; do
+  [[ $(on "$n" getent ahosts "$name" | awk 'NR == 1 { print $1 }') == "$want" ]] || bad+=("$n")
+done
+on "$D" docker exec db grep -q "^$want	$name\$" /etc/hosts || bad+=("$D's db container")
+asuser podman exec systemd-pod grep -q "^$want	$name\$" /etc/hosts || bad+=("$F's rootless container")
+# /etc/hosts is replaced whole and must keep its SELinux label (Fedora enforces it).
+[[ $(on "$F" stat -c %C /etc/hosts) == *:net_conf_t:* ]] || bad+=("$F's /etc/hosts label: $(on "$F" stat -c %C /etc/hosts)")
+[[ ${#bad[@]} -eq 0 ]] && pass "names: $name resolves on every machine, in the Docker and the rootless Podman container; /etc/hosts keeps its SELinux label" ||
+  fail "names: $name not resolved by: ${bad[*]}"
 
 # Servers in every namespace and as the process workload's user. Their PIDs
 # go in /run/vmtest-http-*.pid so a rerun stops the old ones.

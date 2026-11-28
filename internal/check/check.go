@@ -8,6 +8,7 @@ package check
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
@@ -71,6 +72,7 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 		c.forwarding()
 	}
 	c.holders()
+	c.names()
 	c.joinShared()
 	c.listeners()
 	c.networkd()
@@ -171,6 +173,72 @@ func (c *checker) joinShared() {
 	} else {
 		c.warn("mount %s is not shared: rootless containers whose Podman started before wlnet published their "+
 			"namespaces under %s cannot join them (on systemd hosts it is shared)", at, c.a.JoinDir)
+	}
+}
+
+// names checks the block in /etc/hosts and in every holder hosts file
+// apply recorded writing: the plan's names if it installs them, otherwise
+// none, and none in a holder no longer adopted. A holder started but not
+// yet wired is reported by holders.
+func (c *checker) names() {
+	want := ""
+	if c.p.InstallNames {
+		want = plan.HostsLines(c.p.Names)
+	}
+	switch got, err := apply.HostsBlock(c.a.HostsFile); {
+	case want == "" && got == "" && (err == nil || !errors.Is(err, apply.ErrDamaged)):
+		// Not installing names, an unreadable /etc/hosts is not wlnet's concern.
+	default:
+		c.namesIn(c.a.HostsFile, want, got, err)
+	}
+	written := c.a.HolderHostsWritten()
+	if len(written) == 0 {
+		return
+	}
+	running, stopped := map[string]bool{}, map[string]bool{}
+	unknown := false
+	for _, n := range c.p.Namespaces {
+		if n.Runtime == "" {
+			continue
+		}
+		f, err := c.a.HostsPath(n)
+		if err != nil {
+			c.warn("names: %v", err)
+			unknown = true
+			continue
+		}
+		running[f] = c.a.HolderPID(n) != ""
+		stopped[f] = !running[f]
+	}
+	for _, f := range written {
+		switch {
+		case stopped[f]:
+			continue // Docker rewrites it when the holder starts
+		case running[f]:
+		case unknown || !apply.Exists(f):
+			continue // may belong to a holder whose path is unknown, or is gone
+		}
+		w := ""
+		if running[f] {
+			w = want
+		}
+		got, err := apply.HolderHostsBlock(f)
+		c.namesIn(f, w, got, err)
+	}
+}
+
+// namesIn reports block got, or the error reading it, in hosts file f,
+// which should hold want.
+func (c *checker) namesIn(f, want, got string, err error) {
+	switch {
+	case err != nil:
+		c.warn("names in %s: %v", f, err)
+	case want == "" && got != "":
+		c.warn("names in %s, though overlay.hosts is off or the holder no longer adopted: run wlnet apply up", f)
+	case got != want:
+		c.warn("names in %s: not the overlay's: run wlnet apply up", f)
+	case want != "":
+		c.ok("names in %s", f)
 	}
 }
 

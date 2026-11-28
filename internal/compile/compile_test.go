@@ -24,11 +24,16 @@ func mustCompile(t *testing.T, d *decl.Declarations, f *decl.Facts, node string)
 	return p
 }
 
+// mustHosts returns every name's address, keyed by name without the domain.
 func mustHosts(t *testing.T, d *decl.Declarations) map[string]netip.Addr {
 	t.Helper()
-	h, err := Hosts(d)
+	names, err := Names(d)
 	if err != nil {
 		t.Fatal(err)
+	}
+	h := map[string]netip.Addr{}
+	for n, a := range names {
+		h[strings.TrimSuffix(n, "."+d.Overlay.Domain)] = a
 	}
 	return h
 }

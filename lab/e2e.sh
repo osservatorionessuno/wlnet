@@ -60,6 +60,32 @@ run_transport() {
     else fail "$src cannot reach: ${bad[*]}"; fi
   done
 
+  # Names go in the lab's /etc/hosts, which every node shares. The routed
+  # run has overlay.hosts off.
+  if [[ $mode == routed ]]; then
+    local blocks
+    blocks="$(lab exec n1 -- grep -c '^# BEGIN wlnet' /etc/hosts || true)"
+    [[ $blocks == 0 ]] && pass "names: not in /etc/hosts with overlay.hosts off" ||
+      fail "names: /etc/hosts with overlay.hosts off: ${blocks:-unreadable} block(s)"
+  elif [[ $(lab exec n2 -- ip netns exec wln-n2.api getent -s files ahosts web.wln | awk 'NR == 1 { print $1 }') == "$(addr_of web)" ]]; then
+    pass "names: web.wln resolves in api's namespace, from /etc/hosts"
+  else
+    fail "names: web.wln does not resolve in api's namespace"
+  fi
+  if [[ $mode == wireguard ]]; then
+    # Turning overlay.hosts off on a node makes its apply up remove the
+    # names; turning it on again puts them back.
+    local off on
+    sed '/^  hosts: true/d' "$TMP/decl-$mode.yml" >"$TMP/decl-$mode-nohosts.yml"
+    overlay_compile "$TMP" "$mode" "$TMP/decl-$mode-nohosts.yml" "$FACTS" "$mode-nohosts" n1
+    node_overlay "$TMP" n1 "$TMP/$mode-nohosts/n1" apply up >/dev/null 2>&1 || true
+    off="$(lab exec n1 -- grep -c '^# BEGIN wlnet' /etc/hosts || true)"
+    node_overlay "$TMP" n1 "$TMP/$mode/n1" apply up >/dev/null 2>&1 || true
+    on="$(lab exec n1 -- grep -c '^# BEGIN wlnet' /etc/hosts || true)"
+    [[ $off == 0 && $on == 1 ]] && pass "names: taken out of /etc/hosts when switched off, back when on" ||
+      fail "names: blocks with the option off/on: $off/$on"
+  fi
+
   for n in "${NODES[@]}"; do
     local node_addr routes
     node_addr="$(addr_of "$n")"
@@ -860,7 +886,18 @@ docker_checks() {
     fail "app container after the holder's restart: unreachable"
   fi
 
-  # The watcher re-adopts a restarted holder by itself.
+  # The watcher re-adopts a restarted holder by itself. When names are
+  # installed, they are first removed from the holder's hosts file
+  # (rewritten in place, as Docker does), so finding them afterwards proves
+  # the watcher's re-apply put them back.
+  if [[ $mode != routed ]]; then
+    local hp
+    hp="$(docker inspect -f '{{.HostsPath}}' "$HOLDER")"
+    grep -v -e '\.wln$' -e '^# .*wlnet' "$hp" >"$TMP/holder-hosts"
+    cat "$TMP/holder-hosts" >"$hp"
+    docker exec "$HOLDER-app" grep -q "	web\.wln$" /etc/hosts &&
+      fail "names: still in the app container's /etc/hosts after taking them out"
+  fi
   lab exec n2 -- setsid sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$TMP/watch.pid" \
     "$TMP/wlnet" watch -d "$out/etc/wlnet" -state "$TMP/state/n2" >"$TMP/watch.log" 2>&1 &
   sleep 1
@@ -870,6 +907,19 @@ docker_checks() {
     pass "watch: a restarted holder is re-adopted without anyone running apply"
   else
     fail "watch: holder not re-adopted; log: $(tr '\n' ' ' <"$TMP/watch.log")"
+  fi
+  # Docker rewrites the holder's hosts file on start, and the re-apply puts
+  # the names back for the app container joining it. The routed run has
+  # overlay.hosts off, so there must be no block.
+  if [[ $mode == routed ]]; then
+    docker exec "$HOLDER-app" grep -q '^# BEGIN wlnet' /etc/hosts &&
+      fail "names: a block in the holder's hosts file with overlay.hosts off" ||
+      pass "names: none in the holder's hosts file with overlay.hosts off"
+  else
+    local named=no
+    for _ in $(seq 20); do docker exec "$HOLDER-app" grep -q "	web\.wln$" /etc/hosts && { named=yes; break; }; sleep 0.3; done
+    [[ $named == yes ]] && pass "names: back in the restarted holder's hosts file, read by the app container joining it" ||
+      fail "names: not in the app container's /etc/hosts after the holder's restart"
   fi
   kill -- "-$(<"$TMP/watch.pid")" 2>/dev/null || true
   wait 2>/dev/null || true

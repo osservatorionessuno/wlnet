@@ -18,7 +18,9 @@ reload reports the failure.
   for example after a stock `nftables.service` restart flushed it;
 - the overlay's routes or routing rules are gone or changed, for
   example after a network manager deleted them;
-- an adopted Docker holder starts, so its new namespace is wired;
+- an adopted Docker holder starts, so its new namespace is wired and,
+  with `overlay.hosts`, the names go back into the hosts file Docker
+  rewrote;
 - the last apply failed or left a workload waiting;
 - a workload's namespace is gone, a rootless user's Podman user
   namespace appeared or changed, or a rootless workload's namespace is
@@ -50,7 +52,7 @@ an existing WireGuard mesh and the deploy order, see
 `note` or `WARN`, and exits 1 on any `WARN`. It looks at the firewall
 table and its set elements, a ping to every peer, IPv6 forwarding,
 every namespace and Docker holder, rootless users' Podman user
-namespaces and lingering, whether each
+namespaces and lingering, the names in hosts files, whether each
 declared port is served on IPv6 by the right user, systemd-networkd's
 settings, a failed or withdrawn apply, and other firewalls. Other
 firewalls are a `note`, since whether their rules let overlay traffic
@@ -139,6 +141,8 @@ does.
 
 ## Removing it
 
+With `overlay.hosts`, first set it to `false`, deploy, and run
+`wlnet apply up` to take the names out of the hosts files. Then
 `systemctl disable --now wlnet-watch wlnet` runs `apply down`, which
 removes the firewall table, interfaces, addresses, routes and rules,
 keeping only namespaces a process is still in. Finally remove

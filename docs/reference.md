@@ -11,6 +11,7 @@ The whole network. Every address follows from this file alone.
 overlay:
   prefix: "fd3c:91a7:52e4::/48"
   domain: wln
+  hosts: true
 transport:
   mode: wireguard
 policy:
@@ -29,7 +30,8 @@ flows:
 | key | | |
 |---|---|---|
 | `prefix` | required | a random ULA `/48` (in `fd00::/8`, not `fd00::/48`, no host bits): `printf 'fd%s:%s%s:%s%s::/48\n' $(od -An -N5 -tx1 /dev/urandom)`. Node *K* owns `<prefix>:K::/64`, address `<prefix>:K::1`. |
-| `domain` | | the suffix of the names in the hosts file (`db.wln`); unset, bare names |
+| `domain` | | the names' suffix (`db.wln`); unset, bare names. Labels of `a-z0-9-` up to 63 characters, not ending in `-`; 253 in all; the last starts with a letter and is not `localhost`. |
+| `hosts` | | `true`: `apply up` keeps the names in `/etc/hosts` and adopted Docker holders' hosts files ([workloads](workloads.md#addresses-and-names)). Needs `domain`. Default `false`. |
 
 ### `transport`
 
@@ -152,7 +154,7 @@ wlnet check [-d DIR] [-state DIR] [-run-user DIR]
 ```
 
 `apply up` makes the node match its files; `apply down` removes what
-wlnet added, except namespaces in use. `watch`
+wlnet added, except namespaces in use and hosts-file names. `watch`
 re-applies when something is undone or a holder or rootless namespace
 changes, and retries failed applies. `check` exits 1 if anything needs
 attention ([operations](operations.md)).
@@ -180,6 +182,7 @@ attention ([operations](operations.md)).
 | `table inet wlnet_ns` | in each namespace; counter `foreign_drops` |
 | route protocol 47, `wlnet` | its routes and rules (`/etc/iproute2/rt_protos.d/wlnet.conf`) |
 | table and rule pref 4700+*n* | a `process` workload's routing (*n*: its position on the node) |
+| `# BEGIN wlnet` … `# END wlnet` | names block in hosts files |
 
 ### `/etc/wlnet`
 

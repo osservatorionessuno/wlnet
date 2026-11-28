@@ -209,7 +209,7 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, err := render.Files(p, nil, "")
+	files, err := render.Files(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,13 +225,14 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	}
 	proc := filepath.Join(root, "proc")
 	writeFile(t, filepath.Join(proc, "sys/net/ipv6/conf/all/forwarding"), "1\n")
+	writeFile(t, filepath.Join(root, "etc/hosts"), "127.0.0.1\tlocalhost\n")
 	run := &fake{out: map[string]string{
 		"nft -j list tables":           `{"nftables": [{"metainfo": {}}]}`,
 		"nft -j list table inet wlnet": `{"nftables": [{"metainfo": {}}, {"table": {}}, {"rule": {}}, {"rule": {}}]}`,
 	}}
 	var log bytes.Buffer
 	a := &Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
-		NetnsDir: filepath.Join(root, "run/netns"), JoinDir: filepath.Join(root, "join"), Proc: proc, RunUser: filepath.Join(root, "run/user"), Run: run, Log: &log}
+		NetnsDir: filepath.Join(root, "run/netns"), JoinDir: filepath.Join(root, "join"), HostsFile: filepath.Join(root, "etc/hosts"), Proc: proc, RunUser: filepath.Join(root, "run/user"), Run: run, Log: &log}
 	run.netns, run.proc = a.NetnsDir, proc
 	if err := os.MkdirAll(a.NetnsDir, 0o755); err != nil {
 		t.Fatal(err)

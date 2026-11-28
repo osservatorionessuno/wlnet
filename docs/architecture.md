@@ -293,14 +293,14 @@ Stopping the watcher breaks nothing except drift repair.
 
 ### Names are files, not DNS
 
-Names such as `db.wln` are compiled with everything else into a hosts
-fragment, and `apply` does not install it. `/etc/hosts` belongs to the
-host's configuration, and containers get their own from their runtime:
-neither a `--network none` holder nor Docker's embedded DNS knows overlay
-names. So names reach containers through the runtime (`--add-host`,
-Compose `extra_hosts:`), or applications are configured with addresses
-from `wlnet hosts -json`. [Workloads](workloads.md#addresses-and-names)
-covers both.
+Names such as `db.wln` are compiled with everything else. A DNS server
+for the overlay would reach no container unless each one's resolver
+pointed at it, and systemd-resolved's routing domains reach only host
+processes. Files reach every kind of workload: the host's `/etc/hosts`,
+Podman's copy of it, and the hosts file of each Docker holder wlnet
+adopted. With `overlay.hosts`, `apply` keeps a marked block in each. The
+cost is that Podman containers see names as of their start.
+[Workloads](workloads.md) covers how names reach each kind.
 
 ## Performance
 

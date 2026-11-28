@@ -158,15 +158,18 @@ cmd_up() {
   command -v nsenter >/dev/null || die "nsenter missing (util-linux)"
   mkdir -p "$STATE_DIR"
 
-  # The holder process keeps the namespaces alive; a private tmpfs gives
-  # `ip netns` its own /run/netns, and wlnet its own /run/wlnet. Rootless,
-  # it covers all of /run (the user cannot create either); as root only
-  # those two, so the host's Docker socket stays visible. With a subordinate uid range, a rootless
-  # lab maps uids 1..65535 too; without one, only uid 0 exists.
+  # The holder process keeps the namespaces alive. A private tmpfs gives
+  # `ip netns` its own /run/netns and wlnet its own /run/wlnet. Rootless, it
+  # covers all of /run, since the user cannot create either directory; as
+  # root only those two, so the host's Docker socket stays visible.
+  # /etc/hosts is a private copy, where the nodes install the overlay's
+  # names. With a subordinate uid range, a rootless lab also maps uids
+  # 1..65535; without one, only uid 0 exists.
   if [[ $AS_ROOT == 1 ]]; then
     setsid unshare -nm --propagation private \
       sh -c 'mkdir -p /run/netns /run/wlnet && mount -t tmpfs tmpfs /run/netns &&
-        mount -t tmpfs tmpfs /run/wlnet && exec sleep infinity' \
+        mount -t tmpfs tmpfs /run/wlnet && cp /etc/hosts /run/wlnet/hosts &&
+        mount --bind /run/wlnet/hosts /etc/hosts && exec sleep infinity' \
       </dev/null >/dev/null 2>&1 &
   else
     local maps=()
@@ -176,7 +179,8 @@ cmd_up() {
       info "no /etc/subuid range for $(id -un): only uid 0 in the lab"
     fi
     setsid unshare -rnm --propagation private "${maps[@]}" \
-      sh -c 'mount -t tmpfs tmpfs /run && mkdir /run/netns /run/wlnet && exec sleep infinity' \
+      sh -c 'mount -t tmpfs tmpfs /run && mkdir /run/netns /run/wlnet && cp /etc/hosts /run/hosts &&
+        mount --bind /run/hosts /etc/hosts && exec sleep infinity' \
       </dev/null >/dev/null 2>&1 &
   fi
   echo $! >"$PID_FILE"

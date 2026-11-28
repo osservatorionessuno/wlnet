@@ -64,6 +64,8 @@ overlay_lab_up() {
       "$ROOT/testdata/lab/decl.yml" >"$decl"
   else
     sed -E "/^transport:/,/^$/ s/^(  mode: )[a-z]+/\\1$mode/" "$ROOT/testdata/lab/decl.yml" >"$decl"
+    # The routed run has overlay.hosts off.
+    if [[ $mode == routed ]]; then sed -i '/^  hosts: true/d' "$decl"; fi
   fi
   if [[ ${DOCKER_LAB:-0} == 1 ]]; then
     sed -i "s/docker:wln-db-ns/docker:$HOLDER/" "$decl"

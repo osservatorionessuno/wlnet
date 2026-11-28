@@ -130,11 +130,7 @@ func cmdCompile(args []string) error {
 		return enc.Encode(p)
 	}
 
-	hosts, err := compile.Hosts(d)
-	if err != nil {
-		return err
-	}
-	files, err := render.Files(p, hosts, d.Overlay.Domain)
+	files, err := render.Files(p)
 	if err != nil {
 		return err
 	}
@@ -178,11 +174,11 @@ func cmdHosts(args []string) error {
 		return err
 	}
 	if !*asJSON {
-		hosts, err := compile.Hosts(d)
+		names, err := compile.Names(d)
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Print(render.HostsFile(hosts, d.Overlay.Domain))
+		_, err = fmt.Print(render.HostsFile(names))
 		return err
 	}
 	nodes, workloads, err := compile.Addresses(d)

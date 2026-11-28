@@ -58,7 +58,10 @@ type Overlay struct {
 	// Prefix is a randomly generated ULA /48, e.g. fdca:cf60:e073::/48:
 	// printf 'fd%s:%s%s:%s%s::/48\n' $(od -An -N5 -tx1 /dev/urandom)
 	Prefix netip.Prefix `yaml:"prefix"`
-	Domain string       `yaml:"domain"` // names for the hosts fragment, e.g. wln
+	Domain string       `yaml:"domain"` // the names' suffix, e.g. wln for db.wln
+	// Hosts makes apply up keep the names in /etc/hosts and in adopted
+	// Docker holders' hosts files.
+	Hosts bool `yaml:"hosts"`
 }
 
 // PrefixBits is the required length of Overlay.Prefix; nodes get /64s.
@@ -304,6 +307,27 @@ func loadStrict(path string, out any) error {
 var containerRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
+// domainProblem returns why d cannot be the names' suffix in hosts files,
+// or "". The last label must start with a letter, or a name under it could
+// read as an IPv4 address (10.0x1f is 10.0.0.31).
+func domainProblem(d string) string {
+	labels := strings.Split(d, ".")
+	for _, l := range labels {
+		if len(l) > 63 || !nameRE.MatchString(l) || strings.HasSuffix(l, "-") {
+			return "not a domain name (labels of a-z, 0-9 and -, at most 63 characters, separated by dots)"
+		}
+	}
+	switch last := labels[len(labels)-1]; {
+	case len(d) > 253:
+		return "longer than 253 characters"
+	case last[0] < 'a' || last[0] > 'z':
+		return "its last label must start with a letter, or names under it could read as IPv4 addresses"
+	case last == "localhost":
+		return "localhost names are answered by resolvers themselves, never from a hosts file"
+	}
+	return ""
+}
+
 // Validate checks the declarations without facts and returns every
 // problem found.
 func (d *Declarations) Validate() error {
@@ -325,6 +349,13 @@ func (d *Declarations) Validate() error {
 	case o.Prefix.Addr().As16()[1] == 0 && o.Prefix.Addr().As16()[2] == 0 &&
 		o.Prefix.Addr().As16()[3] == 0 && o.Prefix.Addr().As16()[4] == 0 && o.Prefix.Addr().As16()[5] == 0:
 		add("overlay.prefix: fd00::/48 has no random Global ID; generate one (RFC 4193)")
+	}
+
+	if why := domainProblem(o.Domain); o.Domain != "" && why != "" {
+		add("overlay.domain: %q: %s", o.Domain, why)
+	}
+	if o.Hosts && o.Domain == "" {
+		add("overlay.hosts: needs overlay.domain (bare names could shadow the machines' own)")
 	}
 
 	modes := map[string]PolicyMode{"policy.mode": d.Policy.Mode}

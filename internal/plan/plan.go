@@ -8,7 +8,9 @@ package plan
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/osservatorionessuno/wlnet/internal/decl"
@@ -64,6 +66,22 @@ func CheckTransportLink(l string) error {
 	return nil
 }
 
+// HostsLines returns names as /etc/hosts lines, sorted by address, then
+// name.
+func HostsLines(names map[string]netip.Addr) string {
+	keys := slices.SortedFunc(maps.Keys(names), func(a, b string) int {
+		if c := names[a].Compare(names[b]); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	})
+	var b strings.Builder
+	for _, n := range keys {
+		fmt.Fprintf(&b, "%s\t%s\n", names[n], n)
+	}
+	return b.String()
+}
+
 // UserTableBase is the first per-user routing table and rule ID on a
 // node; each workload adds its position on the node.
 const UserTableBase = 4700
@@ -91,7 +109,11 @@ type Plan struct {
 	NodeAddress netip.Addr
 	// PeerAddresses holds every other node's overlay address, by node.
 	PeerAddresses map[string]netip.Addr
-	MTU           int
+	// Names maps every node's and workload's name, under the overlay's
+	// domain, to its address. InstallNames is overlay.hosts.
+	Names        map[string]netip.Addr
+	InstallNames bool
+	MTU          int
 
 	Links     []Link
 	WireGuard *WireGuard

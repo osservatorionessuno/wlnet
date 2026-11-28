@@ -19,25 +19,21 @@ func renderLab(t *testing.T, mode decl.Mode, node string) map[string]File {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hosts, err := compile.Hosts(d)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files, err := Files(p, hosts, d.Overlay.Domain)
+	files, err := Files(p)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return files
 }
 
-// filesOf: node's files, without hosts.
+// filesOf renders the files for node.
 func filesOf(t *testing.T, d *decl.Declarations, f *decl.Facts, node string) map[string]File {
 	t.Helper()
 	p, err := compile.Compile(d, f, node)
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, err := Files(p, nil, "")
+	files, err := Files(p)
 	if err != nil {
 		t.Fatal(err)
 	}

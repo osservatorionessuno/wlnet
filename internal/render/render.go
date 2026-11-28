@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
-	"sort"
 	"strings"
 
 	"github.com/osservatorionessuno/wlnet/internal/decl"
@@ -23,9 +22,8 @@ type File struct {
 	Mode uint32
 }
 
-// Files renders p. hosts is the overlay name service (compile.Hosts);
-// domain the suffix for its names (empty: bare names).
-func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string]File, error) {
+// Files renders p.
+func Files(p *plan.Plan) (map[string]File, error) {
 	out := map[string]File{}
 	put := func(path string, b *strings.Builder, mode uint32) { out[path] = File{[]byte(b.String()), mode} }
 
@@ -60,9 +58,7 @@ func Files(p *plan.Plan, hosts map[string]netip.Addr, domain string) (map[string
 		put("etc/wlnet/provider-routes.txt", &b, 0o644)
 	}
 
-	if len(hosts) > 0 {
-		put("etc/wlnet/hosts", HostsFile(hosts, domain), 0o644)
-	}
+	put("etc/wlnet/hosts", HostsFile(p.Names), 0o644)
 	return out, nil
 }
 
@@ -326,21 +322,10 @@ func routesBatches(p *plan.Plan) map[string]*strings.Builder {
 	return batches
 }
 
-// HostsFile renders hosts as an /etc/hosts fragment, names under domain.
-func HostsFile(hosts map[string]netip.Addr, domain string) *strings.Builder {
+// HostsFile renders names as an /etc/hosts fragment.
+func HostsFile(names map[string]netip.Addr) *strings.Builder {
 	var b strings.Builder
 	b.WriteString(header)
-	names := make([]string, 0, len(hosts))
-	for n := range hosts {
-		names = append(names, n)
-	}
-	sort.Slice(names, func(i, j int) bool { return hosts[names[i]].Less(hosts[names[j]]) })
-	for _, n := range names {
-		fqdn := n
-		if domain != "" {
-			fqdn = n + "." + domain
-		}
-		fmt.Fprintf(&b, "%s\t%s\n", hosts[n], fqdn)
-	}
+	b.WriteString(plan.HostsLines(names))
 	return &b
 }

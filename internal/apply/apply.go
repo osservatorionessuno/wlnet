@@ -74,14 +74,15 @@ func (Exec) Run(name string, args ...string) (string, error) {
 // Applier applies the plan in Dir. The other paths are the host's and can
 // be changed for tests.
 type Applier struct {
-	Dir      string // plan.json and the rendered files (/etc/wlnet)
-	StateDir string // what apply remembers between runs (/run/wlnet)
-	NetnsDir string // named network namespaces (/run/netns)
-	JoinDir  string // rootless workloads' namespaces, for their users' containers (/run/wlnet/netns; see publish)
-	Proc     string // /proc
-	RunUser  string // users' runtime directories (/run/user): rootless Podman's pause PID
-	Run      Runner
-	Log      io.Writer // notices: workloads left unwired, and why
+	Dir       string // plan.json and the rendered files (/etc/wlnet)
+	StateDir  string // what apply remembers between runs (/run/wlnet)
+	NetnsDir  string // named network namespaces (/run/netns)
+	JoinDir   string // rootless workloads' namespaces for their users' containers (/run/wlnet/netns)
+	HostsFile string // the host's hosts file (/etc/hosts)
+	Proc      string // /proc
+	RunUser   string // users' runtime directories (/run/user), for rootless Podman's pause PID
+	Run       Runner
+	Log       io.Writer // notices, such as workloads left unwired
 }
 
 // DefaultDir holds the compiled files and DefaultStateDir apply's state.
@@ -89,7 +90,7 @@ const DefaultDir, DefaultStateDir = "/etc/wlnet", "/run/wlnet"
 
 // New returns an Applier for the host's standard paths.
 func New(dir string) *Applier {
-	return &Applier{Dir: dir, StateDir: DefaultStateDir, NetnsDir: "/run/netns", JoinDir: "/run/wlnet/netns", Proc: "/proc",
+	return &Applier{Dir: dir, StateDir: DefaultStateDir, NetnsDir: "/run/netns", JoinDir: "/run/wlnet/netns", HostsFile: "/etc/hosts", Proc: "/proc",
 		RunUser: "/run/user", Run: Exec{}, Log: os.Stderr}
 }
 
@@ -186,7 +187,10 @@ func (a *Applier) apply(p *plan.Plan, onlyIfUp bool) error {
 		a.record("putting back an overlay a watcher withdrew")
 	}
 	var waiting []string
-	err = a.up(p, &waiting)
+	// Names first, so containers starting meanwhile see them: Podman
+	// copies /etc/hosts when a container starts.
+	namesErr := a.etcHosts(p)
+	err = errors.Join(a.up(p, &waiting), namesErr)
 	why := ""
 	switch {
 	case err != nil:
@@ -317,6 +321,7 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 	if err != nil {
 		errs = append(errs, err)
 	}
+	a.holderNames(p, wired)
 	// Recorded before greet, which takes up to a second: routes deleted
 	// meanwhile would otherwise be recorded as what apply left.
 	a.recordRouting()
@@ -495,7 +500,8 @@ const (
 	routingDigest  = "routing.sha256" // the routes and rules as the last apply placed them
 	tablesDir      = "tables"         // users' routing tables, as batches
 	filtersDir     = "filters"        // namespaces' own filters
-	lockFile       = "lock"           // apply's lock (see lock)
+	lockFile       = "lock"
+	namesFile      = "names" // the holders' hosts files the last apply up wrote names in
 )
 
 // withdrawnFile marks an overlay a watcher withdrew while backing off. It
@@ -1492,6 +1498,7 @@ func (a *Applier) Down(node string) error {
 	_ = a.ip("link", "del", plan.WireGuardLink)
 	_ = a.ip("link", "del", plan.DummyLink)
 	_, _ = a.Run.Run("nft", "delete", "table", "inet", plan.Table)
+	// The hosts names stay, for whatever starts before the next apply up.
 	for _, f := range []string{loadedFile, rulesetDigest, routingDigest, nodeFile, incompleteFile, withdrawnFile,
 		tablesDir, filtersDir} {
 		_ = os.RemoveAll(a.state(f))

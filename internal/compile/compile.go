@@ -132,6 +132,11 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		return nil, err
 	}
 
+	if p.Names, err = Names(d); err != nil {
+		return nil, err
+	}
+	p.InstallNames = d.Overlay.Hosts
+
 	p.Links = append(p.Links, plan.Link{Name: plan.DummyLink, Kind: "dummy"})
 
 	switch d.Transport.Mode {
@@ -541,18 +546,25 @@ func allocate(d *decl.Declarations, subnets map[string]netip.Prefix) (map[string
 	return out, errors.Join(errs...)
 }
 
-// Hosts maps every node and workload name to its overlay address.
-func Hosts(d *decl.Declarations) (map[string]netip.Addr, error) {
+// Names maps every node's and workload's name, under the overlay's
+// domain, to its overlay address.
+func Names(d *decl.Declarations) (map[string]netip.Addr, error) {
 	subnets := nodeSubnets(d)
 	all, err := allocate(d, subnets)
 	if err != nil {
 		return nil, err
 	}
+	fqdn := func(n string) string {
+		if d.Overlay.Domain == "" {
+			return n
+		}
+		return n + "." + d.Overlay.Domain
+	}
 	out := map[string]netip.Addr{}
 	for node, subnet := range subnets {
-		out[node] = withIID(subnet, 1)
+		out[fqdn(node)] = withIID(subnet, 1)
 		for _, w := range all[node] {
-			out[w.Host] = w.Address
+			out[fqdn(w.Host)] = w.Address
 		}
 	}
 	return out, nil
