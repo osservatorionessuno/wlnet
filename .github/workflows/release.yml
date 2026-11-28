@@ -1,0 +1,31 @@
+# A GitHub release for each pushed version tag. The tag is annotated and
+# signed locally: its subject is the release title, its body the notes.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # checkout fetches the tag without its annotation
+      - run: git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+      - name: create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ref="refs/tags/$GITHUB_REF_NAME"
+          if [ "$(git cat-file -t "$ref")" != tag ]; then
+            echo "$GITHUB_REF_NAME is not an annotated tag" >&2
+            exit 1
+          fi
+          git for-each-ref --format='%(contents:body)' "$ref" >notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "$(git for-each-ref --format='%(contents:subject)' "$ref")" \
+            --notes-file notes.md
