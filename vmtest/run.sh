@@ -141,13 +141,13 @@ EOF
 EOF
 } >"$W/decl.yml"
 
-# contrib/ansible deploys, as an operator would; a second deploy must
-# change nothing.
+# contrib/ansible deploys, as an operator would, with inventory names
+# that are not the node names; a second deploy must change nothing.
 {
   echo "wlnet:"
   echo "  hosts:"
   for n in "${NODES[@]}"; do
-    echo "    $n: { ansible_host: ${TARGET[$n]#*@},$([[ ${TARGET[$n]} == *@* ]] && echo " ansible_user: ${TARGET[$n]%@*},") ansible_port: ${PORT[$n]},"
+    echo "    vm-$n: { wlnet_node: $n, ansible_host: ${TARGET[$n]#*@},$([[ ${TARGET[$n]} == *@* ]] && echo " ansible_user: ${TARGET[$n]%@*},") ansible_port: ${PORT[$n]},"
     echo "          ansible_ssh_private_key_file: ${KEY[$n]}, wlnet_interface: ${IFACE[$n]}, wlnet_underlay: ${U4[$n]} }"
   done
   echo "  vars:"

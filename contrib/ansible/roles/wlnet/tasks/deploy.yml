@@ -1,5 +1,8 @@
 # The controller-side tasks run in check mode too, so --check --diff
 # shows what a deploy would change.
+- name: Check the node names
+  ansible.builtin.import_tasks: nodes.yml
+
 - name: Make a directory for the compiled files
   ansible.builtin.tempfile:
     state: directory
@@ -24,7 +27,7 @@
           - -f
           - "{{ wlnet_facts }}"
           - -n
-          - "{{ inventory_hostname }}"
+          - "{{ wlnet_node }}"
           - -o
           - "{{ wlnet_tree }}"
       changed_when: false
@@ -77,7 +80,7 @@
            | difference(['/etc/wlnet/wireguard.key']) }}
       notify: Reload wlnet
   vars:
-    wlnet_tree: "{{ wlnet_out.path }}/{{ inventory_hostname }}"
+    wlnet_tree: "{{ wlnet_out.path }}/{{ wlnet_node }}"
     wlnet_files: >-
       {{ wlnet_compiled.files | default([]) | map(attribute='path')
          | map('relpath', wlnet_tree) | list }}
@@ -103,3 +106,18 @@
     enabled: true
     state: started
   loop: [wlnet.service, wlnet-watch.service]
+
+# Shown, never failing the play: findings such as a workload not yet
+# listening are expected while workloads move over. Not in check mode,
+# where they would describe the machine before the previewed change.
+- name: Run wlnet check
+  ansible.builtin.command: wlnet check
+  register: wlnet_check
+  changed_when: false
+  failed_when: false
+  when: not ansible_check_mode
+
+- name: Show what wlnet check found
+  ansible.builtin.debug:
+    msg: "{{ wlnet_check.stdout_lines + wlnet_check.stderr_lines }}"
+  when: not ansible_check_mode

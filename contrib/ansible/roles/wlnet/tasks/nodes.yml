@@ -1,0 +1,12 @@
+# Two machines with one node would claim one identity and address.
+- name: Note this machine's node
+  ansible.builtin.set_fact:
+    wlnet_node_of_host: "{{ wlnet_node }}"
+
+- name: Check that every machine is a different node
+  ansible.builtin.assert:
+    that: nodes | unique | length == nodes | length
+    fail_msg: "each machine needs its own wlnet_node: {{ nodes }}"
+    quiet: true
+  vars:
+    nodes: "{{ ansible_play_hosts | map('extract', hostvars, 'wlnet_node_of_host') | list }}"

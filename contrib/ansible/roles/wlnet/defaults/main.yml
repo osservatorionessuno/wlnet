@@ -7,6 +7,8 @@ wlnet_binary: "{{ inventory_dir }}/wlnet"
 wlnet_controller_binary: "{{ wlnet_binary }}"
 wlnet_units: "{{ role_path }}/../../../../dist/systemd"
 
-# Per machine, optional: wlnet facts' -interface and -underlay.
+# Per machine: its node name in decl.yml, and wlnet facts' optional
+# -interface and -underlay.
+wlnet_node: "{{ inventory_hostname }}"
 wlnet_interface: ""
 wlnet_underlay: ""

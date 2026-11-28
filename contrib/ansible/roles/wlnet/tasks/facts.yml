@@ -1,3 +1,6 @@
+- name: Check the node names
+  ansible.builtin.import_tasks: nodes.yml
+
 - name: Install wlnet where missing
   ansible.builtin.import_tasks: install.yml
   vars:
@@ -13,7 +16,7 @@
 - name: Discover this machine's facts
   ansible.builtin.command:
     argv: >-
-      {{ ['wlnet', 'facts', '-d', '/dev/stdin', '-n', inventory_hostname, '-genkey']
+      {{ ['wlnet', 'facts', '-d', '/dev/stdin', '-n', wlnet_node, '-genkey']
          + (['-interface', wlnet_interface] if wlnet_interface else [])
          + (['-underlay', wlnet_underlay] if wlnet_underlay else []) }}
     stdin: "{{ lookup('ansible.builtin.file', wlnet_decl) }}"
