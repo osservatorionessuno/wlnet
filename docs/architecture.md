@@ -266,10 +266,10 @@ gone and a reload fails, `apply` withdraws the overlay addresses and
 routes rather than leave them unprotected. systemd-networkd cannot
 express that ordering, which is one reason for a separate applier.
 
-Re-applying leaves running workloads alone: addresses are synced rather
-than flushed, and WireGuard peers are updated with `wg syncconf`, which
-keeps sessions. The applier shells out to `ip`, `nft` and `wg`, so the
-rendered files stay what the kernel loads.
+Re-applying leaves running workloads alone: addresses, routes and rules
+are synced rather than flushed, and WireGuard peers are updated with
+`wg syncconf`, which keeps sessions. The applier shells out to `ip`,
+`nft` and `wg`, so the rendered files stay what the kernel loads.
 
 ### The watcher: one loop decides
 
