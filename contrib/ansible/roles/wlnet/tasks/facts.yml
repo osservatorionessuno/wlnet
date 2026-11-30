@@ -11,21 +11,21 @@
     path: /etc/wlnet/wireguard.key
   register: wlnet_key
 
-# -genkey creates the private key only where it is missing and only for
-# wlnet's own WireGuard link; it never leaves the machine.
+# -genkey creates the private key where it is missing, only for wlnet's
+# own WireGuard link; it never leaves the machine.
 - name: Discover this machine's facts
   ansible.builtin.command:
     argv: >-
-      {{ ['wlnet', 'facts', '-d', '/dev/stdin', '-n', wlnet_node, '-genkey']
+      {{ ['wlnet', 'facts', '-d', '/dev/stdin', '-n', wlnet_node]
+         + (['-genkey'] if own_link | bool else [])
          + (['-interface', wlnet_interface] if wlnet_interface else [])
          + (['-underlay', wlnet_underlay] if wlnet_underlay else []) }}
     stdin: "{{ lookup('ansible.builtin.file', wlnet_decl) }}"
   register: wlnet_facts_out
-  changed_when: >-
-    not wlnet_key.stat.exists and transport.mode == 'wireguard'
-    and not transport.link | default('')
+  changed_when: own_link | bool and not wlnet_key.stat.exists
   vars:
     transport: "{{ (lookup('ansible.builtin.file', wlnet_decl) | from_yaml).transport }}"
+    own_link: "{{ transport.mode == 'wireguard' and not transport.link | default('') }}"
 
 - name: Show what wlnet facts warns about
   ansible.builtin.debug:

@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -161,18 +162,59 @@ func TestDiscoverWarningsAndKeys(t *testing.T) {
 		t.Fatalf("missing key: %v", err)
 	}
 
-	// An existing link supplies its key and MTU, so no private key is needed.
+	// An existing link supplies its key and MTU, so no private key is
+	// needed, and the underlay is not looked at: the fake answers nothing
+	// about it, and nothing about it is reported.
 	x, f := discoverer(t)
+	f.out = map[string]string{
+		"wg show wg0 public-key":  "LINKPUB\n",
+		"ip -j link show dev wg0": `[{"ifname":"wg0","mtu":1420}]`,
+	}
 	d := lab(t)
 	d.Transport.Link = "wg0"
-	f.out["wg show wg0 public-key"] = "LINKPUB\n"
-	f.out["ip -j link show dev wg0"] = `[{"ifname":"wg0","mtu":1420}]`
 	r, err = x.Discover(d, "n1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r.Facts.WireGuardPublicKey != "LINKPUB" || r.Facts.LinkMTU != 1420 {
-		t.Fatalf("existing link: %+v", r.Facts)
+	want := decl.NodeFacts{WireGuardPublicKey: "LINKPUB", LinkMTU: 1420, Users: map[string]int{"www-data": 33, "app": 1002}}
+	if !reflect.DeepEqual(r.Facts, want) || len(r.Warnings) != 0 {
+		t.Fatalf("existing link: %+v %v", r.Facts, r.Warnings)
+	}
+	var out bytes.Buffer
+	if err := Write(&out, "n1", r); err != nil || strings.Contains(out.String(), "interface") {
+		t.Fatalf("written: %v\n%s", err, out.String())
+	}
+	// Underlay flags have nothing to override there; the warning names
+	// the ones given.
+	x.Interface = "eth0"
+	if r, err = x.Discover(d, "n1"); err != nil || len(r.Warnings) != 1 || r.Warnings[0] != "-interface: not used with transport.link" {
+		t.Fatalf("-interface with a link: %v %v", err, r.Warnings)
+	}
+	x.Interface, x.Underlay = "", netip.MustParsePrefix("203.0.113.7/32")
+	if r, err = x.Discover(d, "n1"); err != nil || len(r.Warnings) != 1 || r.Warnings[0] != "-underlay: not used with transport.link" {
+		t.Fatalf("-underlay with a link: %v %v", err, r.Warnings)
+	}
+	x.Interface, x.GenKey = "eth0", true
+	if r, err = x.Discover(d, "n1"); err != nil || len(r.Warnings) != 1 || r.Warnings[0] != "-interface, -underlay, -genkey: not used with transport.link" {
+		t.Fatalf("all flags with a link: %v %v", err, r.Warnings)
+	}
+	if _, err := os.Stat(x.KeyFile); !os.IsNotExist(err) {
+		t.Fatalf("-genkey with a link created a key: %v", err)
+	}
+	// A link whose MTU cannot be read is reported with the cause, not
+	// silently assumed.
+	x.Interface, x.Underlay, x.GenKey = "", netip.Prefix{}, false
+	delete(f.out, "ip -j link show dev wg0")
+	if r, err = x.Discover(d, "n1"); err != nil || r.Facts.LinkMTU != 0 || len(r.Warnings) != 1 ||
+		r.Warnings[0] != "transport link wg0: MTU unknown (unexpected: ip -j link show dev wg0), compile assumes 1420" {
+		t.Fatalf("unreadable link MTU: %v %+v %v", err, r.Facts, r.Warnings)
+	}
+	for _, out := range []string{`[]`, `[{"ifname":"wg0"}]`, `[{"ifname":"wg0","mtu":0}]`} {
+		f.out["ip -j link show dev wg0"] = out
+		if r, err = x.Discover(d, "n1"); err != nil || r.Facts.LinkMTU != 0 || len(r.Warnings) != 1 ||
+			r.Warnings[0] != "transport link wg0: MTU unknown, compile assumes 1420" {
+			t.Fatalf("link without an MTU (%s): %v %+v %v", out, err, r.Facts, r.Warnings)
+		}
 	}
 
 	// Routed mode needs no key at all.

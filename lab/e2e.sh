@@ -541,18 +541,22 @@ EOF
   want=(underlay interface underlay6 gateway6)
   [[ $mode != routed ]] && want+=(wireguard_public_key)
   wrong=()
-  for k in "${want[@]}"; do
-    [[ $mode == byo && $k == wireguard_public_key ]] && continue   # the link's key, checked below
-    grep -qF "    $k: $(awk -v k="$k:" '/^  n1:/ { f = 1 } f && $1 == k { print $2; exit }' "$facts")" <<<"$found" ||
-      wrong+=("$k")
-  done
-  if [[ $mode == byo ]] && ! grep -q "wireguard_public_key: $(lab exec n1 -- wg show wg0 public-key)" <<<"$found"; then
-    wrong+=(wireguard_public_key)
+  if [[ $mode == byo ]]; then
+    # An existing link: its key and MTU, no underlay.
+    want=(link_mtu wireguard_public_key "no underlay fields")
+    grep -qE '^    (underlay|interface|mtu|underlay6|gateway6):' <<<"$found" && wrong+=("underlay fields present")
+    grep -qx "    link_mtu: $(lab exec n1 -- ip -o link show wg0 | sed -E 's/.* mtu ([0-9]+) .*/\1/')" <<<"$found" || wrong+=(link_mtu)
+    grep -qx "    wireguard_public_key: $(lab exec n1 -- wg show wg0 public-key)" <<<"$found" || wrong+=(wireguard_public_key)
+  else
+    for k in "${want[@]}"; do
+      grep -qF "    $k: $(awk -v k="$k:" '/^  n1:/ { f = 1 } f && $1 == k { print $2; exit }' "$facts")" <<<"$found" ||
+        wrong+=("$k")
+    done
   fi
   if [[ ${#wrong[@]} -eq 0 ]]; then
-    pass "wlnet facts on n1 matches the lab's facts (${want[*]})"
+    pass "wlnet facts on n1 matches $([[ $mode == byo ]] && echo "the link" || echo "the lab's facts") (${want[*]})"
   else
-    fail "wlnet facts on n1: ${wrong[*]} differ:"$'\n'"$found"
+    fail "wlnet facts on n1: ${wrong[*]} wrong:"$'\n'"$found"
   fi
 
   local f

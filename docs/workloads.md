@@ -16,6 +16,12 @@ address. Use `process` only for software that must share the host's
 network ([threat model](threat-model.md)). Every key is in the
 [reference](reference.md#workloadsname).
 
+Whatever the kind, the application must listen on IPv6: on `::` or on
+its overlay address. Many images listen on `0.0.0.0` by default, for
+example through a `HOSTNAME=0.0.0.0` variable, or nginx's `listen 80;`
+without `listen [::]:80;`. `wlnet check` warns that such a port listens
+on IPv4 only.
+
 ## What every netns workload gets
 
 Inside its namespace, next to whatever else is there, the workload gets
@@ -117,6 +123,10 @@ services:
 - The holder may keep a Docker network and its published ports while
   an existing service moves over ([adopting](adopting.md)). The
   end state is `network_mode: none`.
+- `netns_from` can also name a running application container itself,
+  which wlnet adopts without recreating it. Each restart of it is a new
+  namespace, which the watcher wires as for a holder; a holder avoids
+  that churn.
 
 ## netns with user: rootless Podman
 
@@ -181,6 +191,8 @@ pasta --config-net --outbound-if6 <public interface> \
 
 `--outbound-if6` binds pasta's host side to the public interface, so
 traffic the container routes through pasta cannot reach the overlay.
+That interface needs a global IPv6 address, or pasta refuses it
+("External interface not usable").
 
 ## process: the host's network
 

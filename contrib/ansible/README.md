@@ -37,8 +37,8 @@ A machine's node name in `decl.yml` is its inventory name, or
 | `wlnet_controller_binary` | `wlnet_binary` | the binary that compiles, if the controller needs another build |
 | `wlnet_units` | `dist/systemd` of this repository | the systemd units |
 | `wlnet_node` | the inventory name | per machine: its node in `decl.yml` |
-| `wlnet_interface` | | per machine: `wlnet facts -interface` |
-| `wlnet_underlay` | | per machine: `wlnet facts -underlay` |
+| `wlnet_interface` | | per machine: `wlnet facts -interface` (not with `transport.link`) |
+| `wlnet_underlay` | | per machine: `wlnet facts -underlay` (not with `transport.link`) |
 
 There are no prebuilt binaries. Install one, static so it runs on any
 distribution, next to the inventory:
@@ -55,10 +55,11 @@ controller's.
 ## What it does
 
 `collect-facts.yml` installs wlnet where it is missing, runs
-`wlnet facts -genkey` on each machine and merges the results into
-`wlnet_facts`. A WireGuard private key is
-created on the machine where missing and never leaves it. Machines outside the run
-keep their entry, and machines no longer declared lose theirs.
+`wlnet facts` on each machine and merges the results into
+`wlnet_facts`. For wlnet's own WireGuard link it passes `-genkey`: a
+private key is created on the machine where missing and never leaves
+it. Machines outside the run keep their entry, and machines no longer
+declared lose theirs.
 
 `deploy.yml` compiles each machine's files on the controller, installs
 or upgrades the binary and units, copies the files in place, removes

@@ -1,6 +1,7 @@
 // Package facts discovers on a node the facts compile needs from it: its
-// underlay interface and addresses, MTU, the uids of its workloads' users
-// and its WireGuard public key. The only thing it may create is the node's
+// underlay interface and addresses and MTU (or, over an existing WireGuard
+// link, that link's MTU), the uids of its workloads' users and its
+// WireGuard public key. The only thing it may create is the node's
 // WireGuard private key, when asked to.
 package facts
 
@@ -97,62 +98,24 @@ func (x *Discoverer) Discover(d *decl.Declarations, node string) (*Result, error
 	f := &r.Facts
 	warn := func(format string, a ...any) { r.Warnings = append(r.Warnings, fmt.Sprintf(format, a...)) }
 
-	var def4, def6 []route
-	_ = x.json(&def4, "-j", "route", "show", "default")
-	_ = x.json(&def6, "-j", "-6", "route", "show", "default")
-	f.Interface = x.Interface
-	switch {
-	case f.Interface != "":
-	case len(def4) > 0:
-		f.Interface = def4[0].Dev
-	case len(def6) > 0:
-		f.Interface = def6[0].Dev
-	default:
-		return nil, errors.New("no default route to find the underlay interface: pass -interface")
-	}
-
-	var links []link
-	if err := x.json(&links, "-j", "addr", "show", "dev", f.Interface); err != nil {
-		return nil, fmt.Errorf("interface %s: %w", f.Interface, err)
-	}
-	if len(links) == 0 {
-		return nil, fmt.Errorf("interface %s: not found", f.Interface)
-	}
-	f.MTU = links[0].MTU
-	var v4, v6 netip.Prefix
-	for _, a := range links[0].AddrInfo {
-		p, err := netip.ParsePrefix(a.Local + "/" + strconv.Itoa(a.PrefixLen))
-		if err != nil || a.Scope != "global" || a.Temporary || a.Deprecated {
-			continue
+	// An existing link knows its peers' endpoints: the underlay is not needed.
+	if d.Transport.Link == "" {
+		if err := x.underlay(d, f, warn); err != nil {
+			return nil, err
 		}
-		switch {
-		case a.Family == "inet" && !v4.IsValid():
-			v4 = p
-		case a.Family == "inet6" && !v6.IsValid():
-			v6 = p
+	} else {
+		var unused []string
+		if x.Interface != "" {
+			unused = append(unused, "-interface")
 		}
-	}
-	f.Underlay, f.Underlay6 = v4, v6
-	if !v4.IsValid() {
-		f.Underlay = v6
-	}
-	switch a := f.Underlay.Addr(); {
-	case x.Underlay.IsValid():
-		f.Underlay = x.Underlay
-	case !f.Underlay.IsValid():
-		warn("no global address on %s: underlay unknown", f.Interface)
-	case d.Transport.Mode == decl.ModeWireGuard && d.Transport.Link == "" && (a.IsPrivate() || cgnat.Contains(a)):
-		warn("underlay %s is a private address: if peers reach this node through NAT (most clouds), "+
-			"set underlay to its public address (-underlay)", a)
-	}
-	if d.Transport.Mode == decl.ModeRouted && v6.IsValid() && v6.Bits() == 128 {
-		warn("underlay6 %s is a /128: no peer will look on-link, so every route goes via gateway6; "+
-			"set the segment's prefix if the nodes share one", v6)
-	}
-	for _, rt := range def6 {
-		if rt.Dev == f.Interface {
-			f.Gateway6, _ = netip.ParseAddr(rt.Gateway)
-			break
+		if x.Underlay.IsValid() {
+			unused = append(unused, "-underlay")
+		}
+		if x.GenKey {
+			unused = append(unused, "-genkey")
+		}
+		if len(unused) > 0 {
+			warn("%s: not used with transport.link", strings.Join(unused, ", "))
 		}
 	}
 
@@ -185,7 +148,12 @@ func (x *Discoverer) Discover(d *decl.Declarations, node string) (*Result, error
 			}
 			f.WireGuardPublicKey = strings.TrimSpace(key)
 			var ls []link
-			if err := x.json(&ls, "-j", "link", "show", "dev", l); err == nil && len(ls) > 0 {
+			switch err := x.json(&ls, "-j", "link", "show", "dev", l); {
+			case err != nil:
+				warn("transport link %s: MTU unknown (%v), compile assumes 1420", l, err)
+			case len(ls) == 0 || ls[0].MTU == 0:
+				warn("transport link %s: MTU unknown, compile assumes 1420", l)
+			default:
 				f.LinkMTU = ls[0].MTU
 			}
 		} else {
@@ -244,7 +212,9 @@ func Write(w io.Writer, node string, r *Result) error {
 	if f.Underlay.IsValid() {
 		field("underlay", f.Underlay)
 	}
-	field("interface", f.Interface)
+	if f.Interface != "" {
+		field("interface", f.Interface)
+	}
 	if f.Underlay6.IsValid() {
 		field("underlay6", f.Underlay6)
 	}
@@ -269,4 +239,68 @@ func Write(w io.Writer, node string, r *Result) error {
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// underlay discovers the interface peers reach this node on, its addresses,
+// MTU and IPv6 gateway.
+func (x *Discoverer) underlay(d *decl.Declarations, f *decl.NodeFacts, warn func(string, ...any)) error {
+	var def4, def6 []route
+	_ = x.json(&def4, "-j", "route", "show", "default")
+	_ = x.json(&def6, "-j", "-6", "route", "show", "default")
+	f.Interface = x.Interface
+	switch {
+	case f.Interface != "":
+	case len(def4) > 0:
+		f.Interface = def4[0].Dev
+	case len(def6) > 0:
+		f.Interface = def6[0].Dev
+	default:
+		return errors.New("no default route to find the underlay interface: pass -interface")
+	}
+
+	var links []link
+	if err := x.json(&links, "-j", "addr", "show", "dev", f.Interface); err != nil {
+		return fmt.Errorf("interface %s: %w", f.Interface, err)
+	}
+	if len(links) == 0 {
+		return fmt.Errorf("interface %s: not found", f.Interface)
+	}
+	f.MTU = links[0].MTU
+	var v4, v6 netip.Prefix
+	for _, a := range links[0].AddrInfo {
+		p, err := netip.ParsePrefix(a.Local + "/" + strconv.Itoa(a.PrefixLen))
+		if err != nil || a.Scope != "global" || a.Temporary || a.Deprecated {
+			continue
+		}
+		switch {
+		case a.Family == "inet" && !v4.IsValid():
+			v4 = p
+		case a.Family == "inet6" && !v6.IsValid():
+			v6 = p
+		}
+	}
+	f.Underlay, f.Underlay6 = v4, v6
+	if !v4.IsValid() {
+		f.Underlay = v6
+	}
+	switch a := f.Underlay.Addr(); {
+	case x.Underlay.IsValid():
+		f.Underlay = x.Underlay
+	case !f.Underlay.IsValid():
+		warn("no global address on %s: underlay unknown", f.Interface)
+	case d.Transport.Mode == decl.ModeWireGuard && (a.IsPrivate() || cgnat.Contains(a)):
+		warn("underlay %s is a private address: if peers reach this node through NAT (most clouds), "+
+			"set underlay to its public address (-underlay)", a)
+	}
+	if d.Transport.Mode == decl.ModeRouted && v6.IsValid() && v6.Bits() == 128 {
+		warn("underlay6 %s is a /128: no peer will look on-link, so every route goes via gateway6; "+
+			"set the segment's prefix if the nodes share one", v6)
+	}
+	for _, rt := range def6 {
+		if rt.Dev == f.Interface {
+			f.Gateway6, _ = netip.ParseAddr(rt.Gateway)
+			break
+		}
+	}
+	return nil
 }
