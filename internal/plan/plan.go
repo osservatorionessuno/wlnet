@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/osservatorionessuno/wlnet/internal/decl"
@@ -278,6 +279,24 @@ func (r Route) Batch() string {
 	}
 	fmt.Fprintf(&b, " proto %d\n", RouteProtocol)
 	return b.String()
+}
+
+// Key names the route as apply compares it with ip's: a host route prints
+// without its length, and the main table as none.
+func (r Route) Key() string {
+	dst := r.Dst.String()
+	if r.Dst.IsSingleIP() {
+		dst = r.Dst.Addr().String()
+	}
+	if r.Table == 0 {
+		return dst + " "
+	}
+	return dst + " " + strconv.Itoa(r.Table)
+}
+
+// Key names the rule as apply compares it with ip's.
+func (u UserRule) Key() string {
+	return fmt.Sprintf("uid %d %d pref %d", u.UID, u.Table, u.Table)
 }
 
 // Batch is the rule as `ip -6 -batch` input. Sockets of the uid that do not

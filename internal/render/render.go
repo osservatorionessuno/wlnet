@@ -306,7 +306,7 @@ func routesBatches(p *plan.Plan) map[string]*strings.Builder {
 		if batches[name] == nil {
 			batches[name] = &strings.Builder{}
 			batches[name].WriteString(header)
-			batches[name].WriteString("# `ip -6 -batch`, after flushing every route of proto wlnet.\n")
+			batches[name].WriteString("# `ip -6 -batch`: replaced in place; apply deletes wlnet's routes the plan drops.\n")
 		}
 		return batches[name]
 	}

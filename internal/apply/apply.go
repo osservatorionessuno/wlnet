@@ -7,6 +7,7 @@ package apply
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -297,8 +298,10 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 		return err
 	}
 
-	// Routes and rules are flushed and re-added, a gap of milliseconds.
-	if err := a.flushRouting(); err != nil {
+	// Routes are replaced in place and rules added where missing; what the
+	// plan no longer has is deleted after, so routes never go missing.
+	oldRoutes, oldRules, err := a.routing()
+	if err != nil {
 		return err
 	}
 	// -force goes on past a bad line, such as a next hop not reachable yet at
@@ -317,10 +320,11 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 			failedBatch[b] = true
 		}
 	}
-	users, err := a.userTables(p, wired)
+	users, wanted, err := a.userTables(p, wired, oldRules)
 	if err != nil {
 		errs = append(errs, err)
 	}
+	a.pruneRouting(p, wanted, unwiredLinks(p, wired), oldRoutes, oldRules)
 	a.holderNames(p, wired)
 	// Recorded before greet, which takes up to a second: routes deleted
 	// meanwhile would otherwise be recorded as what apply left.
@@ -362,47 +366,133 @@ func (a *Applier) greet(p *plan.Plan) {
 	wg.Wait()
 }
 
-// userTables fills each per-user table and adds its rule, one batch per
-// table. The batches are built here because only apply knows which adopted
-// namespaces are wired. The tables are wlnet's by number only: after the
-// flush, a table that still holds routes belongs to another tool, so that
-// workload gets no rule.
-func (a *Applier) userTables(p *plan.Plan, wired []string) (placed []plan.UserRule, err error) {
+// userTables fills each per-user table and adds its rule where missing
+// from have, one batch per table. The batches are built here because only
+// apply knows which adopted namespaces are wired. The tables are wlnet's by
+// number only: one holding routes of another protocol belongs to another
+// tool, so that workload gets no rule. It returns the rules placed, and
+// those wanted, placed or not, with their routes over wired links.
+func (a *Applier) userTables(p *plan.Plan, wired []string, have []map[string]any) (placed, wanted []plan.UserRule, err error) {
+	// Wanted is complete before anything can fail, since prune keeps only
+	// what it lists.
 	unwired := unwiredLinks(p, wired)
-	dir := a.state(tablesDir)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
 	var errs []error
 	for _, u := range p.UserRules {
-		t := strconv.Itoa(u.Table)
-		if out, err := a.Run.Run("ip", "-6", "route", "show", "table", t); err == nil && strings.TrimSpace(out) != "" {
+		if t := strconv.Itoa(u.Table); a.foreignRoutes(t) {
 			errs = append(errs, fmt.Errorf("workload %s: routing table %s holds routes wlnet did not add, "+
 				"so its rule is not added: its connections leave from the node's address, and receivers, "+
 				"whose flows name %s's address, refuse them", u.Workload, t, u.Workload))
 			continue
 		}
-		var b strings.Builder
-		placedU := u
-		placedU.Routes = nil
+		w := u
+		w.Routes = nil
 		for _, r := range u.Routes {
 			if !unwired[r.Dev] {
-				b.WriteString(r.Batch())
-				placedU.Routes = append(placedU.Routes, r)
+				w.Routes = append(w.Routes, r)
 			}
 		}
-		b.WriteString(u.Batch())
-		f := filepath.Join(dir, t+".batch")
-		if err := os.WriteFile(f, []byte(b.String()), 0o644); err != nil {
-			return placed, err
+		wanted = append(wanted, w)
+	}
+	dir := a.state(tablesDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, wanted, errors.Join(append(errs, err)...)
+	}
+	for _, u := range wanted {
+		var b strings.Builder
+		for _, r := range u.Routes {
+			b.WriteString(r.Batch())
 		}
-		if err := a.ip("-force", "-6", "-batch", f); err != nil {
-			errs = append(errs, fmt.Errorf("workload %s's table %s: %w", u.Workload, t, err))
+		if !slices.ContainsFunc(have, func(r map[string]any) bool { return ruleKey(r) == u.Key() }) {
+			b.WriteString(u.Batch())
+		}
+		f := filepath.Join(dir, strconv.Itoa(u.Table)+".batch")
+		if err := os.WriteFile(f, []byte(b.String()), 0o644); err != nil {
+			errs = append(errs, err)
 			continue
 		}
-		placed = append(placed, placedU)
+		if err := a.ip("-force", "-6", "-batch", f); err != nil {
+			errs = append(errs, fmt.Errorf("workload %s's table %d: %w", u.Workload, u.Table, err))
+			continue
+		}
+		placed = append(placed, u)
 	}
-	return placed, errors.Join(errs...)
+	return placed, wanted, errors.Join(errs...)
+}
+
+// foreignRoutes reports whether table t holds routes of another protocol.
+func (a *Applier) foreignRoutes(t string) bool {
+	out, err := a.Run.Run("ip", "-N", "-6", "-j", "route", "show", "table", t)
+	if err != nil {
+		return false
+	}
+	var routes []map[string]any
+	if json.Unmarshal([]byte(orEmpty(out)), &routes) != nil {
+		return false
+	}
+	for _, r := range routes {
+		if !ownProtocol(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func ownProtocol(r map[string]any) bool {
+	p := fmt.Sprint(r["protocol"])
+	return p == strconv.Itoa(plan.RouteProtocol) || p == plan.RouteProtocolName
+}
+
+// pruneRouting deletes the routes and rules of wlnet's protocol, as read
+// before placing, that the plan no longer has, rules first. A rule whose
+// batch failed is still wanted: its table keeps its other routes.
+func (a *Applier) pruneRouting(p *plan.Plan, wanted []plan.UserRule, unwired map[string]bool, oldRoutes, oldRules []map[string]any) {
+	proto := strconv.Itoa(plan.RouteProtocol)
+	keepRules, keepRoutes := map[string]bool{}, map[string]bool{}
+	for _, u := range wanted {
+		keepRules[u.Key()] = true
+		for _, r := range u.Routes {
+			keepRoutes[r.Key()] = true
+		}
+	}
+	for _, r := range p.Routes {
+		if !unwired[r.Dev] {
+			keepRoutes[r.Key()] = true
+		}
+	}
+	for _, r := range oldRules {
+		if !keepRules[ruleKey(r)] {
+			a.pruned(a.ip("-6", "rule", "del", "pref", fmt.Sprint(r["priority"]), "uidrange",
+				fmt.Sprintf("%v-%v", r["uid_start"], r["uid_end"]), "lookup", fmt.Sprint(r["table"]), "protocol", proto))
+		}
+	}
+	for _, r := range oldRoutes {
+		if k := routeKey(r); !keepRoutes[k] {
+			dst, table, _ := strings.Cut(k, " ")
+			a.pruned(a.ip("-6", "route", "del", dst, "table", cmp.Or(table, "main"), "proto", proto))
+		}
+	}
+}
+
+// pruned reports a stale route or rule that could not be deleted, unless
+// it was gone already.
+func (a *Applier) pruned(err error) {
+	if err != nil && !strings.Contains(err.Error(), "No such process") && !strings.Contains(err.Error(), "No such file") {
+		a.notice("a route or rule the plan no longer has stays: %v", err)
+	}
+}
+
+// routeKey names a route as ip -N -j prints it, like plan.Route.Key.
+func routeKey(r map[string]any) string {
+	t := fmt.Sprint(r["table"])
+	if r["table"] == nil || t == "254" || t == "main" {
+		t = ""
+	}
+	return fmt.Sprint(r["dst"]) + " " + t
+}
+
+// ruleKey names a rule as ip -N -j prints it, like plan.UserRule.Key.
+func ruleKey(r map[string]any) string {
+	return fmt.Sprintf("uid %v %v pref %v", r["uid_start"], r["table"], r["priority"])
 }
 
 // unwiredLinks returns the host ends of waiting namespaces that are not
@@ -695,48 +785,32 @@ func (a *Applier) routing() (routes, rules []map[string]any, err error) {
 }
 
 // verifyRouting checks that the given routes and per-user rules are in the
-// kernel, matching routes by destination and table and rules by uid and
-// table.
+// kernel, matching routes by destination and table and rules by uid, table
+// and pref.
 func (a *Applier) verifyRouting(routes []plan.Route, users []plan.UserRule) error {
 	gotRoutes, gotRules, err := a.routing()
 	if err != nil {
 		return nil // recordRouting has reported it
 	}
-	table := func(t int) string {
-		if t == 0 {
-			return "" // ip prints no table for main
-		}
-		return strconv.Itoa(t)
-	}
 	have := map[string]bool{}
 	for _, r := range gotRoutes {
-		t := fmt.Sprint(r["table"])
-		if r["table"] == nil || t == "254" || t == "main" {
-			t = ""
-		}
-		have[fmt.Sprint(r["dst"])+" "+t] = true
+		have[routeKey(r)] = true
 	}
 	for _, r := range gotRules {
-		have[fmt.Sprintf("uid %v %v", r["uid_start"], r["table"])] = true
-	}
-	dst := func(p netip.Prefix) string {
-		if p.IsSingleIP() {
-			return p.Addr().String() // ip prints a host route without its length
-		}
-		return p.String()
+		have[ruleKey(r)] = true
 	}
 	var missing []string
 	for _, u := range users {
 		routes = append(routes, u.Routes...)
-		if !have[fmt.Sprintf("uid %d %d", u.UID, u.Table)] {
+		if !have[u.Key()] {
 			missing = append(missing, fmt.Sprintf("rule for %s (table %d)", u.Workload, u.Table))
 		}
 	}
 	for _, r := range routes {
-		if !have[dst(r.Dst)+" "+table(r.Table)] {
+		if !have[r.Key()] {
 			m := "route " + r.Dst.String()
 			if r.Table != 0 {
-				m += " table " + table(r.Table)
+				m += " table " + strconv.Itoa(r.Table)
 			}
 			missing = append(missing, m)
 		}

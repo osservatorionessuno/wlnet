@@ -29,6 +29,7 @@ type fake struct {
 	mu          sync.Mutex // apply runs some commands concurrently
 	calls       []string
 	fail        []string
+	failWith    map[string]string // prefix: the error ip prints, like fail
 	out         map[string]string
 	seq         map[string][]string // outputs for successive calls, before out
 	netns, proc string
@@ -48,6 +49,16 @@ func (f *fake) kernel(c string) {
 		f.rules = nil
 	case c == "ip -6 route flush table all proto 47":
 		f.routes = nil
+	case strings.HasPrefix(c, "ip -6 route del "):
+		w := strings.Fields(c)
+		table := any(w[6])
+		if w[6] == "main" {
+			table = nil
+		}
+		delete(f.routes, fmt.Sprint(w[4], " ", table))
+	case strings.HasPrefix(c, "ip -6 rule del "):
+		w := strings.Fields(c) // ip -6 rule del pref P uidrange R lookup T protocol 47
+		delete(f.rules, w[9])
 	case strings.HasPrefix(c, "ip -force -6 -batch "):
 		b, err := os.ReadFile(strings.TrimPrefix(c, "ip -force -6 -batch "))
 		if err != nil {
@@ -111,6 +122,11 @@ func (f *fake) Run(name string, args ...string) (string, error) {
 	for _, p := range f.fail {
 		if strings.HasPrefix(c, p) {
 			return "", errors.New("failed: " + c)
+		}
+	}
+	for p, msg := range f.failWith {
+		if strings.HasPrefix(c, p) {
+			return "", errors.New(c + ": " + msg)
 		}
 	}
 	if q := f.seq[c]; len(q) > 0 {
@@ -269,13 +285,14 @@ func TestUpOrder(t *testing.T) {
 		"wg syncconf wlnwg "+a.Dir+"/wireguard.conf",
 		"wg set wlnwg private-key "+a.Dir+"/wireguard.key",
 		"ip -6 addr replace fdca:cf60:e073:1::1/128 dev wln0 nodad",
-		"ip -6 rule flush protocol 47",
-		"ip -6 route flush table all proto 47",
+		routesCmd,
 		"ip -force -6 -batch "+a.Dir+"/routes.batch",
 		"ip -force -6 -batch "+a.StateDir+"/tables/4700.batch",
 	)
 	// n1 has no namespaces: no forwarding needed, nothing created.
 	run.lacks(t, "ip netns add")
+	// Routes and rules are replaced, never flushed: no gap for traffic.
+	run.lacks(t, "ip -6 rule flush", "ip -6 route flush")
 }
 
 func TestFilterAlwaysReloadedWithCounters(t *testing.T) {
@@ -416,7 +433,7 @@ func TestForeignUserTable(t *testing.T) {
 		t.Fatal("the lab plan has no per-user rules on n1")
 	}
 	table := fmt.Sprint(p.UserRules[0].Table)
-	run.out["ip -6 route show table "+table] = "default via fe80::99 dev eth9 proto static\n"
+	run.out["ip -N -6 -j route show table "+table] = `[{"dst": "default", "gateway": "fe80::99", "dev": "eth9", "protocol": "static"}]`
 	err := a.Up(p)
 	if err == nil || !strings.Contains(err.Error(), "workload web: routing table "+table) ||
 		!strings.Contains(err.Error(), "refuse them") {
@@ -1263,7 +1280,7 @@ func TestWithdrawnMark(t *testing.T) {
 	if !Exists(mark) {
 		t.Fatal("mark gone after an apply that did not load the filter")
 	}
-	run.fail = []string{"ip -6 route flush"}
+	run.fail = []string{routesCmd}
 	_ = a.Up(p)
 	run.fail = nil
 	if Exists(mark) {
@@ -1533,7 +1550,7 @@ func TestRoutingRecordedOnFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	run.deleteRoute()
-	run.fail = []string{"ip -6 rule flush"}
+	run.fail = []string{routesCmd}
 	if err := a.Up(p); err == nil {
 		t.Fatal("apply up did not fail")
 	}
@@ -1732,11 +1749,13 @@ func TestRoutingVerified(t *testing.T) {
 	// what apply left and never repaired, so the apply is incomplete
 	// instead, and retried.
 	a, p, run, _ := setup(t, "n1", nil) // n1: per-user rules too
-	deleted := false
+	// The first read is before placing, the second records what apply left.
+	reads := 0
 	run.hook = func(c string) {
-		if c == routesCmd && !deleted {
-			run.deleteRoute()
-			deleted = true
+		if c == routesCmd {
+			if reads++; reads == 2 {
+				run.deleteRoute()
+			}
 		}
 	}
 	err := a.Up(p)
@@ -1752,11 +1771,14 @@ func TestRoutingVerified(t *testing.T) {
 		t.Errorf("retry: %v", err)
 	}
 	// Rules are verified too.
+	reads = 0
 	run.hook = func(c string) {
 		if c == routesCmd {
-			run.mu.Lock()
-			run.rules = nil
-			run.mu.Unlock()
+			if reads++; reads == 2 {
+				run.mu.Lock()
+				run.rules = nil
+				run.mu.Unlock()
+			}
 		}
 	}
 	err = a.Up(p)
@@ -1851,6 +1873,153 @@ func TestKeeperWakeThrottle(t *testing.T) {
 	}
 	if k.wait != maxGap {
 		t.Errorf("backoff %v after the flapping, want grown to %v", k.wait, maxGap)
+	}
+}
+
+func TestRoutingSynced(t *testing.T) {
+	// A re-apply replaces routes in place, adds only missing rules, and
+	// deletes only what the plan no longer has.
+	a, p, run, _ := setup(t, "n1", nil) // n1: per-user rules too
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.mu.Lock()
+	run.routes["fdca:cf60:e073:9::/64 <nil>"] = map[string]any{"dst": "fdca:cf60:e073:9::/64", "dev": "wlnwg", "protocol": "47"}
+	run.rules["4799"] = map[string]any{"priority": 4799, "src": "all", "uid_start": 1099, "uid_end": 1099,
+		"table": "4799", "protocol": "47"}
+	run.mu.Unlock()
+	run.calls = nil
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.has(t, "ip -6 route del fdca:cf60:e073:9::/64 table main proto 47",
+		"ip -6 rule del pref 4799 uidrange 1099-1099 lookup 4799 protocol 47")
+	run.ordered(t, "ip -6 rule del pref 4799", "ip -6 route del fdca:cf60:e073:9::/64")
+	run.mu.Lock()
+	_, rule := run.rules["4799"]
+	_, route := run.routes["fdca:cf60:e073:9::/64 <nil>"]
+	run.mu.Unlock()
+	if rule || route {
+		t.Errorf("stale rule left %v, stale route left %v", rule, route)
+	}
+	run.lacks(t, "ip -6 rule flush", "ip -6 route flush", "ip -6 route del fdca:cf60:e073::/48")
+	// Deleted after the batches put the planned ones in place.
+	run.ordered(t, "ip -force -6 -batch "+a.Dir+"/routes.batch", "ip -6 route del fdca:cf60:e073:9::/64")
+	b, err := os.ReadFile(filepath.Join(a.StateDir, "tables", fmt.Sprint(p.UserRules[0].Table)+".batch"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "rule add") {
+		t.Errorf("an existing rule added again:\n%s", b)
+	}
+	if a.routingDrifted() {
+		t.Error("the synced routing reads as drift")
+	}
+}
+
+func TestRoutingFailedTableKeepsRule(t *testing.T) {
+	// A route line that fails in a user's table (a next hop not reachable
+	// yet) must not cost that user its rule, which the batch no longer adds.
+	a, p, run, _ := setup(t, "n1", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	u := p.UserRules[0]
+	run.fail = []string{"ip -force -6 -batch " + filepath.Join(a.StateDir, "tables", fmt.Sprint(u.Table)+".batch")}
+	run.calls = nil
+	if err := a.Up(p); err == nil {
+		t.Fatal("want the failed batch reported")
+	}
+	run.lacks(t, fmt.Sprintf("ip -6 rule del pref %d", u.Table), "ip -6 route del")
+}
+
+func TestRoutingForeignTable(t *testing.T) {
+	// A table holding only wlnet's own routes is wlnet's; once another tool
+	// adds routes to it, wlnet's rule and routes there go.
+	a, p, run, _ := setup(t, "n1", nil)
+	u := p.UserRules[0]
+	table := fmt.Sprint(u.Table)
+	run.out["ip -N -6 -j route show table "+table] = `[{"dst": "fdca:cf60:e073::/48", "dev": "wlnwg", "protocol": "47"}]`
+	if err := a.Up(p); err != nil {
+		t.Fatalf("own routes taken for another tool's: %v", err)
+	}
+	run.out["ip -N -6 -j route show table "+table] = `[{"dst": "default", "dev": "eth9", "protocol": "static"}]`
+	run.calls = nil
+	_ = a.Up(p)
+	dst, _, _ := strings.Cut(u.Routes[0].Key(), " ")
+	run.has(t, fmt.Sprintf("ip -6 rule del pref %d", u.Table), "ip -6 route del "+dst+" table "+table)
+}
+
+func TestRoutingTablesUnwritable(t *testing.T) {
+	// A per-user batch that cannot be written does not cost any user its
+	// rule: what is wanted is known before anything is written.
+	a, p, run, _ := setup(t, "n1", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(a.StateDir, "tables")
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, dir, "not a directory")
+	run.calls = nil
+	if err := a.Up(p); err == nil {
+		t.Fatal("want the unwritable tables reported")
+	}
+	run.lacks(t, "ip -6 rule del", "ip -6 route del")
+}
+
+func TestRoutingUnwiredPruned(t *testing.T) {
+	// The routes of a namespace no longer wired (its holder stopped) go.
+	a, p, run, _ := setup(t, "n2", nil)
+	inspect := "docker inspect -f {{.State.Pid}} wln-db-ns"
+	run.out[inspect] = "4242\n"
+	writeFile(t, filepath.Join(a.Proc, "4242/ns/net"), "")
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	var db plan.Route
+	for _, r := range p.Routes {
+		if r.Dev == "wlnv2c2b843e" {
+			db = r
+		}
+	}
+	if !db.Dst.IsValid() {
+		t.Fatal("no route over db's veth in the plan")
+	}
+	delete(run.out, inspect)
+	run.fail = append(run.fail, "docker inspect")
+	run.calls = nil
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	dst, _, _ := strings.Cut(db.Key(), " ")
+	run.has(t, "ip -6 route del "+dst+" table main proto 47")
+}
+
+func TestRoutingPruneNotices(t *testing.T) {
+	// A stale rule that cannot be deleted is reported, unless it was gone.
+	a, p, run, log := setup(t, "n1", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	stale := func() {
+		run.mu.Lock()
+		run.rules["4799"] = map[string]any{"priority": 4799, "src": "all", "uid_start": 1099, "uid_end": 1099,
+			"table": "4799", "protocol": "47"}
+		run.mu.Unlock()
+	}
+	stale()
+	run.failWith = map[string]string{"ip -6 rule del": "RTNETLINK answers: No such file or directory"}
+	_ = a.Up(p)
+	if strings.Contains(log.String(), "no longer has stays") {
+		t.Errorf("a rule already gone reported: %q", log.String())
+	}
+	stale()
+	run.failWith = map[string]string{"ip -6 rule del": "RTNETLINK answers: Operation not permitted"}
+	_ = a.Up(p)
+	if !strings.Contains(log.String(), "a route or rule the plan no longer has stays") {
+		t.Errorf("a rule that could not be deleted not reported: %q", log.String())
 	}
 }
 
