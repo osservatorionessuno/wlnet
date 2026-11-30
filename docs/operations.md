@@ -14,8 +14,9 @@ reload reports the failure.
 
 **`wlnet-watch.service`** runs `wlnet watch`, which re-applies when:
 
-- the table `inet wlnet` is gone or differs from what apply loaded,
-  for example after a stock `nftables.service` restart flushed it;
+- the tables `inet wlnet` and `netdev wlnet` are gone or differ from
+  what apply loaded, for example after a stock `nftables.service`
+  restart flushed them;
 - the overlay's routes or routing rules are gone or changed, for
   example after a network manager deleted them;
 - an adopted Docker holder starts, so its new namespace is wired and,
@@ -54,7 +55,7 @@ an existing WireGuard mesh and the deploy order, see
 
 `wlnet check` changes nothing. It prints one line per finding, `ok`,
 `note` or `WARN`, and exits 1 on any `WARN`. It looks at the firewall
-table and its set elements, a ping to every peer, IPv6 forwarding,
+tables and their set elements, a ping to every peer, IPv6 forwarding,
 every namespace and Docker holder, rootless users' Podman user
 namespaces and lingering, the names in hosts files, whether each
 declared port is served on IPv6 by the right user, systemd-networkd's
@@ -65,12 +66,14 @@ through cannot be read from them (see
 
 ## What to watch
 
-Counters in `nft list counters table inet wlnet` survive a re-apply but
-start from zero after a restart, so read them as deltas.
+Counters in `nft list counters table inet wlnet` and
+`table netdev wlnet` survive a re-apply but start from zero after a
+restart, so read them as deltas.
 
 | counter | counts | normally |
 |---|---|---|
 | `spoof_drops` | packets from a workload or the host with a source not its own | 0 |
+| `egress_drops` | frames leaving with an overlay source their sender does not own, such as a packet socket's | 0 |
 | `outside_drops` | packets from a workload's interface to anything but the overlay | 0 |
 | `rpf_drops` | overlay sources arriving where their replies would not leave | 0 |
 | `entry_drops` | packets for overlay addresses arriving where the overlay does not enter | 0, or underlay noise |

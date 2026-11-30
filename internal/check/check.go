@@ -86,7 +86,7 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 func (c *checker) applied() {
 	if c.a.Withdrawn() {
 		c.warn("withdrawn: wlnet watch took the overlay off this node rather than leave it without its filter: "+
-			"something kept undoing table inet %s, or the plan does not load (its journal says which); "+
+			"something kept undoing tables inet and netdev %s, or the plan does not load (its journal says which); "+
 			"it is put back when that clears", plan.Table)
 	}
 	if why := c.a.Failed(); why != "" {
@@ -108,7 +108,7 @@ func (c *checker) ruleset() {
 	case err != nil:
 		c.warn("ruleset: loaded, but not by wlnet apply up (no record): run it")
 	case got != want:
-		c.warn("ruleset: the table differs from what apply loaded (rules or set elements changed): run wlnet apply up")
+		c.warn("ruleset: the tables differ from what apply loaded (rules, set elements or devices changed): run wlnet apply up")
 	default:
 		c.ok("ruleset: as loaded by apply (rules and set elements)")
 	}

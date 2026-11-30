@@ -75,6 +75,7 @@ func nftables(p *plan.Plan) *strings.Builder {
 #   spoof: a workload's addresses leave the node only from that workload
 #          (its uid, or its veth). Same-node traffic (oif lo) is exempt: there
 #          the socket owner is the identity, not the address.
+#   egress (table netdev): the same, where packet sockets' frames pass too.
 
 table inet wlnet {}
 delete table inet wlnet
@@ -243,7 +244,38 @@ table inet wlnet {
 `, id.OverlayPrefix, pol.Mode, verdict)
 	}
 	b.WriteString("}\n")
+	egress(&b, id, p.NodeAddress)
 	return &b
+}
+
+func egress(b *strings.Builder, id plan.Identity, node netip.Addr) {
+	var owners []element
+	for _, s := range id.UserSpoof {
+		owners = append(owners, element{fmt.Sprintf("%s . %d", s.Addr, s.UID), s.Workload})
+	}
+	fmt.Fprintf(b, `
+table netdev %[1]s {}
+delete table netdev %[1]s
+
+table netdev %[1]s {
+	counter egress_drops {}
+`, plan.Table)
+	setBlock(b, "addr_owner", "typeof ip6 saddr . meta skuid", owners)
+	fmt.Fprintf(b, `
+	# A packet with a socket leaves with an overlay source only if it is the
+	# node's, or a process workload's sent by its uid.
+	chain egress {
+		type filter hook egress devices = { %[1]q } priority filter; policy accept;
+		meta protocol ip6 ip6 saddr %[2]s meta skuid 0-4294967295 jump owner
+	}
+
+	chain owner {
+		ip6 saddr %[3]s return
+		ip6 saddr . meta skuid @addr_owner return
+		counter name "egress_drops" drop
+	}
+}
+`, id.TransportLink, id.OverlayPrefix, node)
 }
 
 // element is a set element and the workload it belongs to, rendered as

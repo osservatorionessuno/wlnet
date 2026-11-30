@@ -88,6 +88,7 @@ machine's `/64` plus a hash of its name.
 | `wlnv<hex>` and `wln0` | attachment | a `netns` workload's veth pair, host end and namespace end |
 | rules, route protocol 47 | attachment | per-user routing that gives `process` workloads their source address |
 | `table inet wlnet` | identity, policy | source and entry checks, then the flow checks |
+| `table netdev wlnet` | identity | the owner check at egress on the transport |
 | `table inet wlnet_ns` | identity | inside each namespace: its address accepted only through `wln0` |
 
 Everything wlnet owns is named `wln…`, tagged with route protocol 47, or
@@ -233,6 +234,16 @@ the workload's overlay address that never crosses the host. So `apply`
 loads a small table inside every namespace it wires, accepting the
 workload's address only through `wln0` and `lo`.
 
+A packet socket hands a frame straight to a device, past every IP hook.
+A second table checks at netdev egress, on the transport, that a packet
+with a socket leaves with an overlay source its uid owns; forwarded
+packets carry none, and entry has checked them.
+
+Before Linux 6.17 wlnet treats the chain as needing its device: apply
+creates wlnet's WireGuard link first; with the transport missing it
+loads the chain unhooked and fails, and the watcher re-applies when the
+link is back.
+
 Bindings live in concatenated nftables sets, so each check is one rule
 whatever the number of workloads. The identity layer has no log mode,
 because policy would mean nothing without it. What it does and does not
@@ -260,11 +271,12 @@ every time, carrying counters over, because a flushed chain keeps the
 table but loses its rules. It records a digest of the table, set elements
 included, so drift is visible.
 
-The identity filter is loaded before links, namespaces, addresses and
-routes, so no overlay address exists without it. If the table in force is
-gone and a reload fails, `apply` withdraws the overlay addresses and
-routes rather than leave them unprotected. systemd-networkd cannot
-express that ordering, which is one reason for a separate applier.
+The identity filter is loaded before the links are configured and before
+namespaces, addresses and routes, so no overlay address exists without
+it. If the table in force is gone and a reload fails, `apply` withdraws
+the overlay addresses and routes rather than leave them unprotected.
+systemd-networkd cannot express that ordering, which is one reason for a
+separate applier.
 
 Re-applying leaves running workloads alone: addresses, routes and rules
 are synced rather than flushed, and WireGuard peers are updated with

@@ -170,14 +170,15 @@ type observation struct {
 	up         bool   // an apply up ran and no apply down since
 	withdrawn  bool   // the withdrawal mark exists (see withdrawnFile)
 	incomplete string // why the last apply up was incomplete, or ""
-	drifted    bool   // onTable: the table differs from what apply loaded
+	drifted    bool   // onTable: the tables differ from what apply loaded
 	adopted    bool   // onStart: the plan adopts the container
 	namespaces bool   // onTick: apply up would change a planned namespace (see Stand)
 	// onRouting, and onTick when a backed-off routing repair is due.
 	routing bool
 	// onLink: usability of each link the overlay routes over (see
 	// carriers); nil if unreadable.
-	carriers map[string]bool
+	carriers  map[string]bool
+	transport string // onLink
 }
 
 type action int
@@ -271,10 +272,10 @@ func (k *keeper) decide(now time.Time, tr trigger, o observation) (action, strin
 		}
 		if at, times := k.table.undone(now); !at.IsZero() {
 			k.until = at
-			return doWithdraw, "table inet " + plan.Table + " undone " + times +
+			return doWithdraw, "tables inet and netdev " + plan.Table + " undone " + times +
 				": overlay withdrawn, re-applying in " + at.Sub(now).Round(time.Second).String()
 		}
-		return doApply, "table inet " + plan.Table + " is not what apply loaded (deleted, flushed or edited): re-applying"
+		return doApply, "tables inet and netdev " + plan.Table + " are not what apply loaded (deleted, flushed or edited): re-applying"
 	case onStart:
 		if o.adopted {
 			return doApply, ""
@@ -313,13 +314,15 @@ func (k *keeper) decide(now time.Time, tr trigger, o observation) (action, strin
 		}
 		before := k.carriers
 		k.carriers = o.carriers
+		unhooked := strings.Contains(o.incomplete, notHooked) && o.carriers[o.transport] && !before[o.transport]
 		if before != nil && usableAgain(before, o.carriers) && failure(o.incomplete) &&
-			(k.woke.IsZero() || now.Sub(k.woke) >= max(k.wait, minGap)) {
+			(unhooked || k.woke.IsZero() || now.Sub(k.woke) >= max(k.wait, minGap)) {
 			// A failed apply most likely waited for this link, so retry now
 			// rather than at the end of a backoff grown during the outage.
 			// Only retryAt moves, not wait, and a flapping link wakes it at
 			// most once per backoff period, so a failure only an operator can
-			// clear keeps backing off.
+			// clear keeps backing off; except an unhooked owner check, retried
+			// each time its transport is back.
 			k.retryAt, k.woke = now, now
 			return doApply, "a link the overlay routes over is back: retrying now"
 		}
@@ -410,6 +413,11 @@ func (a *Applier) keep(ctx context.Context, k *keeper, s signals) {
 			}
 		}
 		a.step(k, tr, name)
+		if tr == onLink {
+			// On older kernels a deleted device takes its egress chain with
+			// it, with no nftables event.
+			a.step(k, onTable, "")
+		}
 		timer.Reset(k.next(k.now()))
 	}
 }
@@ -426,6 +434,9 @@ func (a *Applier) step(k *keeper, tr trigger, container string) {
 	if tr == onLink {
 		// Read even when withdrawn or down, to keep the baseline current.
 		o.carriers = a.carriers()
+		if p, err := a.Load(); err == nil {
+			o.transport = p.Identity.TransportLink
+		}
 	}
 	if o.up && !o.withdrawn {
 		switch tr {

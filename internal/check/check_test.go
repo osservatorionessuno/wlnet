@@ -56,7 +56,8 @@ func setup(t *testing.T, node string) (*apply.Applier, *fake) {
 	}
 	write(filepath.Join(root, "proc/sys/net/ipv6/conf/all/forwarding"), "1\n")
 	run := &fake{out: map[string]string{
-		"nft -j list table inet wlnet": `{"nftables": [{"table": {}}, {"set": {"name": "flows", "elem": ["a"]}}, {"rule": {}}]}`,
+		"nft -j list table inet wlnet":   `{"nftables": [{"table": {}}, {"set": {"name": "flows", "elem": ["a"]}}, {"rule": {}}]}`,
+		"nft -j list table netdev wlnet": `{"nftables": [{"table": {}}, {"chain": {"name": "egress", "hook": "egress", "dev": ["wlnwg", "wlnv*"]}}]}`,
 		"nft -j list ruleset": `{"nftables": [{"metainfo": {}},
 		{"chain": {"family": "inet", "table": "wlnet", "name": "entry", "type": "filter", "hook": "prerouting", "policy": "accept"}},
 		{"rule": {"family": "inet", "table": "wlnet", "chain": "entry", "expr": [{"drop": null}]}}]}`},
@@ -150,7 +151,7 @@ func TestTamperedTable(t *testing.T) {
 	} {
 		a, run := setup(t, "n1")
 		run.out["nft -j list table inet wlnet"] = table
-		has(t, findings(t, a), "WARN  ruleset: the table differs from what apply loaded")
+		has(t, findings(t, a), "WARN  ruleset: the tables differ from what apply loaded")
 	}
 }
 

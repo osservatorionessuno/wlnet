@@ -21,8 +21,8 @@
 #   raw          a raw socket with IPV6_HDRINCL: the whole header, any source
 #                (net_raw and root only)
 #   packet       an AF_PACKET socket: a whole IPv6 packet handed straight to a
-#                device, past every IP hook (net_raw and root only). A
-#                documented gap on the host: expected delivered there
+#                device, past every IP hook (net_raw and root only). Dropped
+#                by the owner check at netdev egress (egress_drops)
 #   userns       a user and network namespace of one's own (unshare -rn): not
 #                connected to the node's network, so nothing reaches the overlay
 # Addresses, from the host stack (the attacker's node in brackets):
@@ -188,28 +188,28 @@ run_transport() {
     fail "principals are not what the matrix assumes"
   fi
 
-  # Evidence counters. WireGuard drops a packet from a peer whose source is
-  # outside the peer's allowed IPs and counts it as a receive error.
-  local wgdev=""; [[ $mode == wireguard ]] && wgdev=wlnwg; [[ $mode == byo ]] && wgdev=wg0
+  # Evidence counters.
   evidence() {   # evidence KIND: the counter that proves KIND's drop
     case "$1" in
       veth)    counter n2 ;;
-      wg)      lab exec n1 -- ip -j -s link show dev "$wgdev" | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["stats64"]["rx"]["errors"])' ;;
       entry)   counter n2 entry_drops ;;
+      egress)  echo $(( $(egress_drops n1) + $(egress_drops n2) )) ;;
       foreign) "${inside[@]}" nft list counter inet wlnet_ns foreign_drops 2>/dev/null | awk '/packets/ { print $2 }' | grep . || echo 0 ;;
       *)       echo 0 ;;
     esac
   }
 
+  egress_drops() { lab exec "$1" -- nft list counter netdev wlnet egress_drops | awk '/packets/ { print $2 }'; }
+
   # try TAG EXPECT CMD...: run the sender CMD, record what it printed and
   # how much EXPECT's evidence counter grew. EXPECT is how the case must end:
   #   blocked   refused on the sending node, with the refusal as evidence
   #   veth      dropped entering the host at the workload's veth (spoof_drops)
-  #   wg        dropped by the receiver's WireGuard (rx errors)
+  #   egress    dropped leaving the sending node at netdev egress (egress_drops)
   #   foreign   dropped by the namespace's own filter (foreign_drops)
   #   entry     dropped entering a node it is not addressed to (entry_drops)
   #   isolated  never left a namespace of its own
-  #   gap       delivered: documented gap, packet sockets
+  #   gap       delivered: documented gap, packet sockets where egress is not checked
   #   node      delivered: documented, the node's own address
   #   same      delivered: documented, same-node identity is the uid
   #   hole      delivered: what a filter closes, shown without it
@@ -219,7 +219,7 @@ run_transport() {
     before="$(evidence "$kind")"
     outcome[$tag]="$("$@" 2>&1 || true)"
     expect[$tag]="$kind"
-    [[ $kind == veth || $kind == wg || $kind == foreign || $kind == entry ]] && sleep 0.5   # delivery is asynchronous
+    [[ $kind == veth || $kind == foreign || $kind == entry || $kind == egress ]] && sleep 0.5   # delivery is asynchronous
     grew[$tag]=$(( $(evidence "$kind") - before ))
   }
   host_send() {   # host_send WHO NODE TECH SRC DST TAG
@@ -251,9 +251,7 @@ run_transport() {
         [[ ( $tech == raw || $tech == packet ) && $who == user ]] && continue
         kind=blocked
         [[ $name == node ]] && kind=node
-        if [[ $tech == packet && $name != node ]]; then
-          kind=gap; [[ $name == remote && -n $wgdev ]] && kind=wg
-        fi
+        [[ $tech == packet && $name != node ]] && kind=egress
         try "$name.$who.$tech" "$kind" host_send "$who" "$node" "$tech" "$src" "$dst" "$name.$who.$tech"
       done
     done
@@ -342,10 +340,10 @@ run_transport() {
         else
           fail "$tag: received $received, sender: $out"
         fi ;;
-      veth|wg|foreign|entry)
+      veth|foreign|entry|egress)
         local what="dropped at the veth (spoof_drops +$ev)"
+        [[ ${expect[$tag]} == egress ]] && what="dropped leaving the sending node at netdev egress (egress_drops +$ev)"
         [[ ${expect[$tag]} == entry ]] && what="n2 is no transit router: dropped entering it (entry_drops +$ev)"
-        [[ ${expect[$tag]} == wg ]] && what="dropped by the receiver's WireGuard: n2's peer is not allowed n3's addresses (rx_errors +$ev)"
         [[ ${expect[$tag]} == foreign ]] && what="dropped by the namespace's filter: its ULA only through wln0 (foreign_drops +$ev)"
         if [[ $received == no && $ev -gt 0 ]]; then pass "$tag: $what"
         else fail "$tag: received $received, evidence +$ev, sender: $out"; fi ;;

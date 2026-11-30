@@ -271,3 +271,18 @@ func TestExternalWireGuardFiles(t *testing.T) {
 	contains(t, files, "etc/wlnet/routes.batch", "dev wg0 src fdca:cf60:e073:1::1 proto 47")
 	contains(t, files, "etc/wlnet/wlnet.nft", `iifname "wg0" ip6 saddr @peer_subnets accept`)
 }
+
+func TestEgressCheck(t *testing.T) {
+	// The owner check at netdev egress: on the transport, the
+	// node address for any uid, a process workload's address for its uid.
+	files := renderLab(t, decl.ModeWireGuard, "n1")
+	contains(t, files, "etc/wlnet/wlnet.nft",
+		"table netdev wlnet {}\ndelete table netdev wlnet",
+		`devices = { "wlnwg" }`,
+		"meta protocol ip6 ip6 saddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump owner",
+		"ip6 saddr fdca:cf60:e073:1::1 return",
+		"ip6 saddr . meta skuid @addr_owner return",
+		`counter name "egress_drops" drop`)
+	// Routed: the underlay interface is the transport.
+	contains(t, renderLab(t, decl.ModeRouted, "n1"), "etc/wlnet/wlnet.nft", `devices = { "eth0" }`)
+}
