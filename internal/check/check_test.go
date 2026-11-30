@@ -417,3 +417,55 @@ func TestHolderNames(t *testing.T) {
 func namesBlock(p *plan.Plan) string {
 	return apply.HostsBegin + "\n" + plan.HostsLines(p.Names) + apply.HostsEnd + "\n"
 }
+
+func TestEgressVeths(t *testing.T) {
+	a, run := setup(t, "n2")
+	p, err := a.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hooks := "nft list hooks netdev device " + p.Namespaces[0].Link
+	run.out[hooks] = "family netdev {\n\thook egress device " + p.Namespaces[0].Link +
+		" {\n\t\t 0000000000 chain netdev wlnet egress [nf_tables]\n\t}\n}\n"
+	has(t, findings(t, a), "ok    egress: owner check on the transport and the workload veths")
+	// The pattern listed but attached nowhere: an nft that passed it as a name.
+	run.out[hooks] = ""
+	has(t, findings(t, a), "WARN  egress: the chain names the workload veths by pattern, but "+p.Namespaces[0].Link+" has no egress hook")
+	// Before 6.17 the chain covers the transport, and each veth has a table.
+	run.out["nft -j list table netdev wlnet"] = `{"nftables": [{"table": {}}, {"chain": {"name": "egress", "hook": "egress", "dev": "wlnwg"}}]}`
+	chains := func(links ...string) string {
+		var c []string
+		for _, l := range links {
+			c = append(c, `{"chain": {"table": "`+l+`", "name": "egress", "hook": "egress", "dev": "`+l+`"}}`)
+		}
+		return `{"nftables": [` + strings.Join(c, ", ") + `]}`
+	}
+	var all []string
+	for _, n := range p.Namespaces {
+		all = append(all, n.Link)
+	}
+	run.out["nft -j list chains netdev"] = chains(all...)
+	has(t, findings(t, a), "ok    egress: owner check on the transport and the workload veths (a table per veth)")
+	run.out["nft -j list chains netdev"] = chains(all[1:]...)
+	has(t, findings(t, a), "WARN  egress: no owner check on "+all[0]+" (a table per veth")
+	// A veth that is not there is not reported.
+	run.fail = append(run.fail, "ip link show dev "+all[0])
+	if strings.Contains(findings(t, a), "no owner check") {
+		t.Error("a veth that does not exist must not be reported")
+	}
+	for _, l := range all[1:] {
+		run.fail = append(run.fail, "ip link show dev "+l)
+	}
+	has(t, findings(t, a), "(a table per veth; none is up to confirm it)")
+	// n1 has no namespaced workloads: nothing to say.
+	a1, run1 := setup(t, "n1")
+	if strings.Contains(findings(t, a1), "egress:") {
+		t.Error("no veths, no egress finding")
+	}
+	// Loaded unhooked while the transport is missing, before Linux 6.17.
+	run1.out["nft -j list table netdev wlnet"] = `{"nftables": [{"table": {}}, {"chain": {"name": "egress"}}]}`
+	has(t, findings(t, a1), "WARN  egress: the owner check is not hooked: the transport was missing when apply loaded it")
+	// Gone with its device, before Linux 6.17, and not yet put back.
+	run1.out["nft -j list table netdev wlnet"] = `{"nftables": [{"table": {}}]}`
+	has(t, findings(t, a1), "WARN  egress: the owner check is gone")
+}

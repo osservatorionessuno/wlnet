@@ -71,6 +71,7 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 	if len(p.Namespaces) > 0 {
 		c.forwarding()
 	}
+	c.egress(len(p.Namespaces) > 0)
 	c.holders()
 	c.names()
 	c.joinShared()
@@ -78,6 +79,96 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 	c.networkd()
 	c.firewalls()
 	return c.findings
+}
+
+// egress checks the hook and the veths it covers. A pattern is confirmed
+// attached: an nft without device patterns takes it as a plain name.
+func (c *checker) egress(veths bool) {
+	out, err := c.a.Run.Run("nft", "-j", "list", "table", "netdev", plan.Table)
+	if err != nil {
+		return // ruleset reports the missing table
+	}
+	var doc struct {
+		Nftables []struct {
+			Chain *struct {
+				Name string `json:"name"`
+				Hook string `json:"hook"`
+				Dev  any    `json:"dev"` // a name, or a list of names
+			} `json:"chain"`
+		} `json:"nftables"`
+	}
+	if json.Unmarshal([]byte(out), &doc) != nil {
+		return
+	}
+	for _, e := range doc.Nftables {
+		if e.Chain == nil || e.Chain.Name != "egress" {
+			continue
+		}
+		switch {
+		case e.Chain.Hook == "":
+			c.warn("egress: the owner check is not hooked: the transport was missing when apply loaded it, and " +
+				"before Linux 6.17 wlnet hooks no chain on a missing device; the watcher re-applies " +
+				"when it is back")
+			return
+		case !veths:
+			return
+		}
+		if strings.Contains(fmt.Sprint(e.Chain.Dev), plan.WorkloadLinkPattern) {
+			c.vethAttached()
+		} else {
+			c.vethTables()
+		}
+		return
+	}
+	c.warn("egress: the owner check is gone (no egress chain in table netdev %s): on older kernels it can go "+
+		"with the transport when that is deleted; the watcher re-applies, or run wlnet apply up once the "+
+		"transport is back", plan.Table)
+}
+
+func (c *checker) vethTables() {
+	hooked := c.a.VethEgressHooks()
+	var up, missing []string
+	for _, n := range c.p.Namespaces {
+		if _, err := c.a.Run.Run("ip", "link", "show", "dev", n.Link); err != nil {
+			continue
+		}
+		up = append(up, n.Link)
+		if !hooked[n.Link] {
+			missing = append(missing, n.Link)
+		}
+	}
+	if len(missing) > 0 {
+		c.warn("egress: no owner check on %s (a table per veth before Linux 6.17, missing or unhooked), so a "+
+			"process with CAP_NET_RAW can inject frames toward those workloads: run wlnet apply up",
+			strings.Join(missing, ", "))
+		return
+	}
+	if len(up) == 0 {
+		c.ok("egress: owner check on the transport and the workload veths (a table per veth; none is up to confirm it)")
+		return
+	}
+	c.ok("egress: owner check on the transport and the workload veths (a table per veth)")
+}
+
+func (c *checker) vethAttached() {
+	for _, n := range c.p.Namespaces {
+		if _, err := c.a.Run.Run("ip", "link", "show", "dev", n.Link); err != nil {
+			continue
+		}
+		out, err := c.a.Run.Run("nft", "list", "hooks", "netdev", "device", n.Link)
+		switch {
+		case err != nil:
+			c.note("egress: cannot list %s's hooks to confirm the owner check there: %v", n.Link, err)
+		case strings.Contains(out, "chain netdev "+plan.Table+" egress"):
+			c.ok("egress: owner check on the transport and the workload veths")
+		default:
+			c.warn("egress: the chain names the workload veths by pattern, but %s has no egress hook: this nft "+
+				"passes the pattern as a plain name (it needs nftables with device patterns), so a process with "+
+				"CAP_NET_RAW can inject frames toward this node's namespaced workloads", n.Link)
+		}
+		return
+	}
+	c.ok("egress: owner check on the transport and the workload veths (none is up to confirm it)")
 }
 
 // applied warns if the last apply up failed or the watcher withdrew the

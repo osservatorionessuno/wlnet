@@ -55,13 +55,13 @@ an existing WireGuard mesh and the deploy order, see
 
 `wlnet check` changes nothing. It prints one line per finding, `ok`,
 `note` or `WARN`, and exits 1 on any `WARN`. It looks at the firewall
-tables and their set elements, a ping to every peer, IPv6 forwarding,
-every namespace and Docker holder, rootless users' Podman user
-namespaces and lingering, the names in hosts files, whether each
-declared port is served on IPv6 by the right user, systemd-networkd's
-settings, a failed or withdrawn apply, and other firewalls. Other
-firewalls are a `note`, since whether their rules let overlay traffic
-through cannot be read from them (see
+tables and their set elements, the egress hook, a ping to every peer,
+IPv6 forwarding, every namespace and Docker holder, rootless users'
+Podman user namespaces and lingering, the names in hosts files, whether
+each declared port is served on IPv6 by the right user,
+systemd-networkd's settings, a failed or withdrawn apply, and other
+firewalls. Other firewalls are a `note`, since whether their rules let
+overlay traffic through cannot be read from them (see
 [adopting](adopting.md#firewalls-already-on-the-machines)).
 
 ## What to watch
