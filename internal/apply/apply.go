@@ -31,6 +31,7 @@ import (
 
 	"github.com/osservatorionessuno/wlnet/internal/decl"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
+	"github.com/osservatorionessuno/wlnet/internal/render"
 )
 
 // Runner runs a command and returns its standard output.
@@ -298,6 +299,7 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 	if err != nil {
 		return err
 	}
+	a.sweepVethEgress(false)
 	var addrs []string
 	for _, ad := range p.Addresses {
 		addrs = append(addrs, ad.Prefix.String())
@@ -541,6 +543,17 @@ func (a *Applier) requireJSON() error {
 // counterRE matches a named counter as rendered, without values.
 var counterRE = regexp.MustCompile(`(?m)^(\s*counter (\w+)) \{\}$`)
 
+func withCounters(ruleset string, counts map[string][2]uint64) string {
+	return counterRE.ReplaceAllStringFunc(ruleset, func(m string) string {
+		sub := counterRE.FindStringSubmatch(m)
+		c, ok := counts[sub[2]]
+		if !ok {
+			return m
+		}
+		return fmt.Sprintf("%s { packets %d bytes %d }", sub[1], c[0], c[1])
+	})
+}
+
 // loadFilter replaces the table atomically with nft -f every time, since a
 // table whose rules were flushed still exists. The counters' current values
 // are carried into the new ruleset. A digest of the loaded table is kept
@@ -550,15 +563,7 @@ func (a *Applier) loadFilter(unhooked bool) error {
 	if err != nil {
 		return err
 	}
-	counts := a.counters()
-	ruleset := counterRE.ReplaceAllStringFunc(string(b), func(m string) string {
-		sub := counterRE.FindStringSubmatch(m)
-		c, ok := counts[sub[2]]
-		if !ok {
-			return m
-		}
-		return fmt.Sprintf("%s { packets %d bytes %d }", sub[1], c[0], c[1])
-	})
+	ruleset := withCounters(string(b), a.counters(plan.Table, families...))
 	loaded := a.state(loadedFile)
 	load := func(ruleset string) error {
 		if err := os.WriteFile(loaded, []byte(ruleset), 0o644); err != nil {
@@ -566,6 +571,10 @@ func (a *Applier) loadFilter(unhooked bool) error {
 		}
 		_, err := a.Run.Run("nft", "-f", loaded)
 		return err
+	}
+	// No device patterns before Linux 6.17: the chain covers the transport only.
+	if _, old := a.kernelBefore(6, 17); old {
+		ruleset = strings.Replace(ruleset, render.VethPattern, "", 1)
 	}
 	if unhooked {
 		ruleset = egressHookRE.ReplaceAllString(ruleset, "")
@@ -703,11 +712,10 @@ func (a *Applier) withdraw(node string) {
 
 var families = []string{"inet", "netdev"}
 
-// counters returns the tables' named counters as packets and bytes.
-func (a *Applier) counters() map[string][2]uint64 {
+func (a *Applier) counters(table string, families ...string) map[string][2]uint64 {
 	counts := map[string][2]uint64{}
 	for _, family := range families {
-		out, err := a.Run.Run("nft", "-j", "list", "counters", "table", family, plan.Table)
+		out, err := a.Run.Run("nft", "-j", "list", "counters", "table", family, table)
 		if err != nil {
 			continue
 		}
@@ -738,22 +746,42 @@ func (a *Applier) counters() map[string][2]uint64 {
 func (a *Applier) Digest() (string, error) {
 	var tables []map[string]any
 	for _, family := range families {
-		out, err := a.Run.Run("nft", "-j", "list", "table", family, plan.Table)
-		if err != nil {
-			if family == "inet" {
-				return "", err
-			}
+		objs, err := a.tableObjs(family, plan.Table)
+		switch {
+		case err == nil:
+			tables = append(tables, objs...)
+		case family == "inet":
+			return "", err
+		default:
 			tables = append(tables, map[string]any{"missing": family})
-			continue
 		}
-		var doc struct {
-			Nftables []map[string]any `json:"nftables"`
-		}
-		if err := json.Unmarshal([]byte(out), &doc); err != nil {
-			return "", fmt.Errorf("nft -j list table %s: %w", family, err)
-		}
-		tables = append(tables, doc.Nftables...)
 	}
+	return digestOf(tables), nil
+}
+
+func (a *Applier) vethDigest(link string) (string, error) {
+	objs, err := a.tableObjs("netdev", link)
+	if err != nil {
+		return "", err
+	}
+	return digestOf(objs), nil
+}
+
+func (a *Applier) tableObjs(family, table string) ([]map[string]any, error) {
+	out, err := a.Run.Run("nft", "-j", "list", "table", family, table)
+	if err != nil {
+		return nil, err
+	}
+	var doc struct {
+		Nftables []map[string]any `json:"nftables"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		return nil, fmt.Errorf("nft -j list table %s %s: %w", family, table, err)
+	}
+	return doc.Nftables, nil
+}
+
+func digestOf(tables []map[string]any) string {
 	var objs []any
 	for _, o := range tables {
 		if _, meta := o["metainfo"]; meta {
@@ -770,7 +798,7 @@ func (a *Applier) Digest() (string, error) {
 		objs = append(objs, dropHandles(o))
 	}
 	sum := sha256.Sum256([]byte(canonical(objs)))
-	return hex.EncodeToString(sum[:]), nil
+	return hex.EncodeToString(sum[:])
 }
 
 // RoutingDigest hashes the overlay's routes and rules as the kernel holds
@@ -1373,6 +1401,9 @@ func (a *Applier) wire(p *plan.Plan, n plan.Namespace) error {
 			return err
 		}
 	}
+	if err := a.vethEgress(n.Link); err != nil {
+		return err
+	}
 	for _, s := range [][]string{
 		{"link", "set", n.Link, "mtu", mtu, "up"},
 		{"-6", "addr", "replace", "fe80::1/64", "dev", n.Link, "nodad"},
@@ -1427,6 +1458,120 @@ table inet %[1]s {
 	}
 }
 `, NamespaceTable, addr, plan.NamespaceLink)
+}
+
+func (a *Applier) vethEgress(link string) error {
+	if _, old := a.kernelBefore(6, 17); !old {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(a.Dir, render.VethEgressFile))
+	if err != nil {
+		return err
+	}
+	dir := a.state(filtersDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	f := filepath.Join(dir, link+".nft")
+	ruleset := withCounters(strings.ReplaceAll(string(b), render.VethName, link), a.counters(link, "netdev"))
+	if err := os.WriteFile(f, []byte(ruleset), 0o644); err != nil {
+		return err
+	}
+	if _, err := a.Run.Run("nft", "-f", f); err != nil {
+		return err
+	}
+	digest, err := a.vethDigest(link)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, link+".sha256"), []byte(digest), 0o644)
+}
+
+// VethEgressHooks returns the veths whose own egress table is hooked.
+func (a *Applier) VethEgressHooks() map[string]bool {
+	hooked := map[string]bool{}
+	out, err := a.Run.Run("nft", "-j", "list", "chains", "netdev")
+	if err != nil {
+		return hooked
+	}
+	var doc struct {
+		Nftables []struct {
+			Chain *struct {
+				Table string `json:"table"`
+				Name  string `json:"name"`
+				Hook  string `json:"hook"`
+				Dev   any    `json:"dev"` // a name, or a list of names
+			} `json:"chain"`
+		} `json:"nftables"`
+	}
+	if json.Unmarshal([]byte(out), &doc) != nil {
+		return hooked
+	}
+	for _, e := range doc.Nftables {
+		c := e.Chain
+		if c == nil || c.Name != "egress" || c.Hook == "" || !vethTableRE.MatchString(c.Table) {
+			continue
+		}
+		switch dev := c.Dev.(type) {
+		case string:
+			hooked[c.Table] = dev == c.Table
+		case []any:
+			hooked[c.Table] = slices.Contains(dev, any(c.Table))
+		case nil:
+			hooked[c.Table] = true // nft before 1.1 lists no devices in JSON
+		}
+	}
+	return hooked
+}
+
+func (a *Applier) links() map[string]bool {
+	names := map[string]bool{}
+	out, err := a.Run.Run("ip", "-j", "link", "show")
+	if err != nil {
+		return names
+	}
+	var links []struct {
+		Name string `json:"ifname"`
+	}
+	if json.Unmarshal([]byte(orEmpty(out)), &links) == nil {
+		for _, l := range links {
+			names[l.Name] = true
+		}
+	}
+	return names
+}
+
+var vethTableRE = regexp.MustCompile(`^` + plan.WorkloadLinkPrefix + `[0-9a-f]{8}$`)
+
+// sweepVethEgress deletes the veth tables no longer needed.
+func (a *Applier) sweepVethEgress(all bool) {
+	out, err := a.Run.Run("nft", "-j", "list", "tables", "netdev")
+	if err != nil {
+		return
+	}
+	var doc struct {
+		Nftables []struct {
+			Table *struct {
+				Name string `json:"name"`
+			} `json:"table"`
+		} `json:"nftables"`
+	}
+	if json.Unmarshal([]byte(out), &doc) != nil {
+		return
+	}
+	_, old := a.kernelBefore(6, 17)
+	for _, e := range doc.Nftables {
+		if e.Table == nil || !vethTableRE.MatchString(e.Table.Name) {
+			continue
+		}
+		link := e.Table.Name
+		if all || !old || a.ip("link", "show", link) != nil {
+			_, _ = a.Run.Run("nft", "delete", "table", "netdev", link)
+			for _, ext := range []string{".nft", ".sha256"} {
+				_ = os.Remove(filepath.Join(a.state(filtersDir), link+ext))
+			}
+		}
+	}
 }
 
 // NamespaceTable is the table apply keeps inside each wired namespace.
@@ -1646,6 +1791,7 @@ func (a *Applier) Down(node string) error {
 	for _, family := range families {
 		_, _ = a.Run.Run("nft", "delete", "table", family, plan.Table)
 	}
+	a.sweepVethEgress(true)
 	// The hosts names stay, for whatever starts before the next apply up.
 	for _, f := range []string{loadedFile, rulesetDigest, routingDigest, nodeFile, incompleteFile, withdrawnFile,
 		tablesDir, filtersDir} {

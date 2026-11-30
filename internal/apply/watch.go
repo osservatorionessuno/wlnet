@@ -272,10 +272,10 @@ func (k *keeper) decide(now time.Time, tr trigger, o observation) (action, strin
 		}
 		if at, times := k.table.undone(now); !at.IsZero() {
 			k.until = at
-			return doWithdraw, "tables inet and netdev " + plan.Table + " undone " + times +
+			return doWithdraw, "wlnet's tables undone " + times +
 				": overlay withdrawn, re-applying in " + at.Sub(now).Round(time.Second).String()
 		}
-		return doApply, "tables inet and netdev " + plan.Table + " are not what apply loaded (deleted, flushed or edited): re-applying"
+		return doApply, "wlnet's tables are not what apply loaded (deleted, flushed or edited): re-applying"
 	case onStart:
 		if o.adopted {
 			return doApply, ""
@@ -286,7 +286,7 @@ func (k *keeper) decide(now time.Time, tr trigger, o observation) (action, strin
 				return doApply, ""
 			}
 		} else if o.namespaces {
-			return doApply, "a namespace is not as planned (gone, not in its owner's user namespace, unpublished, or able to stop waiting): re-applying"
+			return doApply, "a namespace is not as planned (gone, not in its owner's user namespace, unpublished, able to stop waiting, or its veth unchecked): re-applying"
 		}
 		if k.routingDue(now) {
 			k.routingAt = time.Time{}
@@ -614,7 +614,27 @@ func (a *Applier) drifted() bool {
 		return false
 	}
 	got, err := a.Digest()
-	return err != nil || got != want
+	return err != nil || got != want || a.vethDrifted()
+}
+
+func (a *Applier) vethDrifted() bool {
+	recorded, _ := filepath.Glob(filepath.Join(a.state(filtersDir), plan.WorkloadLinkPrefix+"*.sha256"))
+	if len(recorded) == 0 {
+		return false
+	}
+	links := a.links()
+	for _, f := range recorded {
+		link := strings.TrimSuffix(filepath.Base(f), ".sha256")
+		if !links[link] {
+			continue
+		}
+		want, _ := os.ReadFile(f)
+		// A veth deleted meanwhile takes its chain: not drift.
+		if got, err := a.vethDigest(link); (err != nil || got != string(want)) && a.ip("link", "show", link) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // namespacesChanged reports whether apply up would change a planned
@@ -633,6 +653,14 @@ func (a *Applier) namespacesChanged() bool {
 	}
 	why := a.Incomplete()
 	waiting := strings.Split(strings.TrimPrefix(why, waitingFor), ", ")
+	if _, old := a.kernelBefore(6, 17); old {
+		hooked, links := a.VethEgressHooks(), a.links()
+		for _, n := range p.Namespaces {
+			if links[n.Link] && !hooked[n.Link] {
+				return true
+			}
+		}
+	}
 	for _, n := range p.Namespaces {
 		if n.Runtime != "" {
 			continue

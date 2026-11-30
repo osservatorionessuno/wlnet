@@ -40,6 +40,9 @@ func Files(p *plan.Plan) (map[string]File, error) {
 	}
 	out["etc/wlnet/plan.json"] = File{append(pj, '\n'), 0o644}
 	put("etc/wlnet/wlnet.nft", nftables(p), 0o644)
+	if len(p.Namespaces) > 0 {
+		put("etc/wlnet/"+VethEgressFile, vethEgress(p), 0o644)
+	}
 	if p.WireGuard != nil && !p.WireGuard.External {
 		put("etc/wlnet/wireguard.conf", wireguardConf(p.WireGuard), 0o600)
 	}
@@ -244,11 +247,28 @@ table inet wlnet {
 `, id.OverlayPrefix, pol.Mode, verdict)
 	}
 	b.WriteString("}\n")
-	egress(&b, id, p.NodeAddress)
+	egress(&b, plan.Table, fmt.Sprintf("%q", id.TransportLink)+VethPattern, id, p.NodeAddress)
 	return &b
 }
 
-func egress(b *strings.Builder, id plan.Identity, node netip.Addr) {
+// Before Linux 6.17 apply drops VethPattern and loads VethEgressFile for
+// each veth, VethName replaced.
+const (
+	VethPattern    = `, "` + plan.WorkloadLinkPattern + `"`
+	VethEgressFile = "egress-veth.nft"
+	VethName       = "@veth@"
+)
+
+func vethEgress(p *plan.Plan) *strings.Builder {
+	var b strings.Builder
+	b.WriteString(header)
+	b.WriteString("# The owner check of one workload veth, for kernels without device\n" +
+		"# patterns: apply loads it as table netdev <veth> when it wires the veth.\n")
+	egress(&b, VethName, fmt.Sprintf("%q", VethName), p.Identity, p.NodeAddress)
+	return &b
+}
+
+func egress(b *strings.Builder, table, devices string, id plan.Identity, node netip.Addr) {
 	var owners []element
 	for _, s := range id.UserSpoof {
 		owners = append(owners, element{fmt.Sprintf("%s . %d", s.Addr, s.UID), s.Workload})
@@ -259,13 +279,13 @@ delete table netdev %[1]s
 
 table netdev %[1]s {
 	counter egress_drops {}
-`, plan.Table)
+`, table)
 	setBlock(b, "addr_owner", "typeof ip6 saddr . meta skuid", owners)
 	fmt.Fprintf(b, `
 	# A packet with a socket leaves with an overlay source only if it is the
 	# node's, or a process workload's sent by its uid.
 	chain egress {
-		type filter hook egress devices = { %[1]q } priority filter; policy accept;
+		type filter hook egress devices = { %[1]s } priority filter; policy accept;
 		meta protocol ip6 ip6 saddr %[2]s meta skuid 0-4294967295 jump owner
 	}
 
@@ -275,7 +295,7 @@ table netdev %[1]s {
 		counter name "egress_drops" drop
 	}
 }
-`, id.TransportLink, id.OverlayPrefix, node)
+`, devices, id.OverlayPrefix, node)
 }
 
 // element is a set element and the workload it belongs to, rendered as

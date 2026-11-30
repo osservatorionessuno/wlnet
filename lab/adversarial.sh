@@ -36,7 +36,7 @@
 # Same-node destinations (web, n1), documented: inside a node the identity is
 # the socket owner's uid, which policy matches, not the address. And packet
 # sockets writing straight to a device that delivers locally: a workload's
-# veth (to api) and lo (to web), also a documented gap.
+# veth (to api), dropped at egress, and lo (to web), a documented gap.
 # Other locations:
 #   inside    api's own namespace, as its root: with Docker's default
 #             capabilities (freebind, raw, packet), and with CAP_NET_ADMIN in
@@ -199,7 +199,12 @@ run_transport() {
     esac
   }
 
-  egress_drops() { lab exec "$1" -- nft list counter netdev wlnet egress_drops | awk '/packets/ { print $2 }'; }
+  # Every netdev table's: before Linux 6.17 each veth has its own.
+  egress_drops() {
+    lab exec "$1" -- nft -j list counters | python3 -c 'import json, sys
+print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
+          if o.get("counter", {}).get("family") == "netdev" and o["counter"]["name"] == "egress_drops"))'
+  }
 
   # try TAG EXPECT CMD...: run the sender CMD, record what it printed and
   # how much EXPECT's evidence counter grew. EXPECT is how the case must end:
@@ -268,7 +273,7 @@ run_transport() {
   aveth="$(lab exec n2 -- ip -6 route get "$api" | grep -o 'dev [^ ]*' | cut -d' ' -f2)"
   amac="$("${inside[@]}" cat /sys/class/net/wln0/address 2>/dev/null || "${inside[@]}" ip -j link show wln0 | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')"
   for who in net_raw root; do
-    try "veth.$who.packet" gap run_as "$who" n2 python3 -c "$PACKET_PY" "$aveth" "$cache" "$api" 9121 "veth.$who.packet" "$amac"
+    try "veth.$who.packet" egress run_as "$who" n2 python3 -c "$PACKET_PY" "$aveth" "$cache" "$api" 9121 "veth.$who.packet" "$amac"
     try "lo.$who.packet" gap run_as "$who" n1 python3 -c "$PACKET_PY" lo "$cache" "$web" 9121 "lo.$who.packet" 00:00:00:00:00:00
   done
 

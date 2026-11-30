@@ -273,16 +273,25 @@ func TestExternalWireGuardFiles(t *testing.T) {
 }
 
 func TestEgressCheck(t *testing.T) {
-	// The owner check at netdev egress: on the transport, the
+	// The owner check at netdev egress: on the transport and the veths, the
 	// node address for any uid, a process workload's address for its uid.
 	files := renderLab(t, decl.ModeWireGuard, "n1")
 	contains(t, files, "etc/wlnet/wlnet.nft",
 		"table netdev wlnet {}\ndelete table netdev wlnet",
-		`devices = { "wlnwg" }`,
+		`devices = { "wlnwg", "wlnv*" }`,
 		"meta protocol ip6 ip6 saddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump owner",
 		"ip6 saddr fdca:cf60:e073:1::1 return",
 		"ip6 saddr . meta skuid @addr_owner return",
 		`counter name "egress_drops" drop`)
 	// Routed: the underlay interface is the transport.
-	contains(t, renderLab(t, decl.ModeRouted, "n1"), "etc/wlnet/wlnet.nft", `devices = { "eth0" }`)
+	contains(t, renderLab(t, decl.ModeRouted, "n1"), "etc/wlnet/wlnet.nft", `devices = { "eth0", "wlnv*" }`)
+	// Before 6.17 apply loads the same check for each veth, from a template.
+	if _, ok := files["etc/wlnet/"+VethEgressFile]; ok {
+		t.Error("n1 has no namespaced workloads: no veth template")
+	}
+	contains(t, renderLab(t, decl.ModeWireGuard, "n2"), "etc/wlnet/"+VethEgressFile,
+		"table netdev @veth@ {}\ndelete table netdev @veth@",
+		`devices = { "@veth@" }`,
+		"jump owner",
+		`counter name "egress_drops" drop`)
 }

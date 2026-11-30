@@ -88,7 +88,7 @@ machine's `/64` plus a hash of its name.
 | `wlnv<hex>` and `wln0` | attachment | a `netns` workload's veth pair, host end and namespace end |
 | rules, route protocol 47 | attachment | per-user routing that gives `process` workloads their source address |
 | `table inet wlnet` | identity, policy | source and entry checks, then the flow checks |
-| `table netdev wlnet` | identity | the owner check at egress on the transport |
+| `table netdev wlnet` | identity | the owner check at egress on the transport and the workload veths |
 | `table inet wlnet_ns` | identity | inside each namespace: its address accepted only through `wln0` |
 
 Everything wlnet owns is named `wln…`, tagged with route protocol 47, or
@@ -235,14 +235,16 @@ loads a small table inside every namespace it wires, accepting the
 workload's address only through `wln0` and `lo`.
 
 A packet socket hands a frame straight to a device, past every IP hook.
-A second table checks at netdev egress, on the transport, that a packet
-with a socket leaves with an overlay source its uid owns; forwarded
-packets carry none, and entry has checked them.
+A second table checks at netdev egress, on the transport and the
+workload veths, that a packet with a socket leaves with an overlay
+source its uid owns; forwarded packets carry none, and entry has checked
+them.
 
-Before Linux 6.17 wlnet treats the chain as needing its device: apply
-creates wlnet's WireGuard link first; with the transport missing it
-loads the chain unhooked and fails, and the watcher re-applies when the
-link is back.
+Before Linux 6.17 wlnet does not name the veths by pattern: apply loads
+the same check as a table of each veth's own when it wires it. It also
+treats a chain as needing its device: apply creates wlnet's WireGuard
+link first; with the transport missing it loads the chain unhooked and
+fails, and the watcher re-applies when the link is back.
 
 Bindings live in concatenated nftables sets, so each check is one rule
 whatever the number of workloads. The identity layer has no log mode,
