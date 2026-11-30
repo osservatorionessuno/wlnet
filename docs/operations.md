@@ -75,7 +75,7 @@ first apply after the veth goes.
 | counter | counts | normally |
 |---|---|---|
 | `spoof_drops` | packets from a workload or the host with a source not its own | 0 |
-| `egress_drops` | frames leaving with an overlay source their sender does not own, such as a packet socket's | 0 |
+| `egress_drops` | frames leaving with an overlay source their sender does not own, such as a packet socket's, or that cannot be read (see architecture) | 0 |
 | `outside_drops` | packets from a workload's interface to anything but the overlay | 0 |
 | `rpf_drops` | overlay sources arriving where their replies would not leave | 0 |
 | `entry_drops` | packets for overlay addresses arriving where the overlay does not enter | 0, or underlay noise |

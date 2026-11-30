@@ -281,8 +281,18 @@ func TestEgressCheck(t *testing.T) {
 		`devices = { "wlnwg", "wlnv*" }`,
 		"meta protocol ip6 ip6 saddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump owner",
 		"ip6 saddr fdca:cf60:e073:1::1 return",
-		"ip6 saddr . meta skuid @addr_owner return",
-		`counter name "egress_drops" drop`)
+		`counter name "egress_drops" drop`,
+		// Raw-keyed: process workloads' addresses for their uid.
+		"typeof @ll,176,128 . meta skuid",
+		"0xfdcacf60e073000116afc4f0db671349 . 1001",
+		"@nh,64,128 . meta skuid @addr_owner return",
+		// On Ethernet, read by link-layer offset whatever the label says,
+		// untagged or behind one VLAN tag; the rest from a socket dropped.
+		"meta oiftype ether meta skuid 0-4294967295 jump ether_socket",
+		"chain owner_untagged {\n\t\t@ll,176,48 != 0xfdcacf60e073 accept",
+		"chain owner_tagged {\n\t\t@ll,208,48 != 0xfdcacf60e073 accept",
+		"@ll,176,128 0xfdcacf60e07300010000000000000001 accept",
+		"@ll,208,128 . meta skuid @addr_owner accept")
 	// Routed: the underlay interface is the transport.
 	contains(t, renderLab(t, decl.ModeRouted, "n1"), "etc/wlnet/wlnet.nft", `devices = { "eth0", "wlnv*" }`)
 	// Before 6.17 apply loads the same check for each veth, from a template.
@@ -292,6 +302,6 @@ func TestEgressCheck(t *testing.T) {
 	contains(t, renderLab(t, decl.ModeWireGuard, "n2"), "etc/wlnet/"+VethEgressFile,
 		"table netdev @veth@ {}\ndelete table netdev @veth@",
 		`devices = { "@veth@" }`,
-		"jump owner",
+		"jump ether_socket",
 		`counter name "egress_drops" drop`)
 }

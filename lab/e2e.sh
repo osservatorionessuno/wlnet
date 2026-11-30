@@ -428,7 +428,8 @@ EOF
   # Tampering without touching a rule: one set element in each table gives
   # app's address to another uid. check reports it, and apply up removes it.
   lab exec n1 -- nft add element inet wlnet addr_owner "{ $app . 1005 }"
-  lab exec n1 -- nft add element netdev wlnet addr_owner "{ $app . 1005 }"
+  lab exec n1 -- nft add element netdev wlnet addr_owner \
+    "{ $(python3 -c 'import ipaddress, sys; print(hex(int(ipaddress.IPv6Address(sys.argv[1]))))' "$app") . 1005 }"
   if as_wl n1 1005 ping -6 -c1 -W2 -I "$app" "$n2" >/dev/null 2>&1 &&
      grep -q 'WARN  ruleset: the tables differ from what apply loaded' <<<"$(node_check n1 || true)"; then
     pass "wlnet check: a policy changed by one set element (no rule touched) is reported"

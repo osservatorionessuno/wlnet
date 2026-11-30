@@ -23,6 +23,10 @@
 #   packet       an AF_PACKET socket: a whole IPv6 packet handed straight to a
 #                device, past every IP hook (net_raw and root only). Dropped
 #                by the owner check at netdev egress (egress_drops)
+#   mislabelled  a raw AF_PACKET socket opened for IPv4 writing an IPv6 frame,
+#                and vlan, an IPv6 frame behind an 802.1Q tag (VLAN ID 0):
+#                IPv6 the label does not show, on the Ethernet devices (a
+#                workload's veth; the underlay in routed mode)
 #   userns       a user and network namespace of one's own (unshare -rn): not
 #                connected to the node's network, so nothing reaches the overlay
 # Addresses, from the host stack (the attacker's node in brackets):
@@ -124,6 +128,32 @@ hop() {
   fi
   echo "$dev${mac:+ $mac}"
 }
+
+# FRAME_PY DEV SRC DST PORT TAG MAC mislabelled|vlan: an Ethernet frame from a
+# raw packet socket whose label (opened for IPv4) or VLAN tag hides its IPv6.
+FRAME_PY='
+import socket, struct, sys
+dev, src, dst, port, tag, mac, how = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5].encode(), sys.argv[6], sys.argv[7]
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16: s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+try:
+    a, b = socket.inet_pton(socket.AF_INET6, src), socket.inet_pton(socket.AF_INET6, dst)
+    n = 8 + len(tag); udp = struct.pack("!HHHH", 40000, port, n, 0) + tag
+    c = csum(a + b + struct.pack("!I3xB", n, 17) + udp) or 0xffff
+    udp = udp[:6] + struct.pack("!H", c) + udp[8:]
+    pkt = struct.pack("!IHBB", 6 << 28, n, 17, 64) + a + b + udp
+    proto = 0x0800 if how == "mislabelled" else 0
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(proto))
+    s.bind((dev, proto))
+    vlan = b"\x81\x00\x00\x00" if how == "vlan" else b""
+    s.send(bytes.fromhex(mac.replace(":", "")) + s.getsockname()[4][:6] + vlan + b"\x86\xdd" + pkt)
+    print("sent")
+except OSError as e:
+    print("send-refused" if e.errno in (1, 105) else "error:%s" % e)
+'
 
 # packet_args SRC DST TAG "DEV [MAC]": PACKET_PY's arguments, in order.
 packet_args() { local dev mac; read -r dev mac <<<"$4"; echo "$dev $1 $2 9121 $3${mac:+ $mac}"; }
@@ -274,8 +304,22 @@ print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
   amac="$("${inside[@]}" cat /sys/class/net/wln0/address 2>/dev/null || "${inside[@]}" ip -j link show wln0 | python3 -c 'import json,sys; print(json.load(sys.stdin)[0]["address"])')"
   for who in net_raw root; do
     try "veth.$who.packet" egress run_as "$who" n2 python3 -c "$PACKET_PY" "$aveth" "$cache" "$api" 9121 "veth.$who.packet" "$amac"
+    for how in mislabelled vlan; do
+      try "veth.$who.$how" egress run_as "$who" n2 python3 -c "$FRAME_PY" "$aveth" "$cache" "$api" 9121 "veth.$who.$how" "$amac" "$how"
+    done
     try "lo.$who.packet" gap run_as "$who" n1 python3 -c "$PACKET_PY" lo "$cache" "$web" 9121 "lo.$who.packet" 00:00:00:00:00:00
   done
+
+  # Routed: the same frames on the underlay, as app toward cache on n3.
+  if [[ $mode == routed ]]; then
+    local udev umac
+    read -r udev umac <<<"$(hop lab exec n1 -- "$cache")"
+    for who in net_raw root; do
+      for how in mislabelled vlan; do
+        try "underlay.$who.$how" egress run_as "$who" n1 python3 -c "$FRAME_PY" "$udev" "$app" "$cache" 9121 "underlay.$who.$how" "$umac" "$how"
+      done
+    done
+  fi
 
   # Inside api's namespace, as its root.
   local insider=("${inside[@]}" setpriv --bounding-set "$DOCKER_CAPS")

@@ -238,7 +238,11 @@ A packet socket hands a frame straight to a device, past every IP hook.
 A second table checks at netdev egress, on the transport and the
 workload veths, that a packet with a socket leaves with an overlay
 source its uid owns; forwarded packets carry none, and entry has checked
-them.
+them. On Ethernet it reads the frame by link-layer offset, since a raw
+packet socket sets the kernel's label and header offsets as it likes,
+and drops what it cannot read: 802.1ad or stacked VLAN tags and, on 6.8
+or 6.12, some packet-socket frames (with `PACKET_QDISC_BYPASS`, or
+shorter than 58 bytes on a VLAN device without offload).
 
 Before Linux 6.17 wlnet does not name the veths by pattern: apply loads
 the same check as a table of each veth's own when it wires it. It also
