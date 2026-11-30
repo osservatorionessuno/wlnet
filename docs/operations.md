@@ -32,10 +32,11 @@ journal, and `apply` takes a lock so they never apply at once.
 
 ## Deploying a change
 
-Compile, place the new files in `/etc/wlnet`, then run
-`systemctl reload wlnet`. An apply is idempotent: the firewall is
-replaced atomically with its counters carried over, addresses and
-routes are synced, and namespaces are kept, so traffic keeps flowing.
+Compile, place the `etc/` tree that `compile -o DIR` writes under `/`
+(or compile with `-o /` on the machine), then run `systemctl reload
+wlnet`. An apply is idempotent: the firewall is replaced atomically with
+its counters carried over, addresses and routes are synced, and
+namespaces are kept, so traffic keeps flowing.
 
 The Ansible role in [contrib/ansible](../contrib/ansible) runs these
 steps, and the facts and first start before them.

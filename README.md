@@ -101,9 +101,10 @@ install -m 0644 dist/systemd/*.service /etc/systemd/system/
 systemctl enable wlnet.service wlnet-watch.service
 ```
 
-Your deployment tool places the compiled files under `/etc/wlnet`, and
-`systemctl reload wlnet` applies them. [contrib/ansible](contrib/ansible)
-has an Ansible role that does the whole deploy.
+Your deployment tool places the compiled files under `/etc/wlnet` and
+`/etc/iproute2/rt_protos.d`, and `systemctl reload wlnet` applies them.
+[contrib/ansible](contrib/ansible) has an Ansible role that does the
+whole deploy.
 
 ## Documentation
 

@@ -119,7 +119,8 @@ wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]
 ```
 
 Prints one node's files, or writes them under `DIR` (`-o /`: in
-place). `-plan` prints the plan as JSON.
+place): `DIR/etc/wlnet/` and `DIR/etc/iproute2/rt_protos.d/wlnet.conf`.
+`-plan` prints the plan as JSON.
 
 ```
 wlnet hosts -d decl.yml [-json]
@@ -142,7 +143,12 @@ build without version control information.
 wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]
 ```
 
-Prints this node's facts, problems as `# warning:` comments.
+Prints this node's facts, problems as `# warning:` comments. With
+`-d /dev/stdin` it reads the declarations from standard input, so they
+need not be on the machine. With `transport.link` it reads the public
+key and MTU from that link and leaves the underlay out, so
+`-interface`, `-underlay`, `-key` and `-genkey` do not apply (all but
+`-key` are warned about).
 
 | flag | |
 |---|---|
@@ -199,5 +205,9 @@ attention ([operations](operations.md)).
 | `hosts` | every name |
 | `provider-routes.txt` | routes the underlay's router must carry (routed) |
 | `wireguard.key` | private key, from `facts -genkey`; never leaves |
+
+`apply` reads `plan.json`, `wlnet.nft` and the WireGuard and route files
+the plan uses; `hosts` and `provider-routes.txt` are for you, and other
+files are ignored.
 
 `/run/wlnet` holds apply's state and lock.
