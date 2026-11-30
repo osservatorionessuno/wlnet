@@ -4,8 +4,10 @@
 package render
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"net/netip"
 	"strings"
 
@@ -40,6 +42,9 @@ func Files(p *plan.Plan) (map[string]File, error) {
 	}
 	out["etc/wlnet/plan.json"] = File{append(pj, '\n'), 0o644}
 	put("etc/wlnet/wlnet.nft", nftables(p), 0o644)
+	if len(p.Namespaces) > 0 {
+		put("etc/wlnet/"+VethEgressFile, vethEgress(p), 0o644)
+	}
 	if p.WireGuard != nil && !p.WireGuard.External {
 		put("etc/wlnet/wireguard.conf", wireguardConf(p.WireGuard), 0o600)
 	}
@@ -75,6 +80,7 @@ func nftables(p *plan.Plan) *strings.Builder {
 #   spoof: a workload's addresses leave the node only from that workload
 #          (its uid, or its veth). Same-node traffic (oif lo) is exempt: there
 #          the socket owner is the identity, not the address.
+#   egress (table netdev): the same, where packet sockets' frames pass too.
 
 table inet wlnet {}
 delete table inet wlnet
@@ -243,7 +249,92 @@ table inet wlnet {
 `, id.OverlayPrefix, pol.Mode, verdict)
 	}
 	b.WriteString("}\n")
+	egress(&b, plan.Table, fmt.Sprintf("%q", id.TransportLink)+VethPattern, id, p.NodeAddress)
 	return &b
+}
+
+// Before Linux 6.17 apply drops VethPattern and loads VethEgressFile for
+// each veth, VethName replaced.
+const (
+	VethPattern    = `, "` + plan.WorkloadLinkPattern + `"`
+	VethEgressFile = "egress-veth.nft"
+	VethName       = "@veth@"
+)
+
+func vethEgress(p *plan.Plan) *strings.Builder {
+	var b strings.Builder
+	b.WriteString(header)
+	b.WriteString("# The owner check of one workload veth, for kernels without device\n" +
+		"# patterns: apply loads it as table netdev <veth> when it wires the veth.\n")
+	egress(&b, VethName, fmt.Sprintf("%q", VethName), p.Identity, p.NodeAddress)
+	return &b
+}
+
+func egress(b *strings.Builder, table, devices string, id plan.Identity, node netip.Addr) {
+	var owners []element
+	for _, s := range id.UserSpoof {
+		owners = append(owners, element{fmt.Sprintf("%s . %d", raw(s.Addr), s.UID), s.Workload})
+	}
+	fmt.Fprintf(b, `
+table netdev %[1]s {}
+delete table netdev %[1]s
+
+table netdev %[1]s {
+	counter egress_drops {}
+`, table)
+	setBlock(b, "addr_owner", "typeof @ll,176,128 . meta skuid", owners)
+	bits, pfx := id.OverlayPrefix.Bits(), rawPrefix(id.OverlayPrefix)
+	fmt.Fprintf(b, `
+	# A packet with a socket leaves with an overlay source only if it is the
+	# node's, or a process workload's sent by its uid.
+	chain egress {
+		type filter hook egress devices = { %[1]s } priority filter; policy accept;
+		meta oiftype ether meta skuid 0-4294967295 jump ether_socket
+		meta protocol ip6 ip6 saddr %[2]s meta skuid 0-4294967295 jump owner
+	}
+
+	# Read by link-layer offset: a raw packet socket sets the label and the
+	# network header as it likes. What cannot be read is dropped.
+	chain ether_socket {
+		ether type != { ip6, 8021q, 8021ad } accept
+		ether type ip6 goto owner_untagged
+		ether type 8021q vlan type != { ip6, 8021q, 8021ad } accept
+		ether type 8021q vlan type ip6 goto owner_tagged
+		counter name "egress_drops" drop
+	}
+
+	# Not in rules with vlan type: nft would list the offset wrongly.
+	chain owner_untagged {
+		@ll,176,%[3]d != %[4]s accept
+		@ll,176,128 %[5]s accept
+		@ll,176,128 . meta skuid @addr_owner accept
+		counter name "egress_drops" drop
+	}
+
+	chain owner_tagged {
+		@ll,208,%[3]d != %[4]s accept
+		@ll,208,128 %[5]s accept
+		@ll,208,128 . meta skuid @addr_owner accept
+		counter name "egress_drops" drop
+	}
+
+	# WireGuard drops a packet whose label does not match its content.
+	chain owner {
+		ip6 saddr %[6]s return
+		@nh,64,128 . meta skuid @addr_owner return
+		counter name "egress_drops" drop
+	}
+}
+`, devices, id.OverlayPrefix, bits, pfx, raw(node), node)
+}
+
+func raw(a netip.Addr) string {
+	return "0x" + hex.EncodeToString(a.AsSlice())
+}
+
+func rawPrefix(p netip.Prefix) string {
+	v := new(big.Int).SetBytes(p.Masked().Addr().AsSlice())
+	return "0x" + v.Rsh(v, uint(128-p.Bits())).Text(16)
 }
 
 // element is a set element and the workload it belongs to, rendered as

@@ -271,3 +271,37 @@ func TestExternalWireGuardFiles(t *testing.T) {
 	contains(t, files, "etc/wlnet/routes.batch", "dev wg0 src fdca:cf60:e073:1::1 proto 47")
 	contains(t, files, "etc/wlnet/wlnet.nft", `iifname "wg0" ip6 saddr @peer_subnets accept`)
 }
+
+func TestEgressCheck(t *testing.T) {
+	// The owner check at netdev egress: on the transport and the veths, the
+	// node address for any uid, a process workload's address for its uid.
+	files := renderLab(t, decl.ModeWireGuard, "n1")
+	contains(t, files, "etc/wlnet/wlnet.nft",
+		"table netdev wlnet {}\ndelete table netdev wlnet",
+		`devices = { "wlnwg", "wlnv*" }`,
+		"meta protocol ip6 ip6 saddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump owner",
+		"ip6 saddr fdca:cf60:e073:1::1 return",
+		`counter name "egress_drops" drop`,
+		// Raw-keyed: process workloads' addresses for their uid.
+		"typeof @ll,176,128 . meta skuid",
+		"0xfdcacf60e073000116afc4f0db671349 . 1001",
+		"@nh,64,128 . meta skuid @addr_owner return",
+		// On Ethernet, read by link-layer offset whatever the label says,
+		// untagged or behind one VLAN tag; the rest from a socket dropped.
+		"meta oiftype ether meta skuid 0-4294967295 jump ether_socket",
+		"chain owner_untagged {\n\t\t@ll,176,48 != 0xfdcacf60e073 accept",
+		"chain owner_tagged {\n\t\t@ll,208,48 != 0xfdcacf60e073 accept",
+		"@ll,176,128 0xfdcacf60e07300010000000000000001 accept",
+		"@ll,208,128 . meta skuid @addr_owner accept")
+	// Routed: the underlay interface is the transport.
+	contains(t, renderLab(t, decl.ModeRouted, "n1"), "etc/wlnet/wlnet.nft", `devices = { "eth0", "wlnv*" }`)
+	// Before 6.17 apply loads the same check for each veth, from a template.
+	if _, ok := files["etc/wlnet/"+VethEgressFile]; ok {
+		t.Error("n1 has no namespaced workloads: no veth template")
+	}
+	contains(t, renderLab(t, decl.ModeWireGuard, "n2"), "etc/wlnet/"+VethEgressFile,
+		"table netdev @veth@ {}\ndelete table netdev @veth@",
+		`devices = { "@veth@" }`,
+		"jump ether_socket",
+		`counter name "egress_drops" drop`)
+}

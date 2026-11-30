@@ -113,10 +113,13 @@ only identity decides. Each case must be refused, dropped with its
 counter growing, or delivered as one of these limits.
 
 **`CAP_NET_RAW` on the host.** A packet socket hands a frame straight to
-a device, past every IP hook. A user with `CAP_NET_RAW` in the host's
-network namespace can send as any workload of its own machine, to any
-machine. It can also capture the replies, so this is impersonation, not
-a blind forgery. In routed mode it can also send blind packets as other
+a device, past every IP hook. An owner check at netdev egress drops
+those leaving through the transport or a workload's veth with an overlay
+source the sender does not own (`egress_drops`). A user with
+`CAP_NET_RAW` in the host's network namespace can still send as any
+workload of its own machine to its `process` workloads, through `lo`. It
+can also capture the replies, so this is impersonation, not a blind
+forgery. In routed mode it can also send blind packets as other
 machines' workloads. Docker grants `CAP_NET_RAW` by default: drop it
 from host-network containers (`--cap-drop NET_RAW`) and treat it like
 root. Inside a namespace it changes nothing.

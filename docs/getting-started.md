@@ -28,6 +28,7 @@ To look around afterwards, keep the lab up:
 KEEP=1 lab/e2e.sh wireguard     # prints where the compiled files are
 lab/lab.sh shell n1             # a shell on machine n1
   nft list table inet wlnet     # the identity filter and the policy
+  nft list table netdev wlnet   # the owner check where packet sockets pass
   ip -6 route show proto 47     # the overlay's routes
   wg show                       # the WireGuard peers
 lab/lab.sh shell n2

@@ -249,7 +249,8 @@ try:
     s.sendto(pkt, (dev, 0x86DD, 0, 0, mac) if mac else (dev, 0x86DD))
     print("sent")
 except OSError as e:
-    print("send-refused" if e.errno == 1 else "error:%s" % e)
+    # EPERM: dropped at an IP hook; ENOBUFS: dropped at netdev egress.
+    print("send-refused" if e.errno in (1, 105) else "error:%s" % e)
 '
 
 # probe_listen <pidfile> <node> <who> tcp|udp <addr> <port>: background

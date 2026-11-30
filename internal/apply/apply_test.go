@@ -180,6 +180,19 @@ func (f *fake) index(prefix string) int {
 	return -1
 }
 
+// count is how many calls start with prefix.
+func (f *fake) count(prefix string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if strings.HasPrefix(c, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
 func (f *fake) has(t *testing.T, prefixes ...string) {
 	t.Helper()
 	for _, p := range prefixes {
@@ -243,8 +256,9 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	writeFile(t, filepath.Join(proc, "sys/net/ipv6/conf/all/forwarding"), "1\n")
 	writeFile(t, filepath.Join(root, "etc/hosts"), "127.0.0.1\tlocalhost\n")
 	run := &fake{out: map[string]string{
-		"nft -j list tables":           `{"nftables": [{"metainfo": {}}]}`,
-		"nft -j list table inet wlnet": `{"nftables": [{"metainfo": {}}, {"table": {}}, {"rule": {}}, {"rule": {}}]}`,
+		"nft -j list tables":             `{"nftables": [{"metainfo": {}}]}`,
+		"nft -j list table inet wlnet":   `{"nftables": [{"metainfo": {}}, {"table": {}}, {"rule": {}}, {"rule": {}}]}`,
+		"nft -j list table netdev wlnet": `{"nftables": [{"metainfo": {}}, {"table": {}}, {"rule": {}}]}`,
 	}}
 	var log bytes.Buffer
 	a := &Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
@@ -256,6 +270,9 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	loaded, err := a.Load()
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, n := range loaded.Namespaces {
+		run.out["nft -j list table netdev "+n.Link] = `{"nftables": [{"metainfo": {}}, {"table": {}}]}`
 	}
 	return a, loaded, run, &log
 }
@@ -276,11 +293,12 @@ func TestUpOrder(t *testing.T) {
 	if err := a.Up(p); err != nil {
 		t.Fatal(err)
 	}
-	// The identity filter is loaded before any overlay address exists.
+	// The transport is created before the filter, whose egress chain names
+	// it; it is configured, and addresses added, after it.
 	run.ordered(t,
+		"ip link add wlnwg type wireguard",
 		"nft -f "+a.StateDir+"/wlnet.nft",
 		"ip link add wln0 type dummy",
-		"ip link add wlnwg type wireguard",
 		"ip link set wlnwg mtu 1440",
 		"wg syncconf wlnwg "+a.Dir+"/wireguard.conf",
 		"wg set wlnwg private-key "+a.Dir+"/wireguard.key",
@@ -980,7 +998,7 @@ func TestDown(t *testing.T) {
 	}
 	run.has(t, "ip -6 rule flush protocol 47", "ip -6 route flush table all proto 47",
 		"ip -n wln-n2.api link del wln0", "ip netns exec wln-n2.api nft delete table inet wlnet_ns",
-		"ip netns del wln-n2.db", "ip link del wln0", "nft delete table inet wlnet")
+		"ip netns del wln-n2.db", "ip link del wln0", "nft delete table inet wlnet", "nft delete table netdev wlnet")
 	run.lacks(t, "ip netns del wln-n2.api", "ip netns del wln-n1.keep")
 	if !strings.Contains(log.String(), "namespace wln-n2.api kept: process 4242 is in it") {
 		t.Errorf("notice: %q", log.String())
@@ -1030,6 +1048,330 @@ func TestDigest(t *testing.T) {
 	// One more set element is a different policy.
 	if digest(table(`"a", "b", "c"`, "1")) == base {
 		t.Error("an added set element must change the digest")
+	}
+	// The netdev table counts too: gone, or a device dropped from its chain.
+	run.fail = []string{"nft -j list table netdev wlnet"}
+	if digest(table(`"a", "b"`, "1")) == base {
+		t.Error("a missing netdev table must change the digest")
+	}
+	run.fail = nil
+	chain := func(dev string) string {
+		return `{"nftables": [{"table": {}}, {"chain": {"name": "egress", "handle": 2, "dev": ` + dev + `}}]}`
+	}
+	run.out["nft -j list table netdev wlnet"] = chain(`["wlnwg", "wlnv*"]`)
+	both := digest(table(`"a", "b"`, "1"))
+	run.out["nft -j list table netdev wlnet"] = chain(`"wlnwg"`)
+	if digest(table(`"a", "b"`, "1")) == both {
+		t.Error("a device dropped from the egress chain must change the digest")
+	}
+}
+
+func TestEgressWithoutDevicePatterns(t *testing.T) {
+	a, p, run, _ := setup(t, "n2", nil)
+	run.out["nft -j list counters table netdev wlnet"] = `{"nftables": [{"metainfo": {}},
+		{"counter": {"family": "netdev", "name": "egress_drops", "table": "wlnet", "packets": 3, "bytes": 180}}]}`
+	veth := wiredOf(p)[0].Link
+	run.out["nft -j list counters table netdev "+veth] = `{"nftables": [{"metainfo": {}},
+		{"counter": {"family": "netdev", "name": "egress_drops", "table": "` + veth + `", "packets": 2, "bytes": 120}}]}`
+	// Before 6.17 the main chain covers the transport alone, and each veth
+	// gets a table of its own when it is wired.
+	writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "6.12.0-1-amd64\n")
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	if n := run.count("nft -f " + filepath.Join(a.StateDir, "wlnet.nft")); n != 1 {
+		t.Errorf("want one load of the main ruleset, got %d", n)
+	}
+	loaded, err := os.ReadFile(filepath.Join(a.StateDir, "wlnet.nft"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(loaded), `devices = { "wlnwg" }`) || strings.Contains(string(loaded), "wlnv*") {
+		t.Errorf("the load must leave the pattern out:\n%s", loaded)
+	}
+	if !strings.Contains(string(loaded), "counter egress_drops { packets 3 bytes 180 }") {
+		t.Error("the netdev table's counters must carry over")
+	}
+	for _, n := range wiredOf(p) {
+		f := filepath.Join(a.StateDir, "filters", n.Link+".nft")
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(b), "table netdev "+n.Link+" {") ||
+			!strings.Contains(string(b), `devices = { "`+n.Link+`" }`) {
+			t.Errorf("%s: want its own table hooked on it:\n%s", n.Link, b)
+		}
+		// Loaded before the veth is up.
+		run.ordered(t, "nft -f "+f, "ip link set "+n.Link+" mtu")
+	}
+	if b, _ := os.ReadFile(filepath.Join(a.StateDir, "filters", veth+".nft")); !strings.Contains(string(b), "counter egress_drops { packets 2 bytes 120 }") {
+		t.Error("a veth table's counters must carry over")
+	}
+}
+
+func TestVethEgressWatched(t *testing.T) {
+	// Before 6.17 a wired veth without its hooked table reads as a namespace
+	// not as planned, and an edited or deleted table as drift: the watcher
+	// re-applies either.
+	a, p, run, _ := setup(t, "n2", nil)
+	writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "6.12.0-1-amd64\n")
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	var links, chains []string
+	for _, n := range wiredOf(p) {
+		links = append(links, `{"ifname": "`+n.Link+`"}`)
+		chains = append(chains, `{"chain": {"table": "`+n.Link+`", "name": "egress", "hook": "egress", "dev": "`+n.Link+`"}}`)
+	}
+	run.out["ip -j link show"] = "[" + strings.Join(links, ", ") + "]"
+	run.out["nft -j list chains netdev"] = `{"nftables": [` + strings.Join(chains, ", ") + `]}`
+	if a.namespacesChanged() || a.drifted() {
+		t.Fatal("hooked tables as loaded read as changed")
+	}
+	veth := wiredOf(p)[0].Link
+	run.out["nft -j list chains netdev"] = `{"nftables": [` + strings.Join(chains[1:], ", ") + `]}`
+	if !a.namespacesChanged() {
+		t.Error("an unhooked veth table must read as changed")
+	}
+	// nft before 1.1 lists a chain's hook but not its devices.
+	run.out["nft -j list chains netdev"] = `{"nftables": [` + strings.Join(chains, ", ") + `]}`
+	noDev := strings.ReplaceAll(run.out["nft -j list chains netdev"], `, "dev": "`, `, "x": "`)
+	run.out["nft -j list chains netdev"] = noDev
+	if a.namespacesChanged() {
+		t.Error("hooked chains listed without devices must read as hooked")
+	}
+	// Hooked on another device: not this veth's check.
+	run.out["nft -j list chains netdev"] = `{"nftables": [{"chain": {"table": "` + veth + `", "name": "egress", "hook": "egress", "dev": "eth0"}}]}`
+	if !a.namespacesChanged() {
+		t.Error("a veth table hooked elsewhere must read as changed")
+	}
+	run.out["nft -j list table netdev "+veth] = `{"nftables": [{"table": {}}, {"chain": {"name": "egress"}}]}`
+	if !a.drifted() {
+		t.Error("an edited veth table must read as drift")
+	}
+	// Gone meanwhile, or before: its chain went with it, no drift.
+	run.fail = append(run.fail, "ip link show "+veth)
+	if a.drifted() {
+		t.Error("a veth deleted while its table was read must not read as drift")
+	}
+	run.fail = run.fail[:len(run.fail)-1]
+	run.out["ip -j link show"] = "[]"
+	if a.drifted() {
+		t.Error("a recorded table whose veth is gone must not read as drift")
+	}
+	run.out["ip -j link show"] = "[" + strings.Join(links, ", ") + "]"
+	run.fail = append(run.fail, "nft -j list table netdev "+veth)
+	if !a.drifted() {
+		t.Error("a deleted veth table must read as drift")
+	}
+	// From 6.17 the pattern covers the veths.
+	writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "6.17.0\n")
+	if a.namespacesChanged() {
+		t.Error("from 6.17 veth tables are not needed")
+	}
+}
+
+// wiredOf returns the namespaces the fixture wires: not the Docker holder,
+// whose container is not running, nor the rootless one, which waits.
+func wiredOf(p *plan.Plan) []plan.Namespace {
+	var ns []plan.Namespace
+	for _, n := range p.Namespaces {
+		if n.Runtime == "" && n.OwnerUID == 0 {
+			ns = append(ns, n)
+		}
+	}
+	return ns
+}
+
+func TestVethEgressSweep(t *testing.T) {
+	// Tables of veths that are gone are deleted, and all of them from 6.17
+	// or on apply down; tables not named like a veth are left alone.
+	a, p, run, _ := setup(t, "n2", nil)
+	veth := wiredOf(p)[0].Link
+	writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "6.12.0-1-amd64\n")
+	run.out["nft -j list tables netdev"] = `{"nftables": [{"metainfo": {}}, {"table": {"name": "wlnet"}},
+		{"table": {"name": "` + veth + `"}}, {"table": {"name": "wlnv0badc0de"}}, {"table": {"name": "wlnvmine"}}]}`
+	run.fail = []string{"ip link show wlnv0badc0de", "ip link show wlnvmine"}
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.has(t, "nft delete table netdev wlnv0badc0de")
+	run.lacks(t, "nft delete table netdev "+veth, "nft delete table netdev wlnet", "nft delete table netdev wlnvmine")
+	writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "6.17.0\n")
+	run.calls = nil
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	run.has(t, "nft delete table netdev "+veth)
+	run.lacks(t, "nft -f "+filepath.Join(a.StateDir, "filters", veth+".nft"))
+	for _, ext := range []string{".nft", ".sha256"} {
+		if _, err := os.Stat(filepath.Join(a.StateDir, "filters", veth+ext)); err == nil {
+			t.Errorf("%s%s left behind", veth, ext)
+		}
+	}
+	writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "6.12.0-1-amd64\n")
+	run.calls, run.fail = nil, nil
+	if err := a.Down(p.Node); err != nil {
+		t.Fatal(err)
+	}
+	run.has(t, "nft delete table netdev "+veth)
+}
+
+func TestEgressWithDevicePatterns(t *testing.T) {
+	for _, release := range []string{"6.17.0", "7.3.5-arch1-1"} {
+		a, p, run, _ := setup(t, "n2", nil)
+		writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), release+"\n")
+		run.fail = []string{"nft -f"}
+		// A failed load is reported, never retried without the veths.
+		if err := a.Up(p); err == nil {
+			t.Fatal("want the failure")
+		}
+		loaded, err := os.ReadFile(filepath.Join(a.StateDir, "wlnet.nft"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := run.count("nft -f"); n != 1 || !strings.Contains(string(loaded), `"wlnv*"`) {
+			t.Errorf("%s: want one load with the pattern, got %d", release, n)
+		}
+	}
+}
+
+func TestTransportFailureKeepsTheFilter(t *testing.T) {
+	// A transport that fails to configure must not stop the filter: the
+	// table may have been deleted, and the node would run without it.
+	a, p, run, _ := setup(t, "n1", nil)
+	run.fail = []string{"wg syncconf"}
+	if err := a.Up(p); err == nil {
+		t.Fatal("want the transport failure")
+	}
+	run.ordered(t, "nft -f "+a.StateDir+"/wlnet.nft", "wg syncconf")
+	// Nor an existing link that is missing.
+	a, p, run, _ = setup(t, "n1", func(d *decl.Declarations) { d.Transport.Link = "wg0" })
+	run.fail = []string{"ip link show wg0"}
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "wg0 does not exist") {
+		t.Fatalf("want the missing link reported, got %v", err)
+	}
+	run.has(t, "nft -f "+a.StateDir+"/wlnet.nft")
+	// From 6.17 the chain is hooked on a missing device all the same.
+	if b, _ := os.ReadFile(filepath.Join(a.StateDir, "wlnet.nft")); !strings.Contains(string(b), `hook egress devices = { "wg0", "wlnv*" }`) {
+		t.Errorf("want the chain hooked on the missing wg0:\n%s", b)
+	}
+	// A kernel that then refuses the chain hears why.
+	run.fail = append(run.fail, "nft -f")
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "transport link wg0 does not exist") ||
+		!strings.Contains(err.Error(), "nft -f") {
+		t.Fatalf("want both the missing link and the load failure, got %v", err)
+	}
+}
+
+func TestTransportGoneBeforeDevicePatterns(t *testing.T) {
+	// Before 6.17 the chain goes with its device, and cannot be loaded on a
+	// missing one. While the transport is missing it is loaded unhooked, and
+	// the apply fails on the transport without withdrawing the node.
+	a, p, run, _ := setup(t, "n1", func(d *decl.Declarations) { d.Transport.Link = "wg0" })
+	writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "6.12.0-1-amd64\n")
+	run.fail = []string{"ip link show wg0"}
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "wg0 does not exist") {
+		t.Fatalf("want the missing link reported, got %v", err)
+	}
+	loaded, err := os.ReadFile(filepath.Join(a.StateDir, "wlnet.nft"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(loaded), "hook egress") || !strings.Contains(string(loaded), "chain egress {") {
+		t.Errorf("want the egress chain unhooked:\n%s", loaded)
+	}
+	if a.Withdrawn() {
+		t.Error("a missing transport must not withdraw the node")
+	}
+	var allowed strings.Builder
+	for _, peer := range p.WireGuard.Peers {
+		allowed.WriteString(peer.PublicKey + "\t")
+		for _, ip := range peer.AllowedIPs {
+			allowed.WriteString(ip.String() + " ")
+		}
+		allowed.WriteString("\n")
+	}
+	run.out["wg show wg0 allowed-ips"] = allowed.String()
+	// Back before the apply configures it: still a failure, so the watcher
+	// retries and hooks the chain.
+	run.hook = func(c string) {
+		if strings.HasPrefix(c, "nft -f") {
+			run.fail = nil
+		}
+	}
+	run.fail = []string{"ip link show wg0"}
+	run.calls = nil
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "owner check not hooked") {
+		t.Fatalf("want the unhooked load reported, got %v", err)
+	}
+	run.hook = nil
+	if b, _ := os.ReadFile(filepath.Join(a.StateDir, "wlnet.nft")); strings.Contains(string(b), "hook egress") {
+		t.Errorf("want the chain unhooked in the race:\n%s", b)
+	}
+	run.has(t, "ip -6 addr replace") // the rest is applied
+	// Back: hooked again.
+	run.fail = nil
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	if loaded, _ := os.ReadFile(filepath.Join(a.StateDir, "wlnet.nft")); !strings.Contains(string(loaded), `hook egress devices = { "wg0" }`) {
+		t.Errorf("want the chain hooked on wg0:\n%s", loaded)
+	}
+}
+
+func TestRoutedUnderlayMissing(t *testing.T) {
+	// Routed mode checks no link of its own: an underlay missing when the
+	// filter loads is still a failure before 6.17, retried when it is back.
+	for _, c := range []struct {
+		release string
+		hooked  bool
+	}{{"6.12.0", false}, {"6.17.0", true}} {
+		a, p, run, _ := setup(t, "n1", func(d *decl.Declarations) { d.Transport.Mode = decl.ModeRouted })
+		writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), c.release+"\n")
+		u := p.Identity.TransportLink
+		run.fail = []string{"ip link show " + u}
+		_ = a.Up(p)
+		b, _ := os.ReadFile(filepath.Join(a.StateDir, "wlnet.nft"))
+		if hooked := strings.Contains(string(b), "hook egress"); hooked != c.hooked {
+			t.Errorf("%s: hooked %v, want %v", c.release, hooked, c.hooked)
+		}
+		if failed := strings.Contains(a.Failed(), notHooked); failed == c.hooked {
+			t.Errorf("%s: failure %q", c.release, a.Failed())
+		}
+		if a.Withdrawn() {
+			t.Errorf("%s: withdrawn", c.release)
+		}
+		if c.hooked {
+			continue
+		}
+		// The underlay back: the watcher re-applies at once, hooked.
+		clock := time.Unix(1000, 0)
+		k := keeperAt(&clock)
+		run.out["ip -j addr show"] = `[]`
+		a.step(k, onLink, "")
+		run.fail = nil
+		run.out["ip -j addr show"] = `[{"ifname": "` + u + `", "flags": ["UP", "LOWER_UP"], "addr_info": [{"family": "inet6", "scope": "global"}]}]`
+		a.step(k, onLink, "")
+		if b, _ := os.ReadFile(filepath.Join(a.StateDir, "wlnet.nft")); !strings.Contains(string(b), "hook egress") || a.Failed() != "" {
+			t.Errorf("%s: after the underlay is back: hooked %v, failure %q", c.release, strings.Contains(string(b), "hook egress"), a.Failed())
+		}
+	}
+}
+
+func TestKernelWithoutEgressHook(t *testing.T) {
+	a, p, run, _ := setup(t, "n1", nil)
+	run.fail = []string{"nft -f"}
+	writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "5.15.0-91-generic\n")
+	err := a.Up(p)
+	if err == nil || !strings.Contains(err.Error(), "this kernel (5.15.0-91-generic) has no netdev egress hook") {
+		t.Fatalf("want the kernel named, got %v", err)
+	}
+	// A newer kernel's failure is not blamed on the hook.
+	writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "6.12.0\n")
+	if err := a.Up(p); err == nil || strings.Contains(err.Error(), "egress hook") {
+		t.Fatalf("got %v", err)
 	}
 }
 
@@ -1357,7 +1699,7 @@ func TestStep(t *testing.T) {
 	run.calls = nil
 	a.step(k, onTable, "")
 	run.has(t, "nft -f")
-	if !strings.Contains(log.String(), "is not what apply loaded") {
+	if !strings.Contains(log.String(), "are not what apply loaded") {
 		t.Errorf("notice: %q", log.String())
 	}
 
@@ -2021,6 +2363,61 @@ func TestRoutingPruneNotices(t *testing.T) {
 	if !strings.Contains(log.String(), "a route or rule the plan no longer has stays") {
 		t.Errorf("a rule that could not be deleted not reported: %q", log.String())
 	}
+}
+
+func TestKeeperWakeUnhooked(t *testing.T) {
+	// An unhooked owner check is retried each time the transport is back,
+	// throttle or not; another link coming back respects the throttle.
+	clock := time.Unix(1000, 0)
+	k := keeperAt(&clock)
+	why := notHooked + ": transport link wg0 was missing when the filter loaded"
+	obs := func(wg0, eth1 bool) observation {
+		return observation{up: true, incomplete: why, transport: "wg0", carriers: map[string]bool{"wg0": wg0, "eth1": eth1}}
+	}
+	k.decide(clock, onLink, obs(false, true))
+	for i := range 2 {
+		clock = clock.Add(time.Second)
+		if act, _ := k.decide(clock, onLink, obs(true, true)); act != doApply {
+			t.Errorf("transport back %d: not retried", i+1)
+		}
+		k.applied(clock, why, why)
+		k.decide(clock, onLink, obs(false, true))
+	}
+	k.decide(clock, onLink, obs(false, false))
+	clock = clock.Add(time.Second)
+	if act, _ := k.decide(clock, onLink, obs(false, true)); act == doApply {
+		t.Error("another link back within the throttle: retried")
+	}
+}
+
+func TestKeepChecksTablesOnLinks(t *testing.T) {
+	// On older kernels a deleted device takes its egress chain with it and no
+	// nftables event: the watcher compares the tables after a link event.
+	a, p, run, _ := setup(t, "n1", nil)
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := signals{table: make(chan struct{}), routing: make(chan struct{}), links: make(chan struct{}), started: make(chan string)}
+	done := make(chan struct{})
+	go func() { a.keep(ctx, &keeper{now: time.Now}, s); close(done) }()
+	t.Cleanup(func() { cancel(); <-done })
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		for end := time.Now().Add(3 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+			if ok() {
+				return
+			}
+		}
+		t.Fatalf("timed out waiting for %s", what)
+	}
+	wait("the first steps", func() bool { return run.count("ip -j addr show") > 0 })
+	run.mu.Lock()
+	run.calls = nil
+	run.out["nft -j list table netdev wlnet"] = `{"nftables": [{"table": {}}]}`
+	run.mu.Unlock()
+	s.links <- struct{}{}
+	wait("a re-apply", func() bool { return run.count("nft -f") > 0 })
 }
 
 func TestRoutingVerifiedLargeUID(t *testing.T) {

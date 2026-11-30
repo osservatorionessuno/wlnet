@@ -45,7 +45,8 @@ const (
 	// WorkloadLinkPrefix and 8 hex digits of the interface ID name a
 	// namespaced workload's host-side veth. No other owned link may start
 	// with it.
-	WorkloadLinkPrefix = LinkPrefix + "v"
+	WorkloadLinkPrefix  = LinkPrefix + "v"
+	WorkloadLinkPattern = WorkloadLinkPrefix + "*"
 )
 
 // ValidIfname reports whether s can name a network interface.

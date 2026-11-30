@@ -6,6 +6,9 @@
 # one as root (which real Docker containers need). Your real network,
 # firewall and /run/netns are never touched; `lab down` (or a reboot) removes
 # it all. LAB_ID names an instance, so several labs can run side by side.
+# LAB_KERNEL (e.g. 6.12.0) is the kernel release wlnet reads in the lab, to
+# take an older kernel's paths on this one. The kernel's own behaviour stays
+# this one's: a netdev chain outlives its device from 6.17.
 #
 # Topology ("split", the default):
 #
@@ -191,6 +194,10 @@ cmd_up() {
     sleep 0.1
   done
   lab_ready || { cmd_down; die "holder did not start (user namespaces disabled?)"; }
+  if [[ -n ${LAB_KERNEL:-} ]]; then
+    in_lab sh -c 'echo "$1" >/run/wlnet/.osrelease && mount --bind /run/wlnet/.osrelease /proc/sys/kernel/osrelease' \
+      sh "$LAB_KERNEL" || { cmd_down; die "cannot set the lab's kernel release"; }
+  fi
 
   in_lab bash "$SELF" __setup "$topo"
   info "up ($topo). Try: lab.sh check | lab.sh shell n1"
