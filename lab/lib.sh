@@ -326,3 +326,10 @@ EOF
 
 # counter <node> [name]: packets of an nft named counter in a node.
 counter() { lab exec "$1" -- nft list counter inet wlnet "${2:-spoof_drops}" | awk '/packets/ { print $2 }'; }
+# egress_counter NODE: egress_drops over every netdev table (before Linux
+# 6.17 each veth has its own).
+egress_counter() {
+  lab exec "$1" -- nft -j list counters | python3 -c 'import json, sys
+print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
+          if o.get("counter", {}).get("family") == "netdev" and o["counter"]["name"] == "egress_drops"))'
+}

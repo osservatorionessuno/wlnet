@@ -125,10 +125,12 @@ network, and its address sits on the host's `wln0`.
 1. The client usually does not choose a source address. A routing rule
    for its user (`uidrange`) sends overlay traffic through a table whose
    routes carry the workload's address as source.
-2. The packet leaves the host's own stack, so the identity check is on
-   the output hook: an overlay source must belong to the uid that created
-   the sending socket.
-3. The sender's policy matches the uid, destination and port.
+2. The packet leaves the host's own stack, and the identity check is at
+   netdev egress, the last hook before the device: an overlay source
+   must belong to the uid that created the sending socket. To the same
+   machine, over `lo`, the source is first rewritten to the sender's.
+3. The sender's policy matches the source, destination and port; to the
+   same machine, the receiving side does, after the rewrite.
 4. From here the path is the same as above.
 
 ## Key decisions
@@ -182,8 +184,8 @@ ports stay the runtime's. There is no bridge, so even traffic between two
 workloads on one machine crosses the host's policy.
 
 A `process` workload is for what must share the host's network, such as
-a reverse proxy on a public address. Its identity is weaker, because on
-the same machine it rests on the uid rather than the address. An
+a reverse proxy on a public address. Its identity is weaker: it rests on
+the uid that created a socket, not on an interface of its own. An
 application that binds its address itself can declare `source: bound` and
 skip the routing rule. [Workloads](workloads.md) covers both tiers in
 practice.
@@ -261,8 +263,9 @@ The receiving machine checks every flow into its workloads on its own,
 which is sound given the identity layer. The sending machine checks every
 flow out, so disallowed traffic stops before it crosses the transport. A
 compromised sender can skip its own check, and the receiver still refuses.
-Same-machine traffic between process workloads is checked once, by uid,
-because the kernel gives it the destination's own address as source.
+Same-machine traffic is checked once, by the receiving side, after its
+source is rewritten to its sender's: the kernel gives it the
+destination's own address.
 
 Replies and ICMPv6 are always allowed. The modes are `enforce`, `log`
 (counted and logged, let through, for rollouts) and `off`. Only `enforce`
@@ -327,6 +330,6 @@ identity layer and policy cost about 20 to 30 percent of throughput
 against no filter, and about 35 percent of new connections per second in
 routed mode. Adding 100 workloads and flows per machine changes little,
 because bindings and flows live in hashed sets. Connection tracking is
-the largest single cost, so only policy turns it on. Per-user routing
-rules are the one cost that grows linearly. `lab/bench.sh` reproduces the
-measurements.
+the largest single cost; same-machine identity needs it, so it is always
+on. Per-user routing rules are the one cost that grows linearly.
+`lab/bench.sh` reproduces the measurements.

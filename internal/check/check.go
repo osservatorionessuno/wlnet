@@ -484,19 +484,23 @@ func (c *checker) listeners() {
 				case s.uid == w.UID:
 				case s.uid < 0 && port.Proto == "tcp":
 					problem = fmt.Sprintf("the socket was created by root (socket activation, a root master): "+
-						"its SYN-ACKs leave as root and are dropped, so other nodes cannot connect; "+
+						"its SYN-ACKs leave as root and are dropped, so no client can connect; "+
 						"create it as %s (uid %d)", w.User, w.UID)
 				case s.uid < 0:
 					problem = fmt.Sprintf("the socket was created by root: its replies leave as root and are dropped; "+
 						"create it as %s (uid %d), not through socket activation", w.User, w.UID)
 				default:
-					problem = fmt.Sprintf("a listener owned by uid %d, not %s's (uid %d): it answers for %s",
-						s.uid, w.User, w.UID, w.Name)
+					problem = fmt.Sprintf("a listener owned by uid %d, not %s's (uid %d): its replies are dropped, "+
+						"so %s's clients get no answer", s.uid, w.User, w.UID, w.Name)
 				}
 			}
-			if problem != "" {
+			switch {
+			case problem != "":
 				c.warn("%s: %s", where, problem)
-			} else {
+			case port.Proto == "udp" && slices.ContainsFunc(serving, socket.anyIPv6):
+				c.note("%s: listening on [::]: same-machine clients get an answer only if the server uses "+
+					"IPV6_PKTINFO; otherwise bind %s (workloads: process: the host's network)", where, w.Address)
+			default:
 				c.ok("%s: listening", where)
 			}
 		}
@@ -654,6 +658,19 @@ func (c *checker) firewalls() {
 	for _, t := range tables {
 		c.note("other firewall: table %s (%s) can drop overlay traffic unless it allows it "+
 			"(adopting: Firewalls already on the machines); %s", t, strings.Join(chains[t], "; "), legacyNote)
+	}
+	var untracked []string
+	for _, e := range doc.Nftables {
+		if r := e.Rule; r != nil && (r.Family != "inet" || r.Table != plan.Table) {
+			if b, _ := json.Marshal(r.Expr); strings.Contains(string(b), `"notrack"`) {
+				untracked = append(untracked, r.Family+" "+r.Table+" "+r.Chain)
+			}
+		}
+	}
+	if len(untracked) > 0 {
+		slices.Sort(untracked)
+		c.note("notrack in %s: same-machine traffic it exempts from connection tracking is not rewritten to its "+
+			"sender's address, and connections to process workloads fail", strings.Join(slices.Compact(untracked), ", "))
 	}
 	if len(tables) == 0 {
 		c.ok("other firewalls: no other IPv6 filter chain on the overlay's hooks drops traffic (%s)", legacyNote)

@@ -494,63 +494,55 @@ func TestPolicyElements(t *testing.T) {
 		}
 		return false
 	}
-	flow := func(src string, uid int, dst, proto string, port int) plan.Flow {
-		fl := plan.Flow{UID: uid, Dst: h[dst], Proto: proto, Port: port}
-		if src != "" {
-			fl.Src = h[src]
-		}
-		return fl
+	flow := func(src, dst, proto string, port int) plan.Flow {
+		return plan.Flow{Src: h[src], Dst: h[dst], Proto: proto, Port: port}
 	}
 
-	// n1 sends web -> app, web -> api, app -> db and app -> cache (both
-	// ports) by uid, and receives web -> app by address.
+	// n1 sends web -> app, web -> api, web -> pod, app -> db and
+	// app -> cache (both ports), and receives web -> app, all by address.
 	p := mustCompile(t, d, f, "n1")
 	if p.Policy.Mode != decl.PolicyEnforce {
 		t.Fatalf("mode %q", p.Policy.Mode)
 	}
 	for _, want := range []plan.Flow{
-		flow("", 1001, "app", "tcp", 3000),
-		flow("", 1001, "api", "tcp", 8000),
-		flow("", 1002, "db", "tcp", 5432),
-		flow("", 1002, "cache", "tcp", 6379),
-		flow("", 1002, "cache", "udp", 9121),
+		flow("web", "app", "tcp", 3000),
+		flow("web", "api", "tcp", 8000),
+		flow("app", "db", "tcp", 5432),
+		flow("app", "cache", "tcp", 6379),
+		flow("app", "cache", "udp", 9121),
 	} {
-		if !has(p.Policy.UIDFlows, want) {
-			t.Errorf("n1 uid flows: missing %+v in %+v", want, p.Policy.UIDFlows)
+		if !has(p.Policy.Flows, want) {
+			t.Errorf("n1 flows: missing %+v in %+v", want, p.Policy.Flows)
 		}
 	}
-	if len(p.Policy.UIDFlows) != 6 || len(p.Policy.Flows) != 1 || !has(p.Policy.Flows, flow("web", 0, "app", "tcp", 3000)) {
-		t.Errorf("n1: %d uid flows, flows %+v", len(p.Policy.UIDFlows), p.Policy.Flows)
+	if len(p.Policy.Flows) != 6 {
+		t.Errorf("n1: %d flows, want 6 (web -> app once): %+v", len(p.Policy.Flows), p.Policy.Flows)
 	}
 
 	// n2 receives web -> api and app -> db, and its namespaced api sends
-	// to cache by address, with no uid.
+	// to cache.
 	p = mustCompile(t, d, f, "n2")
 	for _, want := range []plan.Flow{
-		flow("web", 0, "api", "tcp", 8000),
-		flow("app", 0, "db", "tcp", 5432),
-		flow("api", 0, "cache", "tcp", 6379),
-		flow("cache", 0, "agent.n2", "tcp", 9100),
+		flow("web", "api", "tcp", 8000),
+		flow("app", "db", "tcp", 5432),
+		flow("api", "cache", "tcp", 6379),
+		flow("cache", "agent.n2", "tcp", 9100),
 	} {
 		if !has(p.Policy.Flows, want) {
 			t.Errorf("n2 flows: missing %+v", want)
 		}
 	}
-	if len(p.Policy.UIDFlows) != 0 {
-		t.Errorf("n2 has no process workloads, got uid flows %+v", p.Policy.UIDFlows)
-	}
 	// api -> cache:metrics is not declared (only :redis).
-	if has(p.Policy.Flows, flow("api", 0, "cache", "udp", 9121)) {
+	if has(p.Policy.Flows, flow("api", "cache", "udp", 9121)) {
 		t.Error("n2: undeclared api -> cache:metrics allowed")
 	}
 
 	// n3 receives app -> cache (tcp and udp), api -> cache:redis and
-	// cache -> agent.n3, and sends cache -> each agent instance by uid.
+	// cache -> agent.n3, and sends cache -> each agent instance.
 	p = mustCompile(t, d, f, "n3")
-	if len(p.Policy.Flows) != 4 || !has(p.Policy.Flows, flow("cache", 0, "agent.n3", "tcp", 9100)) ||
-		len(p.Policy.UIDFlows) != 2 || !has(p.Policy.UIDFlows, flow("", 1003, "agent.n2", "tcp", 9100)) ||
-		!has(p.Policy.UIDFlows, flow("", 1003, "agent.n3", "tcp", 9100)) {
-		t.Errorf("n3: flows %+v uid %+v", p.Policy.Flows, p.Policy.UIDFlows)
+	if len(p.Policy.Flows) != 5 || !has(p.Policy.Flows, flow("cache", "agent.n3", "tcp", 9100)) ||
+		!has(p.Policy.Flows, flow("cache", "agent.n2", "tcp", 9100)) {
+		t.Errorf("n3: flows %+v", p.Policy.Flows)
 	}
 }
 
@@ -566,7 +558,7 @@ func TestPolicyModes(t *testing.T) {
 		t.Fatalf("n1 keeps the global mode: %q", p.Policy.Mode)
 	}
 	d.Policy.Mode = decl.PolicyOff
-	if p := mustCompile(t, d, f, "n1"); p.Policy.Mode != decl.PolicyOff || len(p.Policy.Flows)+len(p.Policy.UIDFlows) != 0 {
+	if p := mustCompile(t, d, f, "n1"); p.Policy.Mode != decl.PolicyOff || len(p.Policy.Flows) != 0 {
 		t.Fatalf("off: %+v", p.Policy)
 	}
 	d.Policy.Mode = ""

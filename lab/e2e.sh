@@ -156,18 +156,34 @@ run_transport() {
     fail "web's user cannot use web's address"
   fi
 
-  before="$(counter n1 spoof_drops)"
+  before="$(egress_counter n1)"
   if ! as_wl n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1 &&
-     [[ $(counter n1 spoof_drops) -gt $before ]]; then
-    pass "app's user using web's address: dropped (spoof_drops)"
+     [[ $(egress_counter n1) -gt $before ]]; then
+    pass "app's user using web's address: dropped (egress_drops)"
   else
     fail "app's user could use web's address"
   fi
 
-  if as_wl n1 1002 ping -6 -c1 -W2 -I "$web" "$app" >/dev/null 2>&1; then
-    pass "same-node traffic exempt from address anti-spoofing"
+  # On the same node it is rewritten to its own: policy is flushed, since
+  # app -> app is no flow.
+  lab exec n1 -- nft flush chain inet wlnet policy_in
+  got="$(as_wl n1 1002 python3 -c "$FREEBIND_RECV_PY" "$app" & sleep 0.5
+         as_wl n1 1002 python3 -c "$FREEBIND_SEND_PY" "$web" "$app"; wait)"
+  # A connected client (a resolver's way) gets its answer from a UDP server
+  # bound to its address, not from [::] without IPV6_PKTINFO.
+  local answer
+  answer="$(as_wl n1 1002 python3 -c "$UDP_ECHO_PY" "$app" 9300 & sleep 0.5
+            as_wl n1 1001 python3 -c "$UDP_ASK_PY" "$app" 9300; wait)"
+  overlay_apply "$TMP" "$mode" n1 >/dev/null
+  if [[ $got == "$app" ]]; then
+    pass "same node: app's user sending from web's address arrives from app's (SNAT on lo by socket owner)"
   else
-    fail "same-node traffic dropped"
+    fail "same node: app's user sending from web's address arrived as '${got:-nothing}'"
+  fi
+  if [[ $answer == "answered from $app" ]]; then
+    pass "same node: a connected UDP client is answered by a server bound to its address"
+  else
+    fail "same node: connected UDP client to a server bound to app's address: ${answer:-nothing}"
   fi
 
   # Forged packets straight to n1's underlay interface, from the lab router
@@ -408,7 +424,13 @@ EOF
 
   # Tampering: a flushed table keeps the table but loses every rule. check
   # reports it, and apply up restores the filter with the counters kept.
+  # A frame injected on lo is dropped by the identity filter's lo rule.
+  inject_lo() {
+    lab exec n1 -- python3 -c "$PACKET_PY" lo "$app" "$web" 9121 flushcheck 00:00:00:00:00:00 >/dev/null 2>&1
+    sleep 0.3
+  }
   local drops
+  inject_lo
   drops="$(counter n1 spoof_drops)"
   lab exec n1 -- nft flush table inet wlnet
   if grep -q 'WARN  ruleset: the tables differ from what apply loaded' <<<"$(node_check n1 || true)"; then
@@ -417,8 +439,7 @@ EOF
     fail "wlnet check missed a flushed table"
   fi
   overlay_apply "$TMP" "$mode" n1 >/dev/null
-  if [[ $(counter n1 spoof_drops) -ge $drops && $drops -gt 0 ]] &&
-     ! as_wl n1 1002 ping -6 -c1 -W2 -I "$web" "$n2" >/dev/null 2>&1 &&
+  if [[ $(counter n1 spoof_drops) -ge $drops && $drops -gt 0 ]] && inject_lo &&
      [[ $(counter n1 spoof_drops) -gt $drops ]]; then
     pass "flushed table: apply up restores the identity filter, counters carried over ($drops+)"
   else
@@ -675,9 +696,8 @@ sys.exit(0 if (u.st_dev, u.st_ino) == (p.st_dev, p.st_ino) else 1)' "/run/netns/
 }
 
 # Identity binds sources, not listeners: another uid can listen on a stopped
-# workload's address. From another node this fails closed, since its
-# replies leave from the wrong uid. From the same node it works, a
-# documented limit.
+# workload's address. It fails closed, since its replies leave from the
+# wrong uid: dropped at egress for another node, on lo for the same one.
 IMPOSTOR_PY='
 import socket, sys
 s = socket.socket(socket.AF_INET6); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -697,6 +717,25 @@ except OSError:
 '
 node_check() { node_overlay "$TMP" "$1" "$TMP/$mode/$1" check; }
 
+# UDP_ECHO_PY ADDR PORT: answer one datagram. UDP_ASK_PY DST PORT: query
+# from a connected, unbound socket.
+UDP_ECHO_PY='
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind((sys.argv[1], int(sys.argv[2]))); s.settimeout(5)
+try:
+    d, peer = s.recvfrom(64); s.sendto(d, peer)
+except OSError:
+    pass
+'
+UDP_ASK_PY='
+import socket, sys
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.settimeout(3); s.connect((sys.argv[1], int(sys.argv[2])))
+s.send(b"q")
+try:
+    s.recv(64); print("answered from", s.getpeername()[0])
+except OSError:
+    print("no answer")
+'
 # ROOT_LISTEN_PY tcp|udp ADDR PORT UID: create the socket as root, then
 # serve as UID (tcp: accept one, answer pong; udp: answer once).
 ROOT_LISTEN_PY='
@@ -735,21 +774,22 @@ listener_checks() {
   else
     fail "wlnet check missed the impostor's listener"
   fi
+  before="$(counter n1 spoof_drops)"
   got="$(as_wl n1 1001 python3 -c "$ASK_PY" "$app" 3000 "$web")"
   wait "$imp" 2>/dev/null || true
-  if [[ $got == impostor ]]; then
-    pass "documented limit: on the same node, another uid listening on a stopped workload's address answers for it"
+  if [[ $got == refused && $(counter n1 spoof_drops) -gt $before ]]; then
+    pass "a client on the same node never hears an impostor on a workload's address (its replies dropped on lo: spoof_drops)"
   else
-    fail "same-node impostor: got '$got' (did the documented limit change?)"
+    fail "same-node impostor: got '$got'"
   fi
 
-  before="$(counter n3 spoof_drops)"
+  before="$(egress_counter n3)"
   as_wl n3 1005 python3 -c "$IMPOSTOR_PY" "$cache" 6379 & imp=$!
   wait_listen n3 1005 tcp 6379
   got="$(as_wl n1 1002 python3 -c "$ASK_PY" "$cache" 6379 "$app")"
   wait "$imp" 2>/dev/null || true
-  if [[ $got == refused && $(counter n3 spoof_drops) -gt $before ]]; then
-    pass "another node's client never reaches an impostor on a workload's address (its replies dropped: spoof_drops)"
+  if [[ $got == refused && $(egress_counter n3) -gt $before ]]; then
+    pass "another node's client never reaches an impostor on a workload's address (its replies dropped: egress_drops)"
   else
     fail "cross-node impostor: client got '$got'"
   fi
@@ -762,14 +802,14 @@ listener_checks() {
   for proto in tcp udp; do
     port=6379 want="its SYN-ACKs leave as root and are dropped"
     [[ $proto == udp ]] && port=9121 want="its replies leave as root and are dropped"
-    before="$(counter n3 spoof_drops)"
+    before="$(egress_counter n3)"
     lab exec n3 -- python3 -c "$ROOT_LISTEN_PY" "$proto" "$cache" "$port" 1003 & srv=$!
     wait_listen n3 1003 "$proto" "$port"
     out1="$(node_check n3 || true)"
     if as_wl n1 1002 python3 -c "$PROBE_PY" probe "$proto" "$cache" "$port" "$app"; then got=reached; else got=refused; fi
     kill "$srv" 2>/dev/null || true; wait "$srv" 2>/dev/null || true
-    if [[ $got == refused && $(counter n3 spoof_drops) -gt $before ]] && grep -qF "$want" <<<"$out1"; then
-      pass "documented limit: a $proto socket root created for cache cannot serve another node (spoof_drops), and check says so"
+    if [[ $got == refused && $(egress_counter n3) -gt $before ]] && grep -qF "$want" <<<"$out1"; then
+      pass "documented limit: a $proto socket root created for cache cannot serve another node (egress_drops), and check says so"
     else
       fail "root-created $proto socket: client $got (did the documented limit change?); check: $(grep "($proto $port)" <<<"$out1")"
     fi
@@ -814,11 +854,11 @@ freebind_checks() {
   lab exec n2 -- nft flush chain inet wlnet policy_out
   lab exec n3 -- nft flush chain inet wlnet policy_in
   for src in "$api" "${api%:*:*:*:*}::dead"; do
-    before="$(counter n2 spoof_drops)"
+    before="$(egress_counter n2)"
     got="$(as_wl n3 1003 python3 -c "$FREEBIND_RECV_PY" "$cache" & sleep 0.5
            as_wl n2 1005 python3 -c "$FREEBIND_SEND_PY" "$src" "$cache"; wait)"
-    if [[ -z $got && $(counter n2 spoof_drops) -gt $before ]]; then
-      pass "another uid on n2 sending from $src (IPV6_FREEBIND, no policy): dropped on n2 (spoof_drops)"
+    if [[ -z $got && $(egress_counter n2) -gt $before ]]; then
+      pass "another uid on n2 sending from $src (IPV6_FREEBIND, no policy): dropped on n2 (egress_drops)"
     else
       fail "forged source $src from n2: received on n3 as '$got'"
     fi
@@ -828,11 +868,11 @@ freebind_checks() {
   # receiver would stop it (the source is a peer's /64 arriving on the
   # underlay, as a forger's would), so the sending node must.
   lab exec n1 -- nft flush chain inet wlnet policy_in
-  before="$(counter n2 spoof_drops)"
+  before="$(egress_counter n2)"
   got="$(as_wl n1 1001 python3 -c "$FREEBIND_RECV_PY" "$web" & sleep 0.5
          as_wl n2 1005 python3 -c "$FREEBIND_SEND_PY" "$cache" "$web"; wait)"
-  if [[ -z $got && $(counter n2 spoof_drops) -gt $before ]]; then
-    pass "another uid on n2 sending as cache, a workload on n3 (IPV6_FREEBIND, no policy): dropped on n2 (spoof_drops)"
+  if [[ -z $got && $(egress_counter n2) -gt $before ]]; then
+    pass "another uid on n2 sending as cache, a workload on n3 (IPV6_FREEBIND, no policy): dropped on n2 (egress_drops)"
   else
     fail "n2 sending as n3's cache: received on n1 as '$got'"
   fi

@@ -122,7 +122,7 @@ func TestProblems(t *testing.T) {
 	has(t, out,
 		"WARN  ruleset: table inet wlnet not loaded",
 		"WARN  peer n3 (fdca:cf60:e073:3::1): unreachable",
-		"WARN  app:http (tcp 3000): a listener owned by uid 1005, not app's (uid 1002): it answers for app",
+		"WARN  app:http (tcp 3000): a listener owned by uid 1005, not app's (uid 1002): its replies are dropped, so app's clients get no answer",
 		"WARN  web:http (tcp 8080): nothing listening",
 		"note  other firewall: table inet filter (input on input: policy drop)", "iptables-legacy rules are not visible")
 }
@@ -215,7 +215,7 @@ func TestListenerKinds(t *testing.T) {
 	out := findings(t, a)
 	has(t, out, "WARN  web:http (tcp 8080): listening on IPv4 only; the overlay is IPv6",
 		"WARN  app:http (tcp 3000): the socket was created by root (socket activation, a root master): "+
-			"its SYN-ACKs leave as root and are dropped, so other nodes cannot connect")
+			"its SYN-ACKs leave as root and are dropped, so no client can connect")
 
 	// A root-created UDP socket replies as root and is dropped.
 	a, run = setup(t, "n3")
@@ -224,6 +224,25 @@ func TestListenerKinds(t *testing.T) {
 	out = findings(t, a)
 	has(t, out, "ok    cache:redis (tcp 6379): listening",
 		"WARN  cache:metrics (udp 9121): the socket was created by root: its replies leave as root and are dropped")
+
+	// A UDP server on [::] answers same-machine clients only with
+	// IPV6_PKTINFO; bound to its address, it is fine.
+	run.out["ss -H -l -n -e -u"] = "UNCONN 0 0 [::]:9121 [::]:* uid:1003 ino:3 sk:3\n"
+	has(t, findings(t, a), "note  cache:metrics (udp 9121): listening on [::]: same-machine clients get an answer only if the server uses IPV6_PKTINFO")
+	run.out["ss -H -l -n -e -u"] = "UNCONN 0 0 [fdca:cf60:e073:3::cac:e]:9121 [::]:* uid:1003 ino:3 sk:3\n"
+	has(t, findings(t, a), "ok    cache:metrics (udp 9121): listening")
+}
+
+func TestNotrack(t *testing.T) {
+	// Another table's notrack keeps same-machine traffic from being rewritten.
+	a, run := setup(t, "n1")
+	run.out["nft -j list ruleset"] = `{"nftables": [{"rule": {"family": "inet", "table": "raw", "chain": "pre",
+		"expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "lo"}}, {"notrack": null}]}}]}`
+	has(t, findings(t, a), "note  notrack in inet raw pre: same-machine traffic it exempts from connection tracking")
+	run.out["nft -j list ruleset"] = `{"nftables": []}`
+	if strings.Contains(findings(t, a), "notrack") {
+		t.Error("no notrack, no note")
+	}
 }
 
 func TestApplied(t *testing.T) {

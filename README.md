@@ -78,17 +78,14 @@ watcher and names.
 
 Known limits:
 
-- A process with `CAP_NET_RAW` on a machine can still forge packets as
-  that machine's workloads toward the machine itself.
 - Workloads on the host's network (`kind: process`) have weaker
   guarantees than those with a namespace of their own.
 - The WireGuard mesh is full, which suits tens of machines.
 - Renaming or moving a workload changes its address.
 
-Planned next: honest sources between workloads on one machine, which
-closes the rest of the `CAP_NET_RAW` gap on `lo`, an optional nftables
-flowtable, and `.deb` and `.rpm` packages. See the
-[threat model](docs/threat-model.md) for the limits in detail.
+Planned next: an optional nftables flowtable, and `.deb` and `.rpm`
+packages. See the [threat model](docs/threat-model.md) for the limits in
+detail.
 
 ## Install
 

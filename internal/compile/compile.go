@@ -375,8 +375,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 }
 
 // compilePolicy returns this node's set elements: the receiver side for
-// flows into its workloads, and the sender side for flows out of them, by
-// uid for process workloads and by address for namespaced ones.
+// flows into its workloads, and the sender side for flows out of them.
 func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Workload, local []plan.Workload) plan.Policy {
 	pol := plan.Policy{Mode: d.Policy.Mode}
 	if m := d.Nodes[node].Policy; m != "" {
@@ -431,19 +430,7 @@ func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Work
 							port := d.Workloads[dstName].Ports[pn]
 							comment := fmt.Sprintf("%s -> %s:%s", src.Host, dst.Host, pn)
 							el := plan.Flow{Src: src.Address, Dst: dst.Address, Proto: port.Proto, Port: port.Port, Comment: comment}
-							if dst.Node == node {
-								addFlow(&pol.Flows, el)
-							}
-							if src.Node == node {
-								switch src.Kind {
-								case decl.KindProcess:
-									u := el
-									u.Src, u.UID = netip.Addr{}, src.UID
-									addFlow(&pol.UIDFlows, u)
-								default:
-									addFlow(&pol.Flows, el)
-								}
-							}
+							addFlow(&pol.Flows, el)
 						}
 					}
 				}

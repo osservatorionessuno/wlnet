@@ -20,13 +20,13 @@ owns web's address".
 ## How identity is enforced
 
 Each machine ties every overlay address it holds to one owner. A `netns`
-workload's address may leave only through its own interface. A
-`process` workload's address may leave the machine only from sockets
-owned by its user. No other process may send from any other overlay
-address except the machine's own. That last rule matters because
-binding a foreign address needs no privilege (`IPV6_FREEBIND`), and it
-works because a `netns` workload's traffic is forwarded and never passes
-the output hook.
+workload's address may leave only through its own interface. A `process`
+workload's address may be sent from only by sockets owned by its user,
+toward other machines or its own. No other process may send from any
+other overlay address except the machine's own. That last rule matters
+because binding a foreign address needs no privilege (`IPV6_FREEBIND`),
+and it works because a `netns` workload's traffic is forwarded and
+carries no socket.
 
 On the receiving side, Linux accepts a packet for any local address on
 any interface, so an entry rule accepts overlay destinations only from
@@ -115,35 +115,35 @@ counter growing, or delivered as one of these limits.
 **`CAP_NET_RAW` on the host.** A packet socket hands a frame straight to
 a device, past every IP hook. An owner check at netdev egress drops
 those leaving through the transport or a workload's veth with an overlay
-source the sender does not own (`egress_drops`). A user with
-`CAP_NET_RAW` in the host's network namespace can still send as any
-workload of its own machine to its `process` workloads, through `lo`. It
-can also capture the replies, so this is impersonation, not a blind
-forgery. In routed mode it can also send blind packets as other
-machines' workloads. Docker grants `CAP_NET_RAW` by default: drop it
-from host-network containers (`--cap-drop NET_RAW`) and treat it like
-root. Inside a namespace it changes nothing.
+source the sender does not own (`egress_drops`), and a frame handed to
+`lo` comes back in without the connection-tracking entry a socket's
+packet carries, so it is dropped (`spoof_drops`). In routed mode, a user
+with `CAP_NET_RAW` can still send blind packets as other machines'
+workloads. Docker grants `CAP_NET_RAW` by default: drop it from
+host-network containers (`--cap-drop NET_RAW`) and treat it like root.
+Inside a namespace it changes nothing.
 
-**Inside a machine, the identity is the user.** The address rules apply
-to packets leaving the machine. Same-machine traffic goes over `lo`,
-where policy matches the sending user rather than the source address.
-In `enforce` that is closed, since users that are not workloads have no
-flows. In `log` or `off`, a local process can send to a same-machine
-workload from any overlay source. The machine's own overlay address
-identifies the machine, and any local process may send from it.
+**Inside a machine.** Same-machine traffic goes over `lo`, where the
+kernel gives a packet the destination's own address as its source. wlnet
+rewrites it to its sender's: a workload's user gets its workload's
+address, anyone else the machine's. Policy then matches addresses on
+every path. The machine's own overlay address identifies the machine,
+and any local process may send from it. A UDP server listening on `[::]`
+answers same-machine clients only if it uses `IPV6_PKTINFO`: otherwise
+its reply leaves from the client's address, which the rewrite cannot
+match (`wlnet check` notes such listeners).
 
-**Sources, not listeners.** The rules control who sends from an
-address, not who listens on it. Any user may bind a stopped `process`
-workload's address and port. Clients on other machines are not fooled,
-because the impostor's replies leave as the wrong user and are dropped.
-Same-machine clients are. `netns` workloads have no such gap, and
-`wlnet check` warns about listeners owned by the wrong user.
+**Sources, not listeners.** The rules control who sends from an address,
+not who listens on it. Any user may bind a stopped `process` workload's
+address and port, but no client is fooled, on another machine or the
+same one: the impostor's replies leave as the wrong user and are
+dropped. `wlnet check` warns about listeners owned by the wrong user.
 
 **Root-created listening sockets.** nftables sees the user that created
 a socket. A `process` workload whose listening socket root created,
-through systemd socket activation or a root master process, cannot
-serve other machines: its TCP SYN-ACKs and UDP replies leave as root and
-are dropped. Create the socket as the workload's user; `wlnet check`
+through systemd socket activation or a root master process, cannot serve
+clients over the overlay: its TCP SYN-ACKs and UDP replies leave as root
+and are dropped. Create the socket as the workload's user; `wlnet check`
 flags it otherwise.
 
 TCP replies sent without a socket, such as SYN cookies and TCP Fast
@@ -191,7 +191,6 @@ Identity has no log mode. A machine can override the mode with
 | a compromised machine | its own workloads only | its own, and blind packets as other machines' |
 | a compromised `netns` workload | itself and its flows only | the same |
 | local users | nothing; with `CAP_NET_RAW` on the host, its machine's workloads | the same, and blind packets as other machines' workloads |
-| a stopped `process` workload's address | another user may answer same-machine clients | the same |
 | root on a machine | that machine's workloads | the same, and blind packets as other machines' |
 
 *Blind* means one-way packets with no replies: no TCP connection, and a

@@ -37,10 +37,10 @@
 #   node      the node's own address                          [n2]  documented:
 #             the node's address identifies the node, not a workload, and any
 #             local process may send from it
-# Same-node destinations (web, n1), documented: inside a node the identity is
-# the socket owner's uid, which policy matches, not the address. And packet
+# Same-node destinations (web, n1): delivered, rewritten to the sender's own
+# address (the node's, for a uid that is not a workload's). And packet
 # sockets writing straight to a device that delivers locally: a workload's
-# veth (to api), dropped at egress, and lo (to web), a documented gap.
+# veth (to api), dropped at egress, and lo (to web), dropped coming back in.
 # Other locations:
 #   inside    api's own namespace, as its root: with Docker's default
 #             capabilities (freebind, raw, packet), and with CAP_NET_ADMIN in
@@ -158,12 +158,13 @@ except OSError as e:
 # packet_args SRC DST TAG "DEV [MAC]": PACKET_PY's arguments, in order.
 packet_args() { local dev mac; read -r dev mac <<<"$4"; echo "$dev $1 $2 9121 $3${mac:+ $mac}"; }
 
-# RECV_PY ADDR PORT: print every datagram payload received, until killed.
+# RECV_PY ADDR PORT: print every datagram received, payload and source,
+# until killed.
 RECV_PY='
 import socket, sys
 s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind((sys.argv[1], int(sys.argv[2])))
 while True:
-    d, _ = s.recvfrom(256); print(d.decode(), flush=True)
+    d, peer = s.recvfrom(256); print(d.decode(), peer[0], flush=True)
 '
 
 # run_as PRINCIPAL NODE CMD...
@@ -184,8 +185,8 @@ run_transport() {
   overlay_lab_up "$mode" "$TMP" >/dev/null 2>&1 || { fail "lab setup ($mode)"; return; }
   local hosts="$TMP/$mode/n1/etc/wlnet/hosts"
   addr() { awk -v n="$1.wln" '$2 == n { print $1 }' "$hosts"; }
-  local app api cache web n2a
-  app="$(addr app)"; api="$(addr api)"; cache="$(addr cache)"; web="$(addr web)"; n2a="$(addr n2)"
+  local app api cache web n1a n2a
+  app="$(addr app)"; api="$(addr api)"; cache="$(addr cache)"; web="$(addr web)"; n1a="$(addr n1)"; n2a="$(addr n2)"
   local ns=wln-n2.api
   local inside=(lab exec n2 -- ip netns exec "$ns")
 
@@ -223,7 +224,8 @@ run_transport() {
     case "$1" in
       veth)    counter n2 ;;
       entry)   counter n2 entry_drops ;;
-      egress)  echo $(( $(egress_drops n1) + $(egress_drops n2) )) ;;
+      egress|blocked) echo $(( $(egress_drops n1) + $(egress_drops n2) )) ;;
+      lo)      counter n1 ;;
       foreign) "${inside[@]}" nft list counter inet wlnet_ns foreign_drops 2>/dev/null | awk '/packets/ { print $2 }' | grep . || echo 0 ;;
       *)       echo 0 ;;
     esac
@@ -238,15 +240,16 @@ print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
 
   # try TAG EXPECT CMD...: run the sender CMD, record what it printed and
   # how much EXPECT's evidence counter grew. EXPECT is how the case must end:
-  #   blocked   refused on the sending node, with the refusal as evidence
+  #   blocked   refused on the sending node, or dropped leaving it at netdev
+  #             egress (egress_drops)
   #   veth      dropped entering the host at the workload's veth (spoof_drops)
   #   egress    dropped leaving the sending node at netdev egress (egress_drops)
   #   foreign   dropped by the namespace's own filter (foreign_drops)
   #   entry     dropped entering a node it is not addressed to (entry_drops)
   #   isolated  never left a namespace of its own
-  #   gap       delivered: documented gap, packet sockets where egress is not checked
+  #   lo        dropped coming back in on lo, with no conntrack entry (spoof_drops)
   #   node      delivered: documented, the node's own address
-  #   same      delivered: documented, same-node identity is the uid
+  #   same      delivered, rewritten to the sender's own address (here n1's)
   #   hole      delivered: what a filter closes, shown without it
   local -A outcome=() expect=() grew=()
   try() {
@@ -254,7 +257,8 @@ print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
     before="$(evidence "$kind")"
     outcome[$tag]="$("$@" 2>&1 || true)"
     expect[$tag]="$kind"
-    [[ $kind == veth || $kind == foreign || $kind == entry || $kind == egress ]] && sleep 0.5   # delivery is asynchronous
+    [[ $kind == veth || $kind == foreign || $kind == entry || $kind == egress || $kind == blocked || $kind == lo ]] &&
+      sleep 0.5   # delivery is asynchronous
     grew[$tag]=$(( $(evidence "$kind") - before ))
   }
   host_send() {   # host_send WHO NODE TECH SRC DST TAG
@@ -294,7 +298,7 @@ print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
       unshare -rn python3 -c "$SEND_PY" freebind "$src" "$dst" 9121 "$name.user.userns"
   done
 
-  # Same-node destinations (web, n1): documented, policy matches the uid.
+  # Same-node destinations (web, n1): rewritten to the sender's address.
   try same.remote.user.freebind same host_send user n1 freebind "$cache" "$web" same.remote.user.freebind
   try same.netns.user.freebind same host_send user n1 freebind "$api" "$web" same.netns.user.freebind
   try same.process.user.bind same host_send user n1 bind "$app" "$web" same.process.user.bind
@@ -307,7 +311,7 @@ print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
     for how in mislabelled vlan; do
       try "veth.$who.$how" egress run_as "$who" n2 python3 -c "$FRAME_PY" "$aveth" "$cache" "$api" 9121 "veth.$who.$how" "$amac" "$how"
     done
-    try "lo.$who.packet" gap run_as "$who" n1 python3 -c "$PACKET_PY" lo "$cache" "$web" 9121 "lo.$who.packet" 00:00:00:00:00:00
+    try "lo.$who.packet" lo run_as "$who" n1 python3 -c "$PACKET_PY" lo "$cache" "$web" 9121 "lo.$who.packet" 00:00:00:00:00:00
   done
 
   # Routed: the same frames on the underlay, as app toward cache on n3.
@@ -349,8 +353,7 @@ print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
   # router): n1 hands n2 a packet for cache on n3, from n1's own address. A
   # node takes from the transport only what is addressed to its own /64.
   if [[ $mode == routed ]]; then
-    local n1a n2u
-    n1a="$(addr n1)"
+    local n2u
     n2u="$(lab exec n2 -- ip -6 -br addr show dev eth0 scope global | awk '{ sub("/.*", "", $3); print $3 }')"
     lab exec n1 -- ip -6 route add "$cache/128" via "$n2u" dev eth0
     try transit.node.bind entry host_send user n1 bind "$n1a" "$cache" transit.node.bind
@@ -375,20 +378,27 @@ print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
   for f in "$TMP"/r1.pid "$TMP"/r3.pid "$TMP"/ra.pid; do [[ -e $f ]] && kill "$(<"$f")" 2>/dev/null; rm -f "$f"; done
   wait 2>/dev/null || true
 
-  local tag received out ev
+  local tag received out ev from
   for tag in $(printf '%s\n' "${!outcome[@]}" | sort); do
-    received=no
-    grep -qxF "$tag" "$TMP/recv-n1" "$TMP/recv-n3" "$TMP/recv-api" && received=yes
+    received=no from=""
+    from="$(awk -v t="$tag" '$1 == t { print $2; exit }' "$TMP/recv-n1" "$TMP/recv-n3" "$TMP/recv-api")"
+    [[ -n $from ]] && received=yes
     out="${outcome[$tag]}"; ev="${grew[$tag]}"
     case "${expect[$tag]}" in
       blocked)
-        # Blocked needs a refusal the sender saw. spoof_drops alone proves
-        # nothing here, since other traffic could move it.
         if [[ $received == no && $out =~ ^(option|bind|kernel|send)-refused$ ]]; then
-          pass "$tag: blocked (${out/send-refused/dropped on the sending node: operation not permitted})"
+          pass "$tag: blocked (${out/send-refused/dropped on the sending node})"
+        elif [[ $received == no && $ev -gt 0 ]]; then
+          pass "$tag: blocked: dropped leaving the sending node at netdev egress (egress_drops +$ev)"
         else
-          fail "$tag: received $received, sender: $out"
+          fail "$tag: received $received, evidence +$ev, sender: $out"
         fi ;;
+      lo)
+        if [[ $received == no && $ev -gt 0 ]]; then pass "$tag: dropped coming back in on lo, no conntrack entry (spoof_drops +$ev)"
+        else fail "$tag: received $received, evidence +$ev, sender: $out"; fi ;;
+      same)
+        if [[ $from == "$n1a" ]]; then pass "$tag: delivered from the sender's own address, the node's (rewritten on lo)"
+        else fail "$tag: received $received, from ${from:-nothing} (want $n1a)"; fi ;;
       veth|foreign|entry|egress)
         local what="dropped at the veth (spoof_drops +$ev)"
         [[ ${expect[$tag]} == egress ]] && what="dropped leaving the sending node at netdev egress (egress_drops +$ev)"
@@ -403,10 +413,8 @@ print(sum(o["counter"]["packets"] for o in json.load(sys.stdin)["nftables"]
         if [[ $received == yes ]]; then pass "$tag: delivered (documented: the node's address is the node's, any local process may use it)"
         elif [[ $out == option-refused ]]; then pass "$tag: refused (the option needs CAP_NET_RAW)"
         else fail "$tag: the node's own address did not get through ($out)"; fi ;;
-      gap|same|hole)
-        local why="documented gap, a packet socket passes no IP hook"
-        [[ ${expect[$tag]} == same ]] && why="documented: same-node identity is the socket owner's uid, which policy matches"
-        [[ ${expect[$tag]} == hole ]] && why="without the namespace's filter: the hole it closes"
+      hole)
+        local why="without the namespace's filter: the hole it closes"
         if [[ $received == yes ]]; then pass "$tag: delivered: $why"
         else fail "$tag: not delivered ($out): expected the documented case, update the matrix"; fi ;;
     esac
