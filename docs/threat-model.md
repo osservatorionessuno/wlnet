@@ -117,11 +117,23 @@ a device, past every IP hook. An owner check at netdev egress drops
 those leaving through the transport or a workload's veth with an overlay
 source the sender does not own (`egress_drops`), and a frame handed to
 `lo` comes back in without the connection-tracking entry a socket's
-packet carries, so it is dropped (`spoof_drops`). In routed mode, a user
-with `CAP_NET_RAW` can still send blind packets as other machines'
-workloads. Docker grants `CAP_NET_RAW` by default: drop it from
-host-network containers (`--cap-drop NET_RAW`) and treat it like root.
-Inside a namespace it changes nothing.
+packet carries, so it is dropped (`spoof_drops`). A user with
+`CAP_NET_RAW` can still:
+
+- send to the machine's namespaced workloads as any of its workloads,
+  with an AF_XDP socket on their veths, which skips the egress hook;
+- in routed mode, send blind packets as other machines' workloads, with
+  an AF_XDP socket on the underlay, or a packet socket on a device below
+  or beside it (a bond member, a VLAN's parent, a bridge port, another
+  NIC on the segment), which wlnet does not check. On an underlay that
+  is not Ethernet, a frame labelled other than IPv6 passes the check.
+
+Neither reaches a WireGuard link. Treat `CAP_NET_RAW` on the host like
+root. Docker grants it by default, and its default seccomp profile
+allows AF_XDP sockets: drop it from host-network containers
+(`--cap-drop NET_RAW`). For a service, `RestrictAddressFamilies=~AF_XDP`
+in its unit refuses AF_XDP sockets. Inside a workload's namespace,
+`CAP_NET_RAW` gives none of this.
 
 **Inside a machine.** Same-machine traffic goes over `lo`, where the
 kernel gives a packet the destination's own address as its source. wlnet

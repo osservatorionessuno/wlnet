@@ -252,6 +252,16 @@ treats a chain as needing its device: apply creates wlnet's WireGuard
 link first; with the transport missing it loads the chain unhooked and
 fails, and the watcher re-applies when the link is back.
 
+AF_XDP sockets transmit past this hook, and in routed mode nothing
+checks the devices below the underlay; the
+[threat model](threat-model.md#known-limits) lists what that leaves.
+
+Over `lo`, the kernel gives a packet the destination's own address as
+its source. A NAT chain at postrouting rewrites a new connection's
+source to its sender's, by socket owner, and a filter after it drops
+what the rewrite leaves unowned. A frame injected on `lo` comes back
+without a connection-tracking entry and is dropped at prerouting.
+
 Bindings live in concatenated nftables sets, so each check is one rule
 whatever the number of workloads. The identity layer has no log mode,
 because policy would mean nothing without it. What it does and does not

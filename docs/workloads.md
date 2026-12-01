@@ -218,6 +218,9 @@ packets from it must come from that user's sockets.
   unprivileged workers) send their replies as root, which are
   dropped. For a low port, give the service
   `AmbientCapabilities=CAP_NET_BIND_SERVICE`.
+- Keep `CAP_NET_RAW` from the service and other host processes: with
+  it, a process can still send as other workloads (see the
+  [threat model](threat-model.md#known-limits)).
 
 Another user can listen on a stopped workload's address, but its replies
 leave as the wrong user and are dropped, so no client hears it. `wlnet
