@@ -45,7 +45,7 @@ cannot complete a TCP handshake or read anything back. Its one-way
 packets are harmless to TCP services and a risk to UDP protocols that
 trust the source address without authenticating it.
 
-## Who it defends against
+## Scenarios
 
 ### Hosts on the internet
 
@@ -161,7 +161,7 @@ flags it otherwise.
 TCP replies sent without a socket, such as SYN cookies and TCP Fast
 Open, are outside what the tests cover.
 
-## What it does not defend against
+## Out of scope
 
 - **Root on a machine**, meaning `CAP_NET_ADMIN` in the host's network
   namespace. It can rewrite the firewall, routes and files, read the
