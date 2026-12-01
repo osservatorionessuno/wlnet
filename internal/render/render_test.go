@@ -137,6 +137,7 @@ func TestIdentityFilter(t *testing.T) {
 		"table inet wlnet {}\ndelete table inet wlnet",
 		"elements = { fdca:cf60:e073:2::/64, fdca:cf60:e073:3::/64 }",
 		`ip6 saddr fdca:cf60:e073::/48 iifname != "lo" fib saddr . iif oif missing counter name "rpf_drops" drop`,
+		`ip6 daddr fdca:cf60:e073:1::1 meta l4proto != ipv6-icmp counter name "entry_drops" drop`,
 		`ip6 daddr fdca:cf60:e073::/48 iifname "lo" accept`,
 		`ip6 daddr fdca:cf60:e073:1::/64 iifname "wlnwg" ip6 saddr @peer_subnets accept`,
 		// Only the node's own subnet, since a node is not a transit router
@@ -153,9 +154,9 @@ func TestIdentityFilter(t *testing.T) {
 		// then checked; frames injected on lo, without a conntrack entry,
 		// dropped before conntrack.
 		"type nat hook postrouting priority srcnat; policy accept;\n\t\toifname \"lo\" ip6 daddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump lo_source",
-		"ip6 saddr . meta skuid @addr_owner return\n\t\tip6 saddr fdca:cf60:e073:1::1 return\n\t\tmeta skuid @uid_addr snat ip6 to meta skuid map @uid_addr\n\t\tsnat ip6 to fdca:cf60:e073:1::1",
+		"ip6 saddr . meta skuid @addr_owner return\n\t\tmeta skuid @uid_addr snat ip6 to meta skuid map @uid_addr\n\t\tmeta l4proto ipv6-icmp snat ip6 to fdca:cf60:e073:1::1\n\t}",
 		"type filter hook postrouting priority srcnat + 10; policy accept;\n\t\toifname \"lo\" ip6 saddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump lo_owner_check",
-		"ip6 saddr fdca:cf60:e073:1::1 return\n\t\tip6 saddr . meta skuid @addr_owner return\n\t\tcounter name \"spoof_drops\" drop",
+		"ip6 saddr fdca:cf60:e073:1::1 meta l4proto ipv6-icmp return\n\t\tip6 saddr . meta skuid @addr_owner return\n\t\tcounter name \"spoof_drops\" drop",
 		"type filter hook prerouting priority -310; policy accept;\n\t\tiifname \"lo\" ip6 saddr fdca:cf60:e073::/48 ct state invalid counter name \"spoof_drops\" drop",
 		"1001 comment \"web\" : "+web,
 		"1002 comment \"app\" : "+app,
@@ -299,13 +300,13 @@ func TestExternalWireGuardFiles(t *testing.T) {
 
 func TestEgressCheck(t *testing.T) {
 	// The owner check at netdev egress: on the transport and the veths, the
-	// node address for any uid, a process workload's address for its uid.
+	// node address for ICMPv6, a process workload's address for its uid.
 	files := renderLab(t, decl.ModeWireGuard, "n1")
 	contains(t, files, "etc/wlnet/wlnet.nft",
 		"table netdev wlnet {}\ndelete table netdev wlnet",
 		`devices = { "wlnwg", "wlnv*" }`,
 		"meta protocol ip6 ip6 saddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump owner",
-		"ip6 saddr fdca:cf60:e073:1::1 return",
+		"ip6 saddr fdca:cf60:e073:1::1 ip6 nexthdr ipv6-icmp return",
 		`counter name "egress_drops" drop`,
 		// Raw-keyed: process workloads' addresses for their uid.
 		"typeof @ll,176,128 . meta skuid",
@@ -316,7 +317,11 @@ func TestEgressCheck(t *testing.T) {
 		"meta oiftype ether meta skuid 0-4294967295 jump ether_socket",
 		"chain owner_untagged {\n\t\t@ll,176,48 != 0xfdcacf60e073 accept",
 		"chain owner_tagged {\n\t\t@ll,208,48 != 0xfdcacf60e073 accept",
-		"@ll,176,128 0xfdcacf60e07300010000000000000001 accept",
+		"@ll,176,128 0xfdcacf60e07300010000000000000001 @ll,160,8 58 accept",
+		"@ll,208,128 0xfdcacf60e07300010000000000000001 @ll,192,8 58 accept",
+		"@ll,176,128 0xfdcacf60e07300010000000000000001 @ll,160,8 44 @ll,432,8 58 accept",
+		"@ll,208,128 0xfdcacf60e07300010000000000000001 @ll,192,8 44 @ll,464,8 58 accept",
+		"ip6 saddr fdca:cf60:e073:1::1 ip6 nexthdr 44 @nh,320,8 58 return",
 		"@ll,208,128 . meta skuid @addr_owner accept")
 	// Routed: the underlay interface is the transport.
 	contains(t, renderLab(t, decl.ModeRouted, "n1"), "etc/wlnet/wlnet.nft", `devices = { "eth0", "wlnv*" }`)

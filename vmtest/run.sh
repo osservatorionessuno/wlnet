@@ -311,7 +311,9 @@ EOF
   # Routed: a packet from a peer's overlay address to a machine's
   # underlay address passes the overlay's filter (it checks overlay
   # destinations), and anyone on the underlay can forge one. The
-  # allowances must not let it in: a one-way datagram shows it.
+  # allowances must not let it in: a one-way datagram shows it, sent by
+  # a process workload's user from its own address (the node's carries
+  # ICMPv6 only).
   # Controls: the listener answers over loopback, and a counter at the
   # receiver's earliest hook shows the datagram arrived.
   [[ $MODE == routed ]] || return 0
@@ -320,14 +322,14 @@ s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM); s.bind((sys.argv[2], 0));
   for n in "${NODES[@]}"; do
     [[ ${FW[$n]} == ufw || ${FW[$n]} == firewalld ]] || continue
     [[ -n ${U6[$n]} ]] || { fail "$n: no underlay6 in the inventory for the forged-source check"; continue; }
-    m="${NODES[0]}"; [[ $m == "$n" ]] && m="${NODES[1]}"
+    m="$p"; [[ $m == "$n" ]] && m="$F"
     on "$n" sh -c 'rm -f /run/vmtest-udp-seen && python3 -c "$1" ::1 ::1 && sleep 0.5 && test -s /run/vmtest-udp-seen &&
       rm -f /run/vmtest-udp-seen && nft -f - <<EOF
 table inet vmtest
 delete table inet vmtest
 table inet vmtest { chain pre { type filter hook prerouting priority -300; ip6 saddr $2 udp dport 9999 counter; }; }
-EOF' sh "$send" "$(addr "$m")" || { fail "$n: the UDP listener or the counter for the forged-source check is not ready"; continue; }
-    on "$m" python3 -c "$send" "${U6[$n]}" "$(addr "$m")" || { fail "$m: could not send the forged-source datagram"; continue; }
+EOF' sh "$send" "$(addr "proc-$m")" || { fail "$n: the UDP listener or the counter for the forged-source check is not ready"; continue; }
+    on "$m" setpriv --reuid=procuser --regid=procuser --clear-groups python3 -c "$send" "${U6[$n]}" "$(addr "proc-$m")" || { fail "$m: could not send the forged-source datagram"; continue; }
     sleep 1
     got="$(on "$n" sh -c 'nft list chain inet vmtest pre | grep -o "packets [0-9]*"; nft delete table inet vmtest; test -s /run/vmtest-udp-seen && echo seen')"
     if [[ $got != *"packets "[1-9]* ]]; then fail "$n (${FW[$n]}): the datagram from $m's overlay address never arrived ($got)"

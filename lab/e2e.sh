@@ -118,6 +118,12 @@ run_transport() {
     else
       fail "MTU $mtu not exact on n1 -> n3"
     fi
+    # Fragmented ICMPv6 from the node's address leaves too.
+    if lab exec n1 -- ping -6 -c1 -W2 -s $(( mtu * 2 )) "$far" >/dev/null 2>&1; then
+      pass "a fragmented ping from n1's address reaches n3"
+    else
+      fail "a fragmented ping from n1's address does not reach n3"
+    fi
   else
     # Path MTU discovery through the underlay's router: its link to n3's
     # segment shrinks to 1400. Its Packet Too Big comes from an address
