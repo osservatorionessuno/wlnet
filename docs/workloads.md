@@ -210,17 +210,22 @@ packets from it must come from that user's sockets.
   application that binds its address itself declares `source: bound`
   and gets no rule.
 - Servers listen on the workload's address or on `[::]`, not on
-  `0.0.0.0`, which is IPv4 only.
+  `0.0.0.0`, which is IPv4 only. A UDP server on `[::]` answers
+  same-machine clients only if it uses `IPV6_PKTINFO` (most DNS servers
+  do); otherwise bind the workload's address.
 - The server must create its own socket as its user. Sockets root
   creates (systemd socket activation, a root master process with
-  unprivileged workers) send their replies as root, which other
-  machines drop. For a low port, give the service
+  unprivileged workers) send their replies as root, which are
+  dropped. For a low port, give the service
   `AmbientCapabilities=CAP_NET_BIND_SERVICE`.
+- Keep `CAP_NET_RAW` from the service and other host processes: with
+  it, a process can still send as other workloads (see the
+  [threat model](threat-model.md#known-limits)).
 
-On the same machine, another user can listen on a stopped workload's
-address and answer local clients; remote clients are safe. `wlnet
-check` reports a listener owned by the wrong user, one root created,
-and one on IPv4 only.
+Another user can listen on a stopped workload's address, but its replies
+leave as the wrong user and are dropped, so no client hears it. `wlnet
+check` reports a listener owned by the wrong user, one root created, and
+one on IPv4 only.
 
 ## Multi-node workloads
 

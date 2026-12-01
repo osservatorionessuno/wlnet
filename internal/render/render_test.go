@@ -137,6 +137,7 @@ func TestIdentityFilter(t *testing.T) {
 		"table inet wlnet {}\ndelete table inet wlnet",
 		"elements = { fdca:cf60:e073:2::/64, fdca:cf60:e073:3::/64 }",
 		`ip6 saddr fdca:cf60:e073::/48 iifname != "lo" fib saddr . iif oif missing counter name "rpf_drops" drop`,
+		`ip6 daddr fdca:cf60:e073:1::1 meta l4proto != ipv6-icmp counter name "entry_drops" drop`,
 		`ip6 daddr fdca:cf60:e073::/48 iifname "lo" accept`,
 		`ip6 daddr fdca:cf60:e073:1::/64 iifname "wlnwg" ip6 saddr @peer_subnets accept`,
 		// Only the node's own subnet, since a node is not a transit router
@@ -148,13 +149,17 @@ func TestIdentityFilter(t *testing.T) {
 		// services on fe80::1, not whatever a route in the namespace
 		// reaches, and not IPv4. Hence positive matches, then a drop.
 		"iifname @local_workload_links ip6 daddr fdca:cf60:e073::/48 accept\n\t\tiifname @local_workload_links counter name \"outside_drops\" drop",
-		// Anti-spoofing: one set lookup per direction, whatever the count.
-		`oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop`,
-		// No other overlay source leaves through output. Namespaced
-		// workloads' traffic is forwarded, other nodes' addresses are
-		// theirs, and the rest is unassigned.
-		`oifname != "lo" ip6 saddr fdca:cf60:e073::/48 ip6 saddr != fdca:cf60:e073:1::1 ip6 saddr != @workload_addrs counter name "spoof_drops" drop`,
 		`iifname @local_workload_links iifname . ip6 saddr != @link_addrs counter name "spoof_drops" drop`,
+		// Same-node traffic: the sender named by SNAT on the socket owner,
+		// then checked; frames injected on lo, without a conntrack entry,
+		// dropped before conntrack.
+		"type nat hook postrouting priority srcnat; policy accept;\n\t\toifname \"lo\" ip6 daddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump lo_source",
+		"ip6 saddr . meta skuid @addr_owner return\n\t\tmeta skuid @uid_addr snat ip6 to meta skuid map @uid_addr\n\t\tmeta l4proto ipv6-icmp snat ip6 to fdca:cf60:e073:1::1\n\t}",
+		"type filter hook postrouting priority srcnat + 10; policy accept;\n\t\toifname \"lo\" ip6 saddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump lo_owner_check",
+		"ip6 saddr fdca:cf60:e073:1::1 meta l4proto ipv6-icmp return\n\t\tip6 saddr . meta skuid @addr_owner return\n\t\tcounter name \"spoof_drops\" drop",
+		"type filter hook prerouting priority -310; policy accept;\n\t\tiifname \"lo\" ip6 saddr fdca:cf60:e073::/48 ct state invalid counter name \"spoof_drops\" drop",
+		"1001 comment \"web\" : "+web,
+		"1002 comment \"app\" : "+app,
 		// Link-local from a veth: neighbor discovery passes, and the rest
 		// is dropped uncounted, since router solicitations are not spoofing.
 		`iifname @local_workload_links ip6 saddr fe80::/10 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept`,
@@ -162,8 +167,9 @@ func TestIdentityFilter(t *testing.T) {
 		web+" . 1001 comment \"web\"",
 		app+" . 1002 comment \"app\"",
 	)
-	if n := strings.Count(string(files[nft].Data), "meta skuid !="); n != 1 {
-		t.Errorf("%d skuid rules, want exactly 1 (set lookup)", n)
+	// The output spoof chain is gone: the egress owner check covers it.
+	if strings.Contains(string(files[nft].Data), "chain spoof") {
+		t.Error("an output spoof chain")
 	}
 	// The reverse-path check comes before any accept.
 	s := string(files[nft].Data)
@@ -211,6 +217,13 @@ func TestPolicyChains(t *testing.T) {
 			t.Errorf("missing %q", want)
 		}
 	}
+	// Same-node traffic is judged at input, after lo's SNAT, by address.
+	if !strings.Contains(nft, `oifname != "lo" ip6 daddr fdca:cf60:e073::/48 jump policy_out_overlay`) {
+		t.Error("policy_out judges same-node traffic, before its source is named")
+	}
+	if strings.Contains(nft, "uid_flows") || strings.Contains(chainBody(t, nft, "policy_in_overlay"), `"lo"`) {
+		t.Error("policy still matches same-node traffic by uid, or lets lo through")
+	}
 	if strings.Contains(nft, `ip6 daddr fdca:cf60:e073::/48 iifname "wlnwg"`) {
 		t.Error("the transport accepts the whole prefix: a node would forward between its peers")
 	}
@@ -218,11 +231,10 @@ func TestPolicyChains(t *testing.T) {
 		t.Error("negated ip6 match in the ruleset: it never matches IPv4 packets, which then fall through")
 	}
 	for _, want := range []string{
-		"1001 . fdca:cf60:e073:1:1ca8:cc84:b384:9450 . tcp . 3000 comment \"web -> app:http\"",
-		"1002 . fdca:cf60:e073:3::cac:e . udp . 9121 comment \"app -> cache:metrics\"",
+		web + " . " + app + " . tcp . 3000 comment \"web -> app:http\"",
+		app + " . fdca:cf60:e073:3::cac:e . udp . 9121 comment \"app -> cache:metrics\"",
 		"counter name \"policy_denied\"",
-		// Same-node traffic carries the destination's address as its
-		// source, so the log names the sending uid too.
+		// Denials sent off the machine name the sending uid too.
 		"log prefix \"wlnet policy denied: \" level info flags skuid",
 		"\t\tdrop\n",
 	} {
@@ -248,17 +260,31 @@ func TestPolicyModes(t *testing.T) {
 	}
 }
 
-func TestConntrackOnlyWhenNeeded(t *testing.T) {
+func TestConntrackWithoutPolicy(t *testing.T) {
 	d, f := labtest.Load(t)
 	d.Policy.Mode = decl.PolicyOff
 	nft := func(node string) string { return string(filesOf(t, d, f, node)["etc/wlnet/wlnet.nft"].Data) }
-	// Any ct match enables connection tracking for the whole namespace,
-	// so the identity filter must stay stateless.
+	// Same-node identity needs connection tracking whatever the policy; with
+	// policy off, only lo's rule matches on it.
 	for _, n := range []string{"n1", "n2", "n3"} {
-		if s := nft(n); strings.Contains(s, "ct ") {
-			t.Errorf("%s with policy off: no ct match expected", n)
+		s := nft(n)
+		if strings.Contains(s, "policy_") || !strings.Contains(s, "chain lo_snat") ||
+			!strings.Contains(chainBody(t, s, "lo_injected"), "ct state invalid") ||
+			strings.Count(s, "ct state") != strings.Count(chainBody(t, s, "lo_injected"), "ct state") {
+			t.Errorf("%s with policy off: want lo's rules only", n)
 		}
 	}
+}
+
+// chainBody returns chain name's rules in nft.
+func chainBody(t *testing.T, nft, name string) string {
+	t.Helper()
+	i := strings.Index(nft, "\tchain "+name+" {\n")
+	if i < 0 {
+		t.Fatalf("no chain %s", name)
+	}
+	j := strings.Index(nft[i:], "\n\t}\n")
+	return nft[i : i+j]
 }
 
 func TestExternalWireGuardFiles(t *testing.T) {
@@ -274,13 +300,13 @@ func TestExternalWireGuardFiles(t *testing.T) {
 
 func TestEgressCheck(t *testing.T) {
 	// The owner check at netdev egress: on the transport and the veths, the
-	// node address for any uid, a process workload's address for its uid.
+	// node address for ICMPv6, a process workload's address for its uid.
 	files := renderLab(t, decl.ModeWireGuard, "n1")
 	contains(t, files, "etc/wlnet/wlnet.nft",
 		"table netdev wlnet {}\ndelete table netdev wlnet",
 		`devices = { "wlnwg", "wlnv*" }`,
 		"meta protocol ip6 ip6 saddr fdca:cf60:e073::/48 meta skuid 0-4294967295 jump owner",
-		"ip6 saddr fdca:cf60:e073:1::1 return",
+		"ip6 saddr fdca:cf60:e073:1::1 ip6 nexthdr ipv6-icmp return",
 		`counter name "egress_drops" drop`,
 		// Raw-keyed: process workloads' addresses for their uid.
 		"typeof @ll,176,128 . meta skuid",
@@ -291,7 +317,11 @@ func TestEgressCheck(t *testing.T) {
 		"meta oiftype ether meta skuid 0-4294967295 jump ether_socket",
 		"chain owner_untagged {\n\t\t@ll,176,48 != 0xfdcacf60e073 accept",
 		"chain owner_tagged {\n\t\t@ll,208,48 != 0xfdcacf60e073 accept",
-		"@ll,176,128 0xfdcacf60e07300010000000000000001 accept",
+		"@ll,176,128 0xfdcacf60e07300010000000000000001 @ll,160,8 58 accept",
+		"@ll,208,128 0xfdcacf60e07300010000000000000001 @ll,192,8 58 accept",
+		"@ll,176,128 0xfdcacf60e07300010000000000000001 @ll,160,8 44 @ll,432,8 58 accept",
+		"@ll,208,128 0xfdcacf60e07300010000000000000001 @ll,192,8 44 @ll,464,8 58 accept",
+		"ip6 saddr fdca:cf60:e073:1::1 ip6 nexthdr 44 @nh,320,8 58 return",
 		"@ll,208,128 . meta skuid @addr_owner accept")
 	// Routed: the underlay interface is the transport.
 	contains(t, renderLab(t, decl.ModeRouted, "n1"), "etc/wlnet/wlnet.nft", `devices = { "eth0", "wlnv*" }`)

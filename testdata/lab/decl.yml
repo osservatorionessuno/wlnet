@@ -30,7 +30,7 @@ workloads:
   agent: { node: [n2, n3], kind: netns, ports: { scrape: 9100 } }   # agent.n2, agent.n3
   pod:   { node: n2, kind: netns, user: dev, ports: { http: 8080 } }  # a rootless Podman user's
 
-# The flows cover each path once: same node (web -> app), cross node by uid
+# The flows cover each path once: same node (web -> app), cross node
 # (app -> cache, tcp and udp), process -> netns (web -> api), netns ->
 # process (api -> cache).
 flows:

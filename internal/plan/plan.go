@@ -164,18 +164,13 @@ type Identity struct {
 type Policy struct {
 	Mode decl.PolicyMode
 	// Flows match src . dst . proto . port, for traffic arriving for this
-	// node's workloads and traffic its namespaced workloads send.
+	// node's workloads and traffic its workloads send.
 	Flows []Flow
-	// UIDFlows match uid . dst . proto . port, by socket owner, for traffic
-	// this node's process workloads send, wherever it goes.
-	UIDFlows []Flow
 }
 
-// Flow is one allowed source, destination, protocol and port. The source
-// is Src in Flows and UID in UIDFlows.
+// Flow is one allowed source, destination, protocol and port.
 type Flow struct {
 	Src     netip.Addr
-	UID     int
 	Dst     netip.Addr
 	Proto   string
 	Port    int

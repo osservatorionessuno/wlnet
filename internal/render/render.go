@@ -77,10 +77,11 @@ func nftables(p *plan.Plan) *strings.Builder {
 #          transport (from other nodes' /64s), from this node, or from its
 #          workloads' veths; overlay sources must pass a strict
 #          reverse-path check.
-#   spoof: a workload's addresses leave the node only from that workload
-#          (its uid, or its veth). Same-node traffic (oif lo) is exempt: there
-#          the socket owner is the identity, not the address.
-#   egress (table netdev): the same, where packet sockets' frames pass too.
+#   lo:    same-node traffic leaves from its sender's address (a workload's
+#          uid gets its own, others are dropped), and frames injected on lo
+#          are dropped.
+#   node:  the node's own address carries ICMPv6 only, in and out.
+#   egress (table netdev): an overlay source leaves only from its owner.
 
 table inet wlnet {}
 delete table inet wlnet
@@ -91,32 +92,28 @@ table inet wlnet {
 
 	// Anti-spoofing uses set lookups, so one rule per direction covers any
 	// number of workloads.
-	var links, linkAddrs, userAddrs, owners []element
+	var links, linkAddrs, owners, uidAddrs []element
 	for _, s := range id.LinkSpoof {
 		links = append(links, element{fmt.Sprintf("%q", s.Link), s.Workload})
 		linkAddrs = append(linkAddrs, element{fmt.Sprintf("%q . %s", s.Link, s.Addr), s.Workload})
 	}
 	for _, s := range id.UserSpoof {
-		userAddrs = append(userAddrs, element{s.Addr.String(), s.Workload})
 		owners = append(owners, element{fmt.Sprintf("%s . %d", s.Addr, s.UID), s.Workload})
+		uidAddrs = append(uidAddrs, element{fmt.Sprintf("%d : %s", s.UID, s.Addr), s.Workload})
 	}
 	setBlock(&b, "local_workload_links", "type ifname", links)
 	setBlock(&b, "link_addrs", "typeof iifname . ip6 saddr", linkAddrs)
-	setBlock(&b, "workload_addrs", "type ipv6_addr", userAddrs)
 	setBlock(&b, "addr_owner", "typeof ip6 saddr . meta skuid", owners)
+	mapBlock(&b, "uid_addr", "typeof meta skuid : ip6 saddr", uidAddrs)
 
 	pol := p.Policy
 	policy := pol.Mode == decl.PolicyEnforce || pol.Mode == decl.PolicyLog
 	if policy {
-		var flows, uidFlows []element
+		var flows []element
 		for _, f := range pol.Flows {
 			flows = append(flows, element{fmt.Sprintf("%s . %s . %s . %d", f.Src, f.Dst, f.Proto, f.Port), f.Comment})
 		}
-		for _, f := range pol.UIDFlows {
-			uidFlows = append(uidFlows, element{fmt.Sprintf("%d . %s . %s . %d", f.UID, f.Dst, f.Proto, f.Port), f.Comment})
-		}
 		setBlock(&b, "flows", "typeof ip6 saddr . ip6 daddr . meta l4proto . th dport", flows)
-		setBlock(&b, "uid_flows", "typeof meta skuid . ip6 daddr . meta l4proto . th dport", uidFlows)
 	}
 	b.WriteString("\n")
 
@@ -148,13 +145,14 @@ table inet wlnet {
 		# overlay sources: the reply must leave where the packet came in
 		ip6 saddr %[1]s iifname != "lo" fib saddr . iif oif missing counter name "rpf_drops" drop
 
+		# The node's own address takes ICMPv6 only.
+		ip6 daddr %[3]s meta l4proto != ipv6-icmp counter name "entry_drops" drop
+
 		# A workload's veth carries the overlay and nothing else: not the
 		# host's services through fe80::1 or its non-overlay addresses,
 		# which policy never sees, not the underlay or anything else a route
-		# set up inside the namespace would reach, not IPv4. (Through the
-		# node's overlay addresses, only policy in enforce keeps the host's
-		# listeners closed.) Matched positively: a negated ip6 match would
-		# let IPv4 fall through.
+		# set up inside the namespace would reach, not IPv4. Matched
+		# positively: a negated ip6 match would let IPv4 fall through.
 		iifname @local_workload_links icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept
 		iifname @local_workload_links ip6 daddr %[1]s accept
 		iifname @local_workload_links counter name "outside_drops" drop
@@ -173,18 +171,40 @@ table inet wlnet {
 		ip6 daddr %[1]s counter name "entry_drops" drop
 	}
 
-	chain spoof {
-		type filter hook output priority -150; policy accept;
+	# Frames handed to lo by a packet socket or AF_XDP come back in without
+	# the conntrack entry the output path gives a socket's packet. Before
+	# conntrack (-200), which would make them one, and before other tables'
+	# notrack (-300), which would make them untracked.
+	chain lo_injected {
+		type filter hook prerouting priority -310; policy accept;
+		iifname "lo" ip6 saddr %[1]s ct state invalid counter name "spoof_drops" drop
+	}
 
-		# Through this hook, only the node itself and its process workloads
-		# send from the overlay: namespaced workloads' traffic is forwarded,
-		# and other nodes' addresses are theirs. Any other address, such as
-		# another workload's or one not yet assigned, needs no privilege to
-		# bind (IPV6_FREEBIND).
-		oifname != "lo" ip6 saddr %[1]s ip6 saddr != %[3]s ip6 saddr != @workload_addrs counter name "spoof_drops" drop
+	# Same-node traffic picks the destination's own address as its source,
+	# so its sender is named by SNAT on the socket owner instead: a
+	# workload's uid gets its address, others the node's for ICMPv6. Only
+	# a new connection is rewritten.
+	chain lo_snat {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname "lo" ip6 daddr %[1]s meta skuid 0-4294967295 jump lo_source
+	}
+	chain lo_source {
+		ip6 saddr . meta skuid @addr_owner return
+		meta skuid @uid_addr snat ip6 to meta skuid map @uid_addr
+		meta l4proto ipv6-icmp snat ip6 to %[3]s
+	}
 
-		# process workloads: their addresses leave the node only from their uid
-		oifname != "lo" ip6 saddr @workload_addrs ip6 saddr . meta skuid != @addr_owner counter name "spoof_drops" drop
+	# After SNAT: what it did not rewrite, such as a reply from a socket
+	# bound to a stopped workload's address, or anything from a user that
+	# is no workload's, must be its sender's too.
+	chain lo_owner {
+		type filter hook postrouting priority srcnat + 10; policy accept;
+		oifname "lo" ip6 saddr %[1]s meta skuid 0-4294967295 jump lo_owner_check
+	}
+	chain lo_owner_check {
+		ip6 saddr %[3]s meta l4proto ipv6-icmp return
+		ip6 saddr . meta skuid @addr_owner return
+		counter name "spoof_drops" drop
 	}
 `, id.OverlayPrefix, id.TransportLink, p.NodeAddress, p.NodeSubnet)
 
@@ -201,9 +221,10 @@ table inet wlnet {
 	# positive match: everything else (IPv4 included: an ip6 match never
 	# matches an IPv4 packet, so a negated one would catch it) keeps the
 	# default accept.
+	# Same-node traffic is judged at input, after lo's SNAT names its sender.
 	chain policy_out {
 		type filter hook output priority filter; policy accept;
-		ip6 daddr %[1]s jump policy_out_overlay
+		oifname != "lo" ip6 daddr %[1]s jump policy_out_overlay
 	}
 	chain policy_in {
 		type filter hook input priority filter; policy accept;
@@ -215,20 +236,17 @@ table inet wlnet {
 	}
 
 	chain policy_out_overlay {
-		# sent from this node (its process workloads, or anything
-		# local): matched on the socket owner, wherever it goes
+		# sent from this node, off it
 		ct state established,related accept
 		meta l4proto ipv6-icmp accept
-		meta skuid . ip6 daddr . meta l4proto . th dport @uid_flows accept
+		ip6 saddr . ip6 daddr . meta l4proto . th dport @flows accept
 		jump policy_deny
 	}
 
 	chain policy_in_overlay {
-		# arriving for this node's process workloads; same-node
-		# traffic (lo) was checked in policy_out by socket owner
+		# arriving for this node's process workloads, same-node included
 		ct state established,related accept
 		meta l4proto ipv6-icmp accept
-		iifname "lo" accept
 		ip6 saddr . ip6 daddr . meta l4proto . th dport @flows accept
 		jump policy_deny
 	}
@@ -285,8 +303,9 @@ table netdev %[1]s {
 	setBlock(b, "addr_owner", "typeof @ll,176,128 . meta skuid", owners)
 	bits, pfx := id.OverlayPrefix.Bits(), rawPrefix(id.OverlayPrefix)
 	fmt.Fprintf(b, `
-	# A packet with a socket leaves with an overlay source only if it is the
-	# node's, or a process workload's sent by its uid.
+	# A packet with a socket leaves with an overlay source only if it is a
+	# process workload's sent by its uid, or the node's carrying ICMPv6
+	# (whole, or in fragments: the fragment header names it).
 	chain egress {
 		type filter hook egress devices = { %[1]s } priority filter; policy accept;
 		meta oiftype ether meta skuid 0-4294967295 jump ether_socket
@@ -306,21 +325,24 @@ table netdev %[1]s {
 	# Not in rules with vlan type: nft would list the offset wrongly.
 	chain owner_untagged {
 		@ll,176,%[3]d != %[4]s accept
-		@ll,176,128 %[5]s accept
+		@ll,176,128 %[5]s @ll,160,8 58 accept
+		@ll,176,128 %[5]s @ll,160,8 44 @ll,432,8 58 accept
 		@ll,176,128 . meta skuid @addr_owner accept
 		counter name "egress_drops" drop
 	}
 
 	chain owner_tagged {
 		@ll,208,%[3]d != %[4]s accept
-		@ll,208,128 %[5]s accept
+		@ll,208,128 %[5]s @ll,192,8 58 accept
+		@ll,208,128 %[5]s @ll,192,8 44 @ll,464,8 58 accept
 		@ll,208,128 . meta skuid @addr_owner accept
 		counter name "egress_drops" drop
 	}
 
 	# WireGuard drops a packet whose label does not match its content.
 	chain owner {
-		ip6 saddr %[6]s return
+		ip6 saddr %[6]s ip6 nexthdr ipv6-icmp return
+		ip6 saddr %[6]s ip6 nexthdr 44 @nh,320,8 58 return
 		@nh,64,128 . meta skuid @addr_owner return
 		counter name "egress_drops" drop
 	}
@@ -342,7 +364,15 @@ func rawPrefix(p netip.Prefix) string {
 type element struct{ value, workload string }
 
 func setBlock(b *strings.Builder, name, typ string, elems []element) {
-	fmt.Fprintf(b, "\tset %s {\n\t\t%s;\n", name, typ)
+	block(b, "set", name, typ, elems)
+}
+
+func mapBlock(b *strings.Builder, name, typ string, elems []element) {
+	block(b, "map", name, typ, elems)
+}
+
+func block(b *strings.Builder, kind, name, typ string, elems []element) {
+	fmt.Fprintf(b, "\t%s %s {\n\t\t%s;\n", kind, name, typ)
 	if len(elems) > 0 {
 		b.WriteString("\t\telements = {\n")
 		for i, e := range elems {
@@ -350,7 +380,13 @@ func setBlock(b *strings.Builder, name, typ string, elems []element) {
 			if i == len(elems)-1 {
 				sep = ""
 			}
-			fmt.Fprintf(b, "\t\t\t%s comment %q%s\n", e.value, e.workload, sep)
+			// A map element's comment goes after its key.
+			key, value, isMap := strings.Cut(e.value, " : ")
+			if kind == "map" && isMap {
+				fmt.Fprintf(b, "\t\t\t%s comment %q : %s%s\n", key, e.workload, value, sep)
+			} else {
+				fmt.Fprintf(b, "\t\t\t%s comment %q%s\n", e.value, e.workload, sep)
+			}
 		}
 		b.WriteString("\t\t}\n")
 	}

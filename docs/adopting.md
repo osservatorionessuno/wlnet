@@ -75,8 +75,9 @@ Workloads need no further rules for Docker, Podman or pasta.
 
 In policy `enforce`, allowing the overlay prefix is safe, because the
 overlay's own filter checks identity and policy on it. In `log` or
-`off`, the ufw and firewalld rules also open the machine's own services
-on its overlay addresses to every workload and peer. `wlnet check`
+`off`, host services listening on `[::]` also receive what workloads and
+peers send to the `process` workloads' addresses (see the
+[threat model](threat-model.md#the-machines-own-services)). `wlnet check`
 keeps noting other firewall chains that can drop overlay traffic, since
 it cannot tell whether their rules let it through, so test with a
 declared flow.
