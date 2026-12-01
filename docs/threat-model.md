@@ -22,8 +22,10 @@ owns web's address".
 Each machine ties every overlay address it holds to one owner. A `netns`
 workload's address may leave only through its own interface. A `process`
 workload's address may be sent from only by sockets owned by its user,
-toward other machines or its own. No other process may send from any
-other overlay address except the machine's own. That last rule matters
+toward other machines or its own. The machine's own address carries
+ICMPv6 only, in both directions, and any local user may send ICMPv6 from
+it: wlnet's pings to its peers and the kernel's errors use it. No other
+process may send from any overlay address. That last rule matters
 because binding a foreign address needs no privilege (`IPV6_FREEBIND`),
 and it works because a `netns` workload's traffic is forwarded and
 carries no socket.
@@ -100,8 +102,10 @@ namespace, uid 0 with those dropped included:
 - **cannot send as a workload** by binding its address,
   `IPV6_FREEBIND`, `ip_nonlocal_bind`, `IPV6_TRANSPARENT`, a per-packet
   source or a raw IP socket (`spoof_drops`, or the kernel refuses);
-- **reaches no workload** with policy enforced, since no flow is from a
-  user that is not a workload;
+- **reaches nothing over the overlay** but ICMPv6, whatever the policy
+  mode, unless it is a workload's user: it holds no overlay address, so
+  what it sends there is dropped (`egress_drops`, or `spoof_drops` on
+  the same machine);
 - **as a rootless Podman user**, holds the identity of the one workload
   it owns on that machine and nothing more.
 
@@ -138,9 +142,8 @@ in its unit refuses AF_XDP sockets. Inside a workload's namespace,
 **Inside a machine.** Same-machine traffic goes over `lo`, where the
 kernel gives a packet the destination's own address as its source. wlnet
 rewrites it to its sender's: a workload's user gets its workload's
-address, anyone else the machine's. Policy then matches addresses on
-every path. The machine's own overlay address identifies the machine,
-and any local process may send from it. A UDP server listening on `[::]`
+address, and another user's packet is dropped (`spoof_drops`). Policy
+then matches addresses on every path. A UDP server listening on `[::]`
 answers same-machine clients only if it uses `IPV6_PKTINFO`: otherwise
 its reply leaves from the client's address, which the rewrite cannot
 match (`wlnet check` notes such listeners).
@@ -154,9 +157,9 @@ dropped. `wlnet check` warns about listeners owned by the wrong user.
 **Root-created listening sockets.** nftables sees the user that created
 a socket. A `process` workload whose listening socket root created,
 through systemd socket activation or a root master process, cannot serve
-clients over the overlay: its TCP SYN-ACKs and UDP replies leave as root
-and are dropped. Create the socket as the workload's user; `wlnet check`
-flags it otherwise.
+clients over the overlay: its replies after the TCP handshake, and its
+UDP replies, leave as root and are dropped. Create the socket as the
+workload's user; `wlnet check` flags it otherwise.
 
 TCP replies sent without a socket, such as SYN cookies and TCP Fast
 Open, are outside what the tests cover.
@@ -176,13 +179,18 @@ Open, are outside what the tests cover.
 
 ## The machine's own services
 
-The overlay addresses held on the host, the machine's own and its
-`process` workloads', are ordinary local addresses. A service listening
-on `[::]`, such as sshd, listens on them too. With policy in `enforce`
-no flow names those ports, so they stay closed. In `log` or `off`, any
-workload or peer may reach them, so use those modes only where that is
-acceptable, or bind host services to specific addresses. `netns`
-workloads never reach the host through their interface.
+The machine's own overlay address takes ICMPv6 only, so no host service
+is reached through it (`entry_drops`). The `process` workloads'
+addresses are ordinary local addresses, and a service listening on
+`[::]`, such as sshd, listens on them too. Its replies leave as its own
+user, not the workload's, and are dropped, but in `log` or `off` what
+workloads and peers send it still arrives: bind host services to
+specific addresses. `netns` workloads never reach the host through their
+interface.
+
+The other way, a host process that is no workload's reaches workloads
+over the overlay with ICMPv6 only, so monitoring or health checks run on
+a machine against its workloads must run as a workload's user.
 
 ## Policy modes
 

@@ -75,10 +75,10 @@ first apply after the veth goes.
 | counter | counts | normally |
 |---|---|---|
 | `spoof_drops` | packets from a workload, or on `lo`, with a source not its sender's; also a same-machine packet that connection tracking finds invalid, such as a stray reset | 0 |
-| `egress_drops` | frames leaving with an overlay source their sender does not own, such as a packet socket's, or that cannot be read (see architecture) | 0 |
+| `egress_drops` | frames leaving with an overlay source their sender does not own, such as a packet socket's or a host user's that is no workload's, or that cannot be read (see architecture) | 0 |
 | `outside_drops` | packets from a workload's interface to anything but the overlay | 0 |
 | `rpf_drops` | overlay sources arriving where their replies would not leave | 0 |
-| `entry_drops` | packets for overlay addresses arriving where the overlay does not enter | 0, or underlay noise |
+| `entry_drops` | packets for overlay addresses arriving where the overlay does not enter, or for the machine's own address that are not ICMPv6 | 0, or underlay noise |
 | `policy_denied` | undeclared flows (absent in policy `off`) | a missing flow, or probing |
 
 Inside each workload's namespace, `foreign_drops` in table

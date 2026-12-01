@@ -278,9 +278,10 @@ source is rewritten to its sender's: the kernel gives it the
 destination's own address.
 
 Replies and ICMPv6 are always allowed. The modes are `enforce`, `log`
-(counted and logged, let through, for rollouts) and `off`. Only `enforce`
-keeps host services bound to `[::]` closed on the machine's overlay
-addresses.
+(counted and logged, let through, for rollouts) and `off`. The
+machine's own overlay address takes ICMPv6 only, in every mode; only
+`enforce` keeps host services bound to `[::]` closed on its `process`
+workloads' addresses.
 
 ### An applier, not a daemon
 
