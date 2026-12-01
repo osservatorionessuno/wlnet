@@ -7,8 +7,8 @@ in the [threat model](threat-model.md).
 
 ## Goals and non-goals
 
-wlnet is a private IPv6 network for a handful of Linux machines running a
-fixed set of workloads: Docker containers, rootless Podman containers,
+wlnet is a private IPv6 network for Linux machines running a fixed set
+of workloads: Docker containers, rootless Podman containers,
 services in network namespaces and plain processes. Every workload has
 its own address, that address is its identity, and policy is a list of
 flows between workloads, checked on both ends. The machine side is one
