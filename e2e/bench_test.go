@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,6 +22,11 @@ import (
 func TestBench(t *testing.T) {
 	if os.Getenv("E2E_BENCH") != "1" {
 		t.Skip("E2E_BENCH=1 runs it")
+	}
+	for _, tool := range []string{"iperf3", "netperf", "netserver"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Fatalf("%s not installed", tool)
+		}
 	}
 	dur, reps := envInt(t, "DUR", 5), envInt(t, "REPS", 3)
 	t.Logf("DUR=%ds REPS=%d (median); lab numbers are relative", dur, reps)
@@ -115,13 +121,13 @@ func (l *Lab) bench(t *testing.T, dur, reps int) []string {
 			for range reps {
 				r, err := l.measure(t, p.addr, dur)
 				if err != nil {
-					t.Errorf("%s, %s: traffic stopped, legitimate packets dropped: %v", p.name, v.name, err)
+					t.Errorf("%s, %s: %v", p.name, v.name, err)
 					break
 				}
 				runs = append(runs, r)
 			}
 			if len(runs) < reps {
-				rows = append(rows, fmt.Sprintf("| %s | %s | %s | STALL: traffic stopped | | | | | | | |", l.Mode, p.name, v.name))
+				rows = append(rows, fmt.Sprintf("| %s | %s | %s | STALL: a run failed | | | | | | | |", l.Mode, p.name, v.name))
 				continue
 			}
 			r := median(runs)

@@ -48,7 +48,7 @@ e2e:
 # runs per cell).
 bench:
 	@mkdir -p $(REPORTS)
-	E2E_BENCH=1 BENCH_MD=$(abspath $(REPORTS))/bench.md go test -tags e2e -count=1 -run TestBench -v -timeout 60m ./e2e/
+	E2E_BENCH=1 BENCH_MD=$(abspath $(REPORTS))/bench.md go test -tags e2e -count=1 -run TestBench -v -timeout 0 ./e2e/
 
 clean:
 	rm -rf $(REPORTS)
