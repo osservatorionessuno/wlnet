@@ -71,9 +71,9 @@ can. The Podman container joins with
 
 wlnet is experimental, and its formats and commands may change.
 
-Everything described here is covered by the unit tests, which run in CI,
-and by the local suites under [Development](#development): both
-transports, the identity filter, policy, every workload kind, the
+Everything described here is covered by the unit tests and the
+end-to-end suites under [Development](#development), which run in CI:
+both transports, the identity filter, policy, every workload kind, the
 watcher and names.
 
 Known limits:
