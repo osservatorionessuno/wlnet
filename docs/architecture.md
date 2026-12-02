@@ -343,4 +343,4 @@ routed mode. Adding 100 workloads and flows per machine changes little,
 because bindings and flows live in hashed sets. Connection tracking is
 the largest single cost; same-machine identity needs it, so it is always
 on. Per-user routing rules are the one cost that grows linearly.
-`lab/bench.sh` reproduces the measurements.
+`make bench` reproduces the measurements.

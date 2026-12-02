@@ -129,26 +129,26 @@ whole deploy.
 make check      # gofmt, go vet, golangci-lint, shellcheck
 make test       # unit tests with the race detector and coverage
 make e2e        # go test -tags e2e ./e2e/...: end-to-end and adversarial
-make bench      # lab/bench.sh: what identity and policy cost
+make bench      # TestBench: what identity and policy cost
 ```
 
 Reports go to `reports/`.
 
 The lab is a throwaway three-machine network of namespaces, run
-without root: `e2e/lab`, driven by hand with `go run ./e2e/cmd/lab`
-(`lab/bench.sh` runs on `lab/lab.sh`, its shell version). The tests in
-`e2e/` apply `testdata/lab` on it for each transport. `TestE2E` checks
-reachability, names, forged sources, flows, tampering and repairs;
-`TestAdversarial` tries each way a local principal could send from an
-address it does not own. Most cases are decided by tracing their
-packets through nftables. As root with `E2E_DOCKER=1`, `TestE2E`'s
-wireguard lab takes db's namespace from a real Docker container. A run
-cut short by a timeout leaves its labs up until the next run or
-`go run ./e2e/cmd/lab reclaim`. `vmtest/vm.sh up` starts Debian, Ubuntu
-and Fedora VMs under QEMU, and `vmtest/run.sh` deploys wlnet on them
-with [contrib/ansible](contrib/ansible) (it needs ansible-core) and
-checks it with each distribution's firewall, network manager and
-runtimes.
+without root: `e2e/lab`, driven by hand with `go run ./e2e/cmd/lab`.
+The tests in `e2e/` apply `testdata/lab` on it for each transport.
+`TestE2E` checks reachability, names, forged sources, flows, tampering
+and repairs; `TestAdversarial` tries each way a local principal could
+send from an address it does not own. Most cases are decided by
+tracing their packets through nftables. `TestBench` (`make bench`)
+measures what the identity layer and policy cost. As root with
+`E2E_DOCKER=1`, `TestE2E`'s wireguard lab takes db's namespace from a
+real Docker container. A run cut short by a timeout leaves its labs up
+until the next run or `go run ./e2e/cmd/lab reclaim`. `vmtest/vm.sh up`
+starts Debian, Ubuntu and Fedora VMs under QEMU, and `vmtest/run.sh`
+deploys wlnet on them with [contrib/ansible](contrib/ansible) (it needs
+ansible-core) and checks it with each distribution's firewall, network
+manager and runtimes.
 
 ## License
 

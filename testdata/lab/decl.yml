@@ -1,5 +1,5 @@
-# Declarations for the lab (lab/lab.sh, split topology). Also the fixture for
-# the compiler tests.
+# Declarations for the lab (e2e/lab). Also the fixture for the compiler
+# tests.
 overlay:
   prefix: fdca:cf60:e073::/48   # ULA; node nK owns fdca:cf60:e073:K::/64
   domain: wln
