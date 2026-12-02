@@ -809,14 +809,20 @@ func (l *Lab) dockerHolder(t *testing.T) {
 	// interface, default route and published port kept.
 	t.Run("docker-network", func(t *testing.T) {
 		port := freePort(t)
-		dockerRun(t, "rm", "-f", holder, appC)
-		dockerRun(t, "run", "-d", "--name", holder, "--label", label, "-p", fmt.Sprintf("127.0.0.1:%d:5432", port), image, "/hold", "hold")
+		dockerRun(t, "rm", "-f", appC)
+		if err := l.HolderRun("-p", fmt.Sprintf("127.0.0.1:%d:5432", port)); err != nil {
+			t.Fatal(err)
+		}
 		dbApp(t)
 		applyN2(t)
 		db := "n2/db"
 		c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), 3*time.Second)
 		if err == nil {
 			_ = c.Close()
+		}
+		hosts, _ := os.ReadFile(dockerRun(t, "inspect", "-f", "{{.HostsPath}}", holder))
+		if !bytes.Contains(hosts, []byte("\tweb.wln\n")) {
+			t.Errorf("no names in the new holder's hosts file:\n%s", hosts)
 		}
 		if !l.adopted(t) || !reach() || !appReachesDB(t) || !webDenied(t) || !l.ok(db, "ip", "link", "show", "eth0") ||
 			l.Run(t, db, "ip", "-4", "route", "show", "default") == "" || err != nil {

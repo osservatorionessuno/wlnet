@@ -34,7 +34,7 @@ test:
 	@tail -1 $(REPORTS)/coverage.txt
 
 # As root, E2E_DOCKER=1 also adopts a real Docker container's namespace
-# (sudo E2E_DOCKER=1 make e2e).
+# (sudo env "PATH=$PATH" E2E_DOCKER=1 make e2e).
 e2e:
 	@mkdir -p $(REPORTS)
 	if command -v gotestsum >/dev/null; then \

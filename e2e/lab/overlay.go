@@ -440,9 +440,15 @@ func (o *Overlay) holderUp() error {
 	if _, err := dockerIn(&rootfs, "import", "--change", "LABEL "+DockerLabel+"=1", "-", image); err != nil {
 		return err
 	}
+	return o.HolderRun("--network", "none")
+}
+
+// HolderRun starts db's container afresh, with args for docker run.
+func (o *Overlay) HolderRun(args ...string) error {
+	container, image := o.Holder()
 	_, _ = Docker("rm", "-f", container)
-	if _, err := Docker("run", "-d", "--pull", "never", "--label", DockerLabel+"=1",
-		"--name", container, "--network", "none", image, "/hold", "hold"); err != nil {
+	run := append([]string{"run", "-d", "--pull", "never", "--label", DockerLabel + "=1", "--name", container}, args...)
+	if _, err := Docker(append(run, image, "/hold", "hold")...); err != nil {
 		return err
 	}
 	// wlnet writes the overlay's names there.

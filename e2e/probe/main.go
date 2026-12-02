@@ -28,6 +28,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
@@ -233,8 +234,11 @@ func checksum(b []byte) uint16 {
 // bound, as socket activation or a root master does.
 func listen(proto, addr, port string, uid []string) {
 	network := proto + "6"
-	if netip.MustParseAddr(addr).Is4() {
+	switch a := netip.MustParseAddr(addr); {
+	case a.Is4():
 		network = proto + "4"
+	case a.IsUnspecified():
+		network = proto // also IPv4, where Docker forwards published ports
 	}
 	hostport := net.JoinHostPort(addr, port)
 	var l net.Listener
@@ -320,6 +324,7 @@ func userns(file string) {
 		fail(err.Error())
 	}
 	fd, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), 0xb701, 0) // NS_GET_USERNS
+	runtime.KeepAlive(f)
 	if errno != 0 {
 		fail(errno.Error())
 	}
