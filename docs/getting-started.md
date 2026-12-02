@@ -17,19 +17,18 @@ and gid range for your user in `/etc/subuid` and `/etc/subgid` (most
 distributions create one for every user).
 
 ```
-lab/lab.sh doctor        # checks the tools and kernel features
-lab/e2e.sh wireguard     # builds wlnet, applies the lab's network, checks it
+go build -o bin/lab ./e2e/cmd/lab                  # the lab's command
+bin/lab doctor                                     # checks the tools and kernel features
+go test -tags e2e -run 'TestE2E/wireguard/' ./e2e/  # applies the lab's network, checks it
 ```
 
-`e2e.sh` compiles `testdata/lab/decl.yml` (workloads of every kind and
-a few flows), applies it in the lab and checks reachability, forged
+`TestE2E` compiles `testdata/lab/decl.yml` (workloads of every kind and
+a few flows), applies it in a lab and checks reachability, forged
 sources, declared and undeclared connections, and repairs.
 
 To look around, bring up a lab with the network applied:
 
 ```
-go build -o bin/lab ./e2e/cmd/lab
-bin/lab doctor                  # checks what bin/lab needs
 bin/lab overlay wireguard       # the lab's network applied; prints where the compiled files are
 bin/lab shell n1                # a shell on machine n1
   nft list table inet wlnet     # the identity filter and the policy
