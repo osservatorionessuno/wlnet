@@ -44,9 +44,11 @@ e2e:
 	  go test -tags e2e -count=1 ./e2e/...; \
 	fi
 
+# What the identity layer and policy cost (DUR, REPS: seconds per run,
+# runs per cell).
 bench:
 	@mkdir -p $(REPORTS)
-	BENCH_MD=$(REPORTS)/bench.md lab/bench.sh
+	E2E_BENCH=1 BENCH_MD=$(abspath $(REPORTS))/bench.md go test -tags e2e -count=1 -run TestBench -v -timeout 60m ./e2e/
 
 clean:
 	rm -rf $(REPORTS)

@@ -24,7 +24,7 @@ import (
 	"github.com/osservatorionessuno/wlnet/e2e/lab"
 )
 
-// Lab is an overlay with probe traffic traced.
+// Lab is an overlay with probe traffic traced (but in a bench lab).
 type Lab struct {
 	*lab.Overlay
 	Trace *Collector
@@ -107,8 +107,9 @@ func tmp() string {
 	return "/tmp"
 }
 
-// Up brings up suite's lab with mode's overlay and tracing on, in a
-// directory under E2E_TMP (default /tmp) that the lab owns.
+// Up brings up suite's lab with mode's overlay and, but for the bench
+// suite, tracing on, in a directory under E2E_TMP (default /tmp) that
+// the lab owns.
 func Up(t *testing.T, suite, mode string) *Lab {
 	t.Helper()
 	id := fmt.Sprintf("e2e-%s-%s-%d", suite, mode, os.Getpid())
@@ -166,6 +167,9 @@ func Up(t *testing.T, suite, mode string) *Lab {
 		}
 	}
 
+	if suite == "bench" { // tracing costs
+		return l
+	}
 	for i, ns := range []string{"n1", "n2", "n3", "n2/api"} {
 		l.traceNS(t, ns, sentinelSport+i)
 	}

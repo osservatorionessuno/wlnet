@@ -909,7 +909,7 @@ func (l *Lab) variant(t *testing.T, tag string, re *regexp.Regexp, with string) 
 			t.Fatalf("no %s in the declarations", re)
 		}
 		return re.ReplaceAllString(d, with)
-	}); err != nil {
+	}, nil); err != nil {
 		t.Fatal(err)
 	}
 }

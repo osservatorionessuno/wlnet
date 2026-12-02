@@ -19,6 +19,8 @@ import (
 	"strings"
 	"time"
 
+	"go.yaml.in/yaml/v3"
+
 	"github.com/osservatorionessuno/wlnet/internal/decl"
 	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
@@ -306,19 +308,42 @@ func (o *Overlay) compile() error {
 	return nil
 }
 
-// Variant compiles the mode's declarations, edited, into Dir/tag, with the
-// nodes' WireGuard keys.
-func (o *Overlay) Variant(tag string, edit func(decl string) string) error {
+// Variant compiles the mode's declarations, edited, into Dir/tag, with
+// users added to the nodes' facts and the nodes' WireGuard keys.
+func (o *Overlay) Variant(tag string, edit func(decl string) string, users map[string]map[string]int) error {
 	d, err := os.ReadFile(o.declFile())
 	if err != nil {
 		return err
 	}
-	decl := filepath.Join(o.Dir, "decl-"+tag+".yml")
-	if err := os.WriteFile(decl, []byte(edit(string(d))), 0o644); err != nil {
+	declFile := filepath.Join(o.Dir, "decl-"+tag+".yml")
+	if err := os.WriteFile(declFile, []byte(edit(string(d))), 0o644); err != nil {
 		return err
 	}
+	facts := o.factsFile()
+	if users != nil {
+		f, err := decl.LoadFacts(facts)
+		if err != nil {
+			return err
+		}
+		for n, us := range users {
+			nf := f.Nodes[n]
+			if nf.Users == nil {
+				nf.Users = map[string]int{}
+			}
+			maps.Copy(nf.Users, us)
+			f.Nodes[n] = nf
+		}
+		b, err := yaml.Marshal(f)
+		if err != nil {
+			return err
+		}
+		facts = filepath.Join(o.Dir, "facts-"+tag+".yml")
+		if err := os.WriteFile(facts, b, 0o644); err != nil {
+			return err
+		}
+	}
 	for _, n := range Nodes {
-		if _, err := o.Run("router", o.wlnet(), "compile", "-d", decl, "-f", o.factsFile(), "-n", n, "-o", o.outIn(tag, n)); err != nil {
+		if _, err := o.Run("router", o.wlnet(), "compile", "-d", declFile, "-f", facts, "-n", n, "-o", o.outIn(tag, n)); err != nil {
 			return err
 		}
 		key, err := os.ReadFile(filepath.Join(o.out(n), "etc/wlnet", plan.KeyFile))
