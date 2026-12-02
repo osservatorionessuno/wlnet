@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Shared by e2e.sh, adversarial.sh and bench.sh: build wlnet, compile
+# Used by bench.sh: build wlnet, compile
 # testdata/lab for every node and bring up a fresh lab with wlnet apply run
 # in each node; record the checks' results. Sourced, not executed.
 
