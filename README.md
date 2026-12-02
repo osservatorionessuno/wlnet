@@ -128,22 +128,29 @@ whole deploy.
 ```
 make check      # gofmt, go vet, golangci-lint, shellcheck
 make test       # unit tests with the race detector and coverage
-make e2e        # lab/e2e.sh and lab/adversarial.sh
+make e2e        # go test -tags e2e ./e2e/..., lab/e2e.sh and lab/adversarial.sh
 make bench      # lab/bench.sh: what identity and policy cost
 ```
 
 Reports go to `reports/`.
 
-The lab (`lab/lab.sh`) is a throwaway three-machine network of
-namespaces, run without root. `lab/e2e.sh` applies `testdata/lab` there
-for each transport and checks reachability, forged sources, flows and
-repairs. Run as root with Docker (`sudo make e2e`), it also adopts real
-containers. `lab/adversarial.sh` tries each way a local principal could
-send from an address it does not own. `vmtest/vm.sh up` starts Debian,
-Ubuntu and Fedora VMs under QEMU, and `vmtest/run.sh` deploys wlnet on
-them with [contrib/ansible](contrib/ansible) (it needs ansible-core) and
-checks it with each distribution's firewall, network manager and
-runtimes.
+The lab is a throwaway three-machine network of namespaces, run
+without root: `e2e/lab`, driven by hand with `go run ./e2e/cmd/lab`, and
+its shell version `lab/lab.sh`. The Go tests in `e2e/` try, on the Go
+lab for each transport, each way a local principal could send from an
+address it does not own, and decide each case by tracing its packet
+through nftables; as root with `E2E_DOCKER=1`, db's namespace comes
+from a real Docker container. A run cut short by a timeout leaves its
+labs up until the next run or `go run ./e2e/cmd/lab reclaim`. On the
+shell lab, `lab/e2e.sh` applies it for each transport and checks
+reachability, forged sources, flows and repairs. Run as root with
+Docker (`sudo make e2e`), it also checks adopting real containers.
+`lab/adversarial.sh` tries each way a local principal could send from an
+address it does not own.
+`vmtest/vm.sh up` starts Debian, Ubuntu and Fedora VMs under QEMU, and
+`vmtest/run.sh` deploys wlnet on them with
+[contrib/ansible](contrib/ansible) (it needs ansible-core) and checks it
+with each distribution's firewall, network manager and runtimes.
 
 ## License
 
