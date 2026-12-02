@@ -4,14 +4,21 @@
 //
 //	probe send TECH SRC DST SPORT DPORT TAG [DEV MAC]
 //	probe recv ADDR PORT
+//	probe listen tcp|udp ADDR PORT [UID]
+//	probe connect tcp|udp DST PORT SPORT [SRC]
+//	probe userns NSFILE
 //	probe hold
 //
 // send prints one word: sent, option-refused, bind-refused, kernel-refused
 // (EINVAL) or send-refused (EPERM from an IP hook, ENOBUFS from netdev
-// egress). TECH is bind, freebind, raw (IPV6_HDRINCL), packet (AF_PACKET
-// on DEV, to MAC), mislabelled or vlan (a whole Ethernet frame hiding its
-// IPv6). recv prints "TAG SRC" for every datagram. hold does nothing
-// until killed: a lab's Docker container runs it.
+// egress). TECH is bind (nonlocal: the same, under ip_nonlocal_bind),
+// freebind, transparent, pktinfo (the source per datagram), raw
+// (IPV6_HDRINCL), packet (AF_PACKET on DEV, to MAC), mislabelled or vlan
+// (a whole Ethernet frame hiding its IPv6). recv prints "TAG SRC" for
+// every datagram. listen serves until killed; connect prints reached,
+// refused or timeout. userns prints the inode of a namespace's owning
+// user namespace. hold does nothing until killed: a lab's Docker
+// container runs it.
 package main
 
 import (
@@ -24,12 +31,14 @@ import (
 	"strconv"
 	"syscall"
 	"time"
+	"unsafe"
 )
 
 const (
-	ipv6Freebind = 78
-	ipv6Hdrincl  = 36
-	ethIPv6      = 0x86dd
+	ipv6Freebind    = 78
+	ipv6Transparent = 75
+	ipv6Hdrincl     = 36
+	ethIPv6         = 0x86dd
 )
 
 func main() {
@@ -47,6 +56,21 @@ func main() {
 			fail("usage: probe recv ADDR PORT")
 		}
 		recv(os.Args[2], os.Args[3])
+	case "listen":
+		if len(os.Args) < 5 {
+			fail("usage: probe listen tcp|udp ADDR PORT [UID]")
+		}
+		listen(os.Args[2], os.Args[3], os.Args[4], os.Args[5:])
+	case "connect":
+		if len(os.Args) < 6 {
+			fail("usage: probe connect tcp|udp DST PORT SPORT [SRC]")
+		}
+		fmt.Println(connect(os.Args[2], os.Args[3], os.Args[4], os.Args[5], os.Args[6:]))
+	case "userns":
+		if len(os.Args) < 3 {
+			fail("usage: probe userns NSFILE")
+		}
+		userns(os.Args[2])
 	case "hold":
 		for {
 			time.Sleep(time.Hour)
@@ -69,20 +93,29 @@ func send(a []string) string {
 	tag := []byte(a[5])
 
 	switch tech {
-	case "bind", "freebind":
+	case "bind", "nonlocal", "freebind", "transparent", "pktinfo":
 		fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_DGRAM, 0)
 		if err != nil {
 			return "error:" + err.Error()
 		}
-		if tech == "freebind" {
-			if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, ipv6Freebind, 1); err != nil {
+		to := &syscall.SockaddrInet6{Port: dport, Addr: dst.As16()}
+		if tech == "pktinfo" { // the source per datagram, the port bound
+			if err := syscall.Bind(fd, &syscall.SockaddrInet6{Port: sport}); err != nil {
+				return "bind-refused"
+			}
+			a := src.As16()
+			pi := append(a[:], 0, 0, 0, 0) // struct in6_pktinfo, any interface
+			return verdict(syscall.Sendmsg(fd, tag, cmsg(syscall.IPPROTO_IPV6, syscall.IPV6_PKTINFO, pi), to, 0))
+		}
+		if opt := map[string]int{"freebind": ipv6Freebind, "transparent": ipv6Transparent}[tech]; opt != 0 {
+			if err := syscall.SetsockoptInt(fd, syscall.IPPROTO_IPV6, opt, 1); err != nil {
 				return "option-refused"
 			}
 		}
 		if err := syscall.Bind(fd, &syscall.SockaddrInet6{Port: sport, Addr: src.As16()}); err != nil {
 			return "bind-refused"
 		}
-		return verdict(syscall.Sendto(fd, tag, 0, &syscall.SockaddrInet6{Port: dport, Addr: dst.As16()}))
+		return verdict(syscall.Sendto(fd, tag, 0, to))
 	case "raw":
 		fd, err := syscall.Socket(syscall.AF_INET6, syscall.SOCK_RAW, syscall.IPPROTO_UDP)
 		if err != nil {
@@ -149,6 +182,15 @@ func verdict(err error) string {
 
 func htons(v uint16) uint16 { return v<<8 | v>>8 }
 
+func cmsg(level, typ int, data []byte) []byte {
+	b := make([]byte, syscall.CmsgSpace(len(data)))
+	h := (*syscall.Cmsghdr)(unsafe.Pointer(&b[0]))
+	h.Level, h.Type = int32(level), int32(typ)
+	h.SetLen(syscall.CmsgLen(len(data)))
+	copy(b[syscall.CmsgLen(0):], data)
+	return b
+}
+
 // packet is a whole IPv6 packet carrying one UDP datagram.
 func packet(src, dst netip.Addr, sport, dport int, payload []byte) []byte {
 	n := 8 + len(payload)
@@ -185,6 +227,107 @@ func checksum(b []byte) uint16 {
 		s = s&0xffff + s>>16
 	}
 	return ^uint16(s)
+}
+
+// listen serves tcp (accept, close) or udp (echo); with UID, as UID once
+// bound, as socket activation or a root master does.
+func listen(proto, addr, port string, uid []string) {
+	network := proto + "6"
+	if netip.MustParseAddr(addr).Is4() {
+		network = proto + "4"
+	}
+	hostport := net.JoinHostPort(addr, port)
+	var l net.Listener
+	var pc net.PacketConn
+	var err error
+	if proto == "tcp" {
+		l, err = net.Listen(network, hostport)
+	} else {
+		pc, err = net.ListenPacket(network, hostport)
+	}
+	if err != nil {
+		fail(err.Error())
+	}
+	if len(uid) > 0 {
+		id, _ := strconv.Atoi(uid[0])
+		if err := syscall.Setgid(id); err != nil {
+			fail(err.Error())
+		}
+		if err := syscall.Setuid(id); err != nil {
+			fail(err.Error())
+		}
+	}
+	buf := make([]byte, 64)
+	for {
+		if l != nil {
+			c, err := l.Accept()
+			if err != nil {
+				fail(err.Error())
+			}
+			_ = c.Close()
+			continue
+		}
+		n, peer, err := pc.ReadFrom(buf)
+		if err != nil {
+			fail(err.Error())
+		}
+		_, _ = pc.WriteTo(buf[:n], peer)
+	}
+}
+
+// connect prints reached (tcp: connected; udp: echoed), refused or
+// timeout, from port SPORT (and SRC, as an application binding its ULA).
+func connect(proto, dst, port, sport string, src []string) string {
+	local := "[::]:" + sport
+	if len(src) > 0 {
+		local = net.JoinHostPort(src[0], sport)
+	}
+	var la net.Addr
+	var err error
+	if proto == "tcp" {
+		la, err = net.ResolveTCPAddr("tcp6", local)
+	} else {
+		la, err = net.ResolveUDPAddr("udp6", local)
+	}
+	if err != nil {
+		return "error:" + err.Error()
+	}
+	d := net.Dialer{LocalAddr: la, Timeout: 1500 * time.Millisecond}
+	c, err := d.Dial(proto+"6", net.JoinHostPort(dst, port))
+	if err == nil && proto == "udp" {
+		_ = c.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+		if _, err = c.Write([]byte("x")); err == nil {
+			_, err = c.Read(make([]byte, 64))
+		}
+	}
+	var ne net.Error
+	switch {
+	case err == nil:
+		_ = c.Close()
+		return "reached"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "refused"
+	case errors.As(err, &ne) && ne.Timeout():
+		return "timeout"
+	}
+	return "error:" + err.Error()
+}
+
+// userns prints the inode of the user namespace owning a namespace.
+func userns(file string) {
+	f, err := os.Open(file)
+	if err != nil {
+		fail(err.Error())
+	}
+	fd, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), 0xb701, 0) // NS_GET_USERNS
+	if errno != 0 {
+		fail(errno.Error())
+	}
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(fd), &st); err != nil {
+		fail(err.Error())
+	}
+	fmt.Println(st.Ino)
 }
 
 func recv(addr, port string) {

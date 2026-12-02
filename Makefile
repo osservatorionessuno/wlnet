@@ -1,6 +1,5 @@
 # Checks, as run locally and in CI. Reports land in reports/:
-#   unit.xml, e2e.xml, adversarial.xml  JUnit (one case per test / check)
-#   e2e-go.xml         JUnit of go test -tags e2e ./e2e/... (with gotestsum)
+#   unit.xml, e2e.xml  JUnit of make test and make e2e (with gotestsum)
 #   coverage.txt       go tool cover -func output; the total is its last line
 #   bench.md           bench results as a Markdown table
 
@@ -39,13 +38,11 @@ test:
 e2e:
 	@mkdir -p $(REPORTS)
 	if command -v gotestsum >/dev/null; then \
-	  gotestsum --junitfile $(REPORTS)/e2e-go.xml --format testname -- -tags e2e -count=1 ./e2e/...; \
+	  gotestsum --junitfile $(REPORTS)/e2e.xml --format testname -- -tags e2e -count=1 ./e2e/...; \
 	else \
-	  echo "gotestsum not installed: no e2e-go.xml"; \
+	  echo "gotestsum not installed: no e2e.xml"; \
 	  go test -tags e2e -count=1 ./e2e/...; \
 	fi
-	E2E_JUNIT=$(REPORTS)/e2e.xml lab/e2e.sh
-	ADV_JUNIT=$(REPORTS)/adversarial.xml lab/adversarial.sh
 
 bench:
 	@mkdir -p $(REPORTS)

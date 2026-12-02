@@ -107,11 +107,11 @@ func tmp() string {
 	return "/tmp"
 }
 
-// Up brings up mode's overlay with policy flushed and tracing on, in a
+// Up brings up suite's lab with mode's overlay and tracing on, in a
 // directory under E2E_TMP (default /tmp) that the lab owns.
-func Up(t *testing.T, mode string) *Lab {
+func Up(t *testing.T, suite, mode string) *Lab {
 	t.Helper()
-	id := fmt.Sprintf("e2e-%s-%d", mode, os.Getpid())
+	id := fmt.Sprintf("e2e-%s-%s-%d", suite, mode, os.Getpid())
 	forget := func() {
 		live.Lock()
 		delete(live.ids, id)
@@ -141,7 +141,8 @@ func Up(t *testing.T, mode string) *Lab {
 		_ = fresh.Down()
 		forget()
 	})
-	o, err := fresh.UpOverlay(mode, dir, bin, os.Getenv("LAB_KERNEL"), docker)
+	// Adoption doesn't depend on the transport: one lab is enough.
+	o, err := fresh.UpOverlay(mode, dir, bin, os.Getenv("LAB_KERNEL"), docker && suite == "e2e" && mode == "wireguard")
 	if err != nil {
 		t.Fatalf("overlay %s: %v", mode, err)
 	}
@@ -165,19 +166,20 @@ func Up(t *testing.T, mode string) *Lab {
 		}
 	}
 
-	for _, n := range lab.Nodes {
-		tables := l.Run(t, n, "nft", "list", "table", "inet", "wlnet")
-		for _, line := range strings.Split(tables, "\n") {
-			f := strings.Fields(line)
-			if len(f) > 1 && f[0] == "chain" && strings.HasPrefix(f[1], "policy_") && f[1] != "policy_deny" {
-				l.Run(t, n, "nft", "flush", "chain", "inet", "wlnet", f[1])
-			}
-		}
-	}
 	for i, ns := range []string{"n1", "n2", "n3", "n2/api"} {
 		l.traceNS(t, ns, sentinelSport+i)
 	}
 	return l
+}
+
+// flushPolicy leaves node's identity layer alone to decide.
+func (l *Lab) flushPolicy(t *testing.T, node string) {
+	for _, line := range strings.Split(l.Run(t, node, "nft", "list", "table", "inet", "wlnet"), "\n") {
+		f := strings.Fields(line)
+		if len(f) > 1 && f[0] == "chain" && strings.HasPrefix(f[1], "policy_") && f[1] != "policy_deny" {
+			l.Run(t, node, "nft", "flush", "chain", "inet", "wlnet", f[1])
+		}
+	}
 }
 
 // Cmd runs argv in a node ("n2") or a workload's namespace ("n2/api").
@@ -197,10 +199,16 @@ func (l *Lab) Run(t *testing.T, ns string, argv ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// Start runs argv in ns until the lab goes down, lines to fn.
-func (l *Lab) Start(t *testing.T, ns string, fn func(string), argv ...string) {
+// Start runs argv in ns until killed or the lab goes down, lines to fn.
+func (l *Lab) Start(t *testing.T, ns string, fn func(string), argv ...string) *exec.Cmd {
 	t.Helper()
-	c := l.Cmd(ns, argv...)
+	return l.StartCmd(t, l.Cmd(ns, argv...), fn)
+}
+
+// StartCmd starts c in a process group of its own, lines to fn.
+func (l *Lab) StartCmd(t *testing.T, c *exec.Cmd, fn func(string)) *exec.Cmd {
+	t.Helper()
+	c.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	r, w := io.Pipe()
 	c.Stdout, c.Stderr = w, w
 	if err := c.Start(); err != nil {
@@ -219,12 +227,15 @@ func (l *Lab) Start(t *testing.T, ns string, fn func(string), argv ...string) {
 		// Don't block the writer after an overlong line.
 		_, _ = io.Copy(io.Discard, r)
 	}()
+	return c
 }
 
-// Only traffic to port is traced; each case has its own source port, each
-// monitor a sentinel one.
+// Only traffic to or from port and the ports the e2e checks serve on is
+// traced (keep tracedPorts in step with them); each case has its own
+// source port, each monitor a sentinel one.
 const (
 	port          = 9121
+	tracedPorts   = "9121, 2222, 3000, 5432, 6379, 8000, 8080, 9100, 9300"
 	firstSport    = 41000
 	sentinelSport = 40000
 )
@@ -234,34 +245,7 @@ const (
 // the frame: harmless while wlnet uses no marks.
 func (l *Lab) traceNS(t *testing.T, ns string, sentinel int) {
 	t.Helper()
-	var links []struct{ Ifname string }
-	if err := json.Unmarshal([]byte(l.Run(t, ns, "ip", "-j", "link")), &links); err != nil {
-		t.Fatal(err)
-	}
-	var devs []string
-	for _, k := range links {
-		devs = append(devs, strconv.Quote(k.Ifname))
-	}
-	rules := fmt.Sprintf(`table inet wlnet_trace {
-	chain out { type filter hook output priority -500; udp dport %[1]d meta nftrace set 1; }
-	chain pre { type filter hook prerouting priority -500; udp dport %[1]d meta nftrace set 1; }
-}
-# Packet-socket frames trace without headers: sport<<16|dport goes in the
-# mark. Ethernet (14 bytes, 18 tagged) or WireGuard (network header).
-table netdev wlnet_trace {
-	chain egress {
-		type filter hook egress devices = { %[2]s } priority -500
-		meta oiftype { ether, loopback } @ll,160,8 17 @ll,448,16 %[1]d meta mark set @ll,432,32 meta nftrace set 1
-		meta oiftype ether @ll,96,16 0x8100 @ll,192,8 17 @ll,480,16 %[1]d meta mark set @ll,464,32 meta nftrace set 1
-		meta oiftype != { ether, loopback } @nh,48,8 17 @nh,336,16 %[1]d meta mark set @nh,320,32 meta nftrace set 1
-	}
-}
-`, port, strings.Join(devs, ", "))
-	c := l.Cmd(ns, "nft", "-f", "-")
-	c.Stdin = strings.NewReader(rules)
-	if out, err := c.CombinedOutput(); err != nil {
-		t.Fatalf("%s: trace tables: %v\n%s", ns, err, out)
-	}
+	l.traceTables(t, ns)
 	l.Start(t, ns, func(line string) { l.Trace.addTrace(ns, line) }, "nft", "monitor", "trace")
 
 	// The monitor subscribes late: send until one is seen.
@@ -280,6 +264,51 @@ table netdev wlnet_trace {
 		}
 	}
 	t.Fatalf("%s: the trace monitor saw nothing", ns)
+}
+
+// traceTables loads ns's trace tables, again after a flush ruleset.
+func (l *Lab) traceTables(t *testing.T, ns string) {
+	t.Helper()
+	var links []struct{ Ifname string }
+	if err := json.Unmarshal([]byte(l.Run(t, ns, "ip", "-j", "link")), &links); err != nil {
+		t.Fatal(err)
+	}
+	var devs []string
+	for _, k := range links {
+		devs = append(devs, strconv.Quote(k.Ifname))
+	}
+	rules := fmt.Sprintf(`table inet wlnet_trace {}
+delete table inet wlnet_trace
+table netdev wlnet_trace {}
+delete table netdev wlnet_trace
+table inet wlnet_trace {
+	chain out {
+		type filter hook output priority -500
+		meta l4proto { tcp, udp } th dport { %[3]s } meta nftrace set 1
+		meta l4proto { tcp, udp } th sport { %[3]s } meta nftrace set 1
+	}
+	chain pre {
+		type filter hook prerouting priority -500
+		meta l4proto { tcp, udp } th dport { %[3]s } meta nftrace set 1
+		meta l4proto { tcp, udp } th sport { %[3]s } meta nftrace set 1
+	}
+}
+# Packet-socket frames trace without headers: sport<<16|dport goes in the
+# mark. Ethernet (14 bytes, 18 tagged) or WireGuard (network header).
+table netdev wlnet_trace {
+	chain egress {
+		type filter hook egress devices = { %[2]s } priority -500
+		meta oiftype { ether, loopback } @ll,160,8 17 @ll,448,16 %[1]d meta mark set @ll,432,32 meta nftrace set 1
+		meta oiftype ether @ll,96,16 0x8100 @ll,192,8 17 @ll,480,16 %[1]d meta mark set @ll,464,32 meta nftrace set 1
+		meta oiftype != { ether, loopback } @nh,48,8 17 @nh,336,16 %[1]d meta mark set @nh,320,32 meta nftrace set 1
+	}
+}
+`, port, strings.Join(devs, ", "), tracedPorts)
+	c := l.Cmd(ns, "nft", "-f", "-")
+	c.Stdin = strings.NewReader(rules)
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("%s: trace tables: %v\n%s", ns, err, out)
+	}
 }
 
 // Event is one step of a traced packet in a namespace.
@@ -316,7 +345,7 @@ func newCollector() *Collector {
 
 var (
 	traceRe   = regexp.MustCompile(`^trace id (\S+) (\S+) (\S+) (\S+) (.*)$`)
-	sportRe   = regexp.MustCompile(`udp sport (\d+)`)
+	portsRe   = regexp.MustCompile(`(udp|tcp) sport (\d+) (?:udp |tcp )?dport (\d+)`)
 	markRe    = regexp.MustCompile(`meta mark (0x[0-9a-f]+)`)
 	ruleRe    = regexp.MustCompile(`^rule (.*) \(verdict (\w+)`)
 	policyRe  = regexp.MustCompile(`^policy (\w+)`)
@@ -339,16 +368,22 @@ func (c *Collector) addTrace(ns, line string) {
 	e := Event{NS: ns, Family: m[2], Table: m[3], Chain: m[4]}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Trace ids get reused: rename the packet at the marking chains.
+	// Trace ids get reused: a packet is named, again at each chain that
+	// prints its ports, by its source port; a server's reply by its
+	// client's.
 	if strings.HasPrefix(rest, "packet: ") {
-		if s := sportRe.FindStringSubmatch(rest); s != nil {
-			c.sport[id], _ = strconv.Atoi(s[1])
-		} else if m[3] == "wlnet_trace" {
-			delete(c.sport, id)
+		if s := portsRe.FindStringSubmatch(rest); s != nil {
+			key := s[2]
+			if strings.Contains(", "+tracedPorts+", ", ", "+s[2]+", ") {
+				key = s[3]
+			}
+			c.sport[id], _ = strconv.Atoi(key)
 		}
 		return
 	}
-	// Frames without headers are named by their mark.
+	// Frames without headers are flagged at netdev egress, where the
+	// marking rule names them by their mark; anything else traced there
+	// was flagged before, and keeps its name.
 	if s := markRe.FindStringSubmatch(rest); s != nil {
 		n, _ := strconv.ParseUint(s[1], 0, 32)
 		c.sport[id] = int(n >> 16)

@@ -605,23 +605,24 @@ func Reclaim(prefix string, withDocker bool) {
 	if !withDocker {
 		return
 	}
-	out, err := docker("image", "ls", "--filter", "label="+dockerLabel, "--format", "{{.Repository}}:{{.Tag}}")
+	out, err := Docker("image", "ls", "--filter", "label="+DockerLabel, "--format", "{{.Repository}}:{{.Tag}}")
 	if err != nil {
 		return
 	}
 	for _, image := range strings.Fields(out) {
 		if id, ok := strings.CutPrefix(image, holderImage+":"); ok && strings.HasPrefix(id, prefix) {
 			if l := New(id); !l.owned() {
-				_, _ = docker("rm", "-f", holderContainer(id))
-				_, _ = docker("rmi", image)
+				c := holderContainer(id)
+				_, _ = Docker("rm", "-f", c, c+"-app", c+"-cotenant")
+				_, _ = Docker("rmi", image)
 			}
 		}
 	}
 }
 
-// docker runs a Docker command, given up on after a minute, in its own
+// Docker runs a Docker command, given up on after a minute, in its own
 // process group: a Ctrl-C doesn't cut a request in half.
-func docker(args ...string) (string, error) { return dockerIn(nil, args...) }
+func Docker(args ...string) (string, error) { return dockerIn(nil, args...) }
 
 func dockerIn(stdin io.Reader, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
@@ -650,9 +651,9 @@ func reclaim(l *Lab) {
 
 func (l *Lab) owned() bool { _, ok := l.recorded("owner"); return ok }
 
-// Docker holders are labelled for Reclaim.
+// Docker holders are labelled DockerLabel=1 for Reclaim.
 const (
-	dockerLabel = "wlnet-golab"
+	DockerLabel = "wlnet-golab"
 	holderImage = "wlnet-golab-holder"
 )
 
@@ -705,8 +706,9 @@ func (l *Lab) clear(keep bool) error {
 	}
 	if b, rerr := os.ReadFile(filepath.Join(l.dir, "docker")); rerr == nil {
 		if f := strings.Fields(string(b)); len(f) == 2 {
-			_, _ = docker("rm", "-f", f[0])
-			_, _ = docker("rmi", f[1])
+			// With the containers tests add, named after it.
+			_, _ = Docker("rm", "-f", f[0], f[0]+"-app", f[0]+"-cotenant")
+			_, _ = Docker("rmi", f[1])
 		}
 	}
 	if b, rerr := os.ReadFile(filepath.Join(l.dir, "owned")); rerr == nil {

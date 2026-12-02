@@ -115,7 +115,7 @@ func (l *Lab) UpOverlay(mode, dir, bin, kernel string, docker bool) (*Overlay, e
 	steps := []func() error{func() error { return l.writable(o.Dir) },
 		func() error { return l.addUsers(o.uids) },
 		o.writeDecl, o.addresses, o.byoLink, o.facts, o.compile,
-		o.holderUp, o.pauseUp, o.apply, o.providerRoutes}
+		o.holderUp, o.PauseUp, o.apply, o.providerRoutes}
 	for _, step := range steps {
 		if err := step(); err != nil {
 			_ = o.Down()
@@ -127,10 +127,7 @@ func (l *Lab) UpOverlay(mode, dir, bin, kernel string, docker bool) (*Overlay, e
 
 // Down ends the overlay's helpers and the lab.
 func (o *Overlay) Down() error {
-	if o.pause != nil {
-		_ = o.pause.Process.Kill()
-		_ = o.pause.Wait()
-	}
+	o.PauseDown()
 	return o.Lab.Down()
 }
 
@@ -141,7 +138,10 @@ func (o *Overlay) WorkloadUID(workload string) int { return o.uids[o.decl.Worklo
 func (o *Overlay) Nobody() int { return slices.Max(slices.Collect(maps.Values(o.uids))) + 1 }
 
 // out is where node's files are compiled.
-func (o *Overlay) out(node string) string { return filepath.Join(o.Dir, o.Mode, node) }
+func (o *Overlay) out(node string) string { return o.outIn(o.Mode, node) }
+
+// outIn is where node's files are compiled for the mode or a Variant.
+func (o *Overlay) outIn(tag, node string) string { return filepath.Join(o.Dir, tag, node) }
 
 func (o *Overlay) declFile() string  { return filepath.Join(o.Dir, "decl-"+o.Mode+".yml") }
 func (o *Overlay) factsFile() string { return filepath.Join(o.Dir, "facts-"+o.Mode+".yml") }
@@ -152,8 +152,13 @@ func (o *Overlay) Probe() string { return filepath.Join(o.Bin, "probe") }
 
 // Wlnet runs wlnet in node on its compiled files, with per-node state.
 func (o *Overlay) Wlnet(node string, args ...string) *exec.Cmd {
+	return o.WlnetIn(o.Mode, node, args...)
+}
+
+// WlnetIn is Wlnet on the files in Dir/tag: a Variant's, or a copy.
+func (o *Overlay) WlnetIn(tag, node string, args ...string) *exec.Cmd {
 	argv := []string{o.wlnet(), args[0],
-		"-d", filepath.Join(o.out(node), "etc/wlnet"),
+		"-d", filepath.Join(o.outIn(tag, node), "etc/wlnet"),
 		"-state", filepath.Join(o.Dir, "state", node),
 		"-run-user", filepath.Join(o.Dir, "run-user")}
 	return o.Cmd(node, append(argv, args[1:]...)...)
@@ -265,7 +270,23 @@ func (o *Overlay) facts() error {
 		if !maps.Equal(g.Users, w.Users) {
 			return fmt.Errorf("wlnet facts on %s: users %v, testdata/lab's %v", n, g.Users, w.Users)
 		}
-		if o.Mode == "byo" { // the link knows its peers
+		if o.Mode == "byo" { // the link knows its peers: no underlay, the link's MTU and key
+			var link []struct{ MTU int }
+			out, err := o.Run(n, "ip", "-j", "link", "show", "wg0")
+			if err == nil {
+				err = json.Unmarshal([]byte(out), &link)
+			}
+			if err != nil || len(link) != 1 {
+				return fmt.Errorf("%s: wg0: %v", n, err)
+			}
+			key, err := o.Run(n, "wg", "show", "wg0", "public-key")
+			if err != nil {
+				return err
+			}
+			if g.Underlay.IsValid() || g.Interface != "" || g.Underlay6.IsValid() || g.Gateway6.IsValid() ||
+				g.LinkMTU != link[0].MTU || g.WireGuardPublicKey != key {
+				return fmt.Errorf("wlnet facts on %s: %+v, over wg0 (MTU %d, key %s)", n, g, link[0].MTU, key)
+			}
 			continue
 		}
 		if g.Underlay != w.Underlay || g.Interface != w.Interface || g.Underlay6 != w.Underlay6 || g.Gateway6 != w.Gateway6 {
@@ -279,6 +300,32 @@ func (o *Overlay) facts() error {
 func (o *Overlay) compile() error {
 	for _, n := range Nodes {
 		if _, err := o.Run("router", o.wlnet(), "compile", "-d", o.declFile(), "-f", o.factsFile(), "-n", n, "-o", o.out(n)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Variant compiles the mode's declarations, edited, into Dir/tag, with the
+// nodes' WireGuard keys.
+func (o *Overlay) Variant(tag string, edit func(decl string) string) error {
+	d, err := os.ReadFile(o.declFile())
+	if err != nil {
+		return err
+	}
+	decl := filepath.Join(o.Dir, "decl-"+tag+".yml")
+	if err := os.WriteFile(decl, []byte(edit(string(d))), 0o644); err != nil {
+		return err
+	}
+	for _, n := range Nodes {
+		if _, err := o.Run("router", o.wlnet(), "compile", "-d", decl, "-f", o.factsFile(), "-n", n, "-o", o.outIn(tag, n)); err != nil {
+			return err
+		}
+		key, err := os.ReadFile(filepath.Join(o.out(n), "etc/wlnet", plan.KeyFile))
+		if err == nil {
+			err = os.WriteFile(filepath.Join(o.outIn(tag, n), "etc/wlnet", plan.KeyFile), key, 0o600)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -337,8 +384,8 @@ ip link set wg0 mtu 1420 up`, "sh", filepath.Join(o.Dir, n+".key"), strconv.Itoa
 	return nil
 }
 
-// holder is db's Docker container and its image.
-func (o *Overlay) holder() (container, image string) {
+// Holder is db's Docker container and its image.
+func (o *Overlay) Holder() (container, image string) {
 	return holderContainer(o.ID), holderImageTag(o.ID)
 }
 
@@ -348,7 +395,7 @@ func (o *Overlay) holderUp() error {
 	if !o.Docker {
 		return nil
 	}
-	container, image := o.holder()
+	container, image := o.Holder()
 	if err := o.recordDocker(container, image); err != nil {
 		return err
 	}
@@ -365,16 +412,16 @@ func (o *Overlay) holderUp() error {
 	if err := tw.Close(); err != nil {
 		return err
 	}
-	if _, err := dockerIn(&rootfs, "import", "--change", "LABEL "+dockerLabel+"=1", "-", image); err != nil {
+	if _, err := dockerIn(&rootfs, "import", "--change", "LABEL "+DockerLabel+"=1", "-", image); err != nil {
 		return err
 	}
-	_, _ = docker("rm", "-f", container)
-	if _, err := docker("run", "-d", "--pull", "never", "--label", dockerLabel+"=1",
+	_, _ = Docker("rm", "-f", container)
+	if _, err := Docker("run", "-d", "--pull", "never", "--label", DockerLabel+"=1",
 		"--name", container, "--network", "none", image, "/hold", "hold"); err != nil {
 		return err
 	}
 	// wlnet writes the overlay's names there.
-	hosts, err := docker("inspect", "-f", "{{.HostsPath}}", container)
+	hosts, err := Docker("inspect", "-f", "{{.HostsPath}}", container)
 	if err != nil {
 		return err
 	}
@@ -383,8 +430,8 @@ func (o *Overlay) holderUp() error {
 
 // HolderNetns is db's container's netns ("net:[inode]").
 func (o *Overlay) HolderNetns() (string, error) {
-	container, _ := o.holder()
-	pid, err := docker("inspect", "-f", "{{.State.Pid}}", container)
+	container, _ := o.Holder()
+	pid, err := Docker("inspect", "-f", "{{.State.Pid}}", container)
 	if err != nil {
 		return "", err
 	}
@@ -393,14 +440,25 @@ func (o *Overlay) HolderNetns() (string, error) {
 
 func (o *Overlay) podUID() string { return strconv.Itoa(o.WorkloadUID("pod")) }
 
-// pausePidfile is Podman's pause pid file for the pod workload's user.
-func (o *Overlay) pausePidfile() string {
+// PausePidfile is Podman's pause pid file for the pod workload's user.
+func (o *Overlay) PausePidfile() string {
 	return filepath.Join(o.Dir, "run-user", o.podUID(), "libpod/tmp/pause.pid")
 }
 
-// pauseUp stands in for the pause process: the user holding a userns.
-func (o *Overlay) pauseUp() error {
-	f := o.pausePidfile()
+// PauseDown ends the pause stand-in and removes its pid file.
+func (o *Overlay) PauseDown() {
+	if o.pause != nil {
+		_ = o.pause.Process.Kill()
+		_ = o.pause.Wait()
+		o.pause = nil
+	}
+	_ = os.Remove(o.PausePidfile())
+}
+
+// PauseUp stands in for the pause process, anew: the user holding a userns.
+func (o *Overlay) PauseUp() error {
+	o.PauseDown()
+	f := o.PausePidfile()
 	if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
 		return err
 	}
@@ -411,13 +469,22 @@ func (o *Overlay) pauseUp() error {
 	if err := o.pause.Start(); err != nil {
 		return err
 	}
+	if !Became(o.pause.Process.Pid, "sleep") {
+		return errors.New("the Podman pause stand-in did not start")
+	}
+	return os.WriteFile(f, []byte(strconv.Itoa(o.pause.Process.Pid)+"\n"), 0o644)
+}
+
+// Became waits up to 3 s for pid to exec comm: a Cmd's chain of nsenter
+// and setpriv has then joined its namespaces.
+func Became(pid int, comm string) bool {
 	for range 30 {
-		if comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", o.pause.Process.Pid)); strings.TrimSpace(string(comm)) == "sleep" {
-			return os.WriteFile(f, []byte(strconv.Itoa(o.pause.Process.Pid)+"\n"), 0o644)
+		if c, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid)); strings.TrimSpace(string(c)) == comm {
+			return true
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	return errors.New("the Podman pause stand-in did not start")
+	return false
 }
 
 func (o *Overlay) apply() error {
