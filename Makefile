@@ -19,7 +19,7 @@ lint:
 	golangci-lint run --build-tags e2e ./...
 
 shellcheck:
-	shellcheck -S warning lab/*.sh vmtest/*.sh
+	shellcheck -S warning vmtest/*.sh
 
 # gotestsum when installed (JUnit report), plain go test otherwise. The
 # e2e harness's own tests run with e2e, out of wlnet's coverage.
