@@ -311,6 +311,33 @@ func openNoFollow(path string) (int, error) {
 	return fd, nil
 }
 
+// readUserFile: a symlink, FIFO or device would make root follow, block or read on.
+func readUserFile(path string) ([]byte, error) {
+	dir, err := openNoFollow(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	defer closeFD(dir)
+	fd, err := syscall.Openat(dir, filepath.Base(path), syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer closeFD(fd)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return nil, err
+	}
+	if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
+		return nil, fmt.Errorf("%s: not a regular file", path)
+	}
+	b := make([]byte, 64)
+	n, err := syscall.Read(fd, b)
+	if err != nil {
+		return nil, err
+	}
+	return b[:n], nil
+}
+
 var isNamespace = func(path string) bool {
 	var s syscall.Statfs_t
 	return syscall.Statfs(path, &s) == nil && s.Type == 0x6e736673 // NSFS_MAGIC

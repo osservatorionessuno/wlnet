@@ -1273,7 +1273,7 @@ func (a *Applier) settle(n plan.Namespace, s Standing) (ok, waits bool, failed, 
 // a reused pause PID cannot swap the namespace.
 func (a *Applier) Owned(n plan.Namespace) (userns *os.File, current bool, why string) {
 	none := fmt.Sprintf("user %s has no Podman user namespace yet", n.Owner)
-	b, err := os.ReadFile(filepath.Join(a.RunUser, strconv.Itoa(n.OwnerUID), "libpod/tmp/pause.pid"))
+	b, err := readUserFile(filepath.Join(a.runtimeDir(n.OwnerUID), "libpod/tmp/pause.pid"))
 	if err != nil {
 		return nil, false, none + " (no pause process)"
 	}

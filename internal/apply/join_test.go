@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/osservatorionessuno/wlnet/internal/plan"
@@ -149,6 +150,26 @@ func TestExposeRefusesWhatTheUserPlanted(t *testing.T) {
 	for _, dir := range []string{file, link} {
 		if err := exposeJoinDir(staging, dir); !errors.Is(err, errInTheWay) {
 			t.Errorf("%s: want a refusal, got %v", dir, err)
+		}
+	}
+}
+
+func TestReadUserFile(t *testing.T) {
+	root := realTemp(t)
+	file, fifo, link := filepath.Join(root, "pid"), filepath.Join(root, "fifo"), filepath.Join(root, "link")
+	writeFile(t, file, "4242\n")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := readUserFile(file); err != nil || string(b) != "4242\n" {
+		t.Errorf("a regular file: %q, %v", b, err)
+	}
+	for _, p := range []string{fifo, link} {
+		if _, err := readUserFile(p); err == nil {
+			t.Errorf("%s: read", p)
 		}
 	}
 }
