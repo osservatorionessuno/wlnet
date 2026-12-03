@@ -1,5 +1,5 @@
-# Lint and unit tests. The logic lives in the Makefile; e2e and bench need
-# root and network namespaces, so they run locally (make e2e, make bench).
+# Lint, unit and e2e tests; the logic lives in the Makefile. The bench
+# runs locally (make bench): shared runners make its numbers noise.
 name: ci
 
 on:
@@ -39,3 +39,23 @@ jobs:
         with:
           name: reports
           path: reports/
+
+  # As root, so db's namespace comes from a real Docker container.
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.27"
+      - run: go install gotest.tools/gotestsum@v1.13.0
+      - run: sudo apt-get update && sudo apt-get install -y nftables wireguard-tools
+      # Ubuntu's default refuses the Podman stand-in's user namespace.
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: sudo env "PATH=$PATH" E2E_DOCKER=1 make e2e
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: e2e
+          path: reports/e2e.xml

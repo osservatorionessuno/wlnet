@@ -246,11 +246,12 @@ and drops what it cannot read: 802.1ad or stacked VLAN tags and, on 6.8
 or 6.12, some packet-socket frames (with `PACKET_QDISC_BYPASS`, or
 shorter than 58 bytes on a VLAN device without offload).
 
-Before Linux 6.17 wlnet does not name the veths by pattern: apply loads
-the same check as a table of each veth's own when it wires it. It also
-treats a chain as needing its device: apply creates wlnet's WireGuard
-link first; with the transport missing it loads the chain unhooked and
-fails, and the watcher re-applies when the link is back.
+Before Linux 6.17 or nft 1.1.6 wlnet does not name the veths by
+pattern: apply loads the same check as a table of each veth's own when
+it wires it. Before Linux 6.17 it also treats a chain as needing its
+device: apply creates wlnet's WireGuard link first; with the transport
+missing it loads the chain unhooked and fails, and the watcher
+re-applies when the link is back.
 
 AF_XDP sockets transmit past this hook, and in routed mode nothing
 checks the devices below the underlay; the
@@ -343,4 +344,4 @@ routed mode. Adding 100 workloads and flows per machine changes little,
 because bindings and flows live in hashed sets. Connection tracking is
 the largest single cost; same-machine identity needs it, so it is always
 on. Per-user routing rules are the one cost that grows linearly.
-`lab/bench.sh` reproduces the measurements.
+`make bench` reproduces the measurements.

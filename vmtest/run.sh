@@ -434,7 +434,31 @@ section "Docker: a co-tenant on the holder's bridge"
 # MAC, to db's address, forged as svc-<second>; Docker's default CAP_NET_RAW
 # is enough. Sent without the namespace's filter, then with it. Bridge
 # filtering is off so nothing on the host drops it first.
-PACKET_PY="$(sed -n "/^PACKET_PY='/,/^'/p" "$ROOT/lab/lib.sh" | sed '1s/^PACKET_PY=.//;$d')"
+
+# PACKET_PY DEV SRC DST PORT TAG [MAC]: one UDP datagram as a whole IPv6
+# packet on DEV through an AF_PACKET socket, to MAC on Ethernet devices.
+PACKET_PY='
+import socket, struct, sys
+dev, src, dst, port, tag = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5].encode()
+mac = bytes.fromhex(sys.argv[6].replace(":", "")) if len(sys.argv) > 6 else None
+def csum(b):
+    if len(b) % 2: b += b"\0"
+    s = sum(struct.unpack("!%dH" % (len(b) // 2), b))
+    while s >> 16: s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+try:
+    a, b = socket.inet_pton(socket.AF_INET6, src), socket.inet_pton(socket.AF_INET6, dst)
+    n = 8 + len(tag); udp = struct.pack("!HHHH", 40000, port, n, 0) + tag
+    c = csum(a + b + struct.pack("!I3xB", n, 17) + udp) or 0xffff
+    udp = udp[:6] + struct.pack("!H", c) + udp[8:]
+    pkt = struct.pack("!IHBB", 6 << 28, n, 17, 64) + a + b + udp
+    s = socket.socket(socket.AF_PACKET, socket.SOCK_DGRAM, socket.htons(0x86DD))
+    s.sendto(pkt, (dev, 0x86DD, 0, 0, mac) if mac else (dev, 0x86DD))
+    print("sent")
+except OSError as e:
+    # EPERM: dropped at an IP hook; ENOBUFS: dropped at netdev egress.
+    print("send-refused" if e.errno in (1, 105) else "error:%s" % e)
+'
 on "$D" sh -c 'docker run -d --name cotenant '"$IMG"' sleep 1d >/dev/null'
 hmac="$(on "$D" docker inspect -f '{{range .NetworkSettings.Networks}}{{.MacAddress}}{{end}}' holder)"
 cpid="$(on "$D" docker inspect -f '{{.State.Pid}}' cotenant)"

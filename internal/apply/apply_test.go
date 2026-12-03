@@ -256,6 +256,7 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	writeFile(t, filepath.Join(proc, "sys/net/ipv6/conf/all/forwarding"), "1\n")
 	writeFile(t, filepath.Join(root, "etc/hosts"), "127.0.0.1\tlocalhost\n")
 	run := &fake{out: map[string]string{
+		"nft --version":                  "nftables v1.1.7 (Commodore Bullmoose #8)",
 		"nft -j list tables":             `{"nftables": [{"metainfo": {}}]}`,
 		"nft -j list table inet wlnet":   `{"nftables": [{"metainfo": {}}, {"table": {}}, {"rule": {}}, {"rule": {}}]}`,
 		"nft -j list table netdev wlnet": `{"nftables": [{"metainfo": {}}, {"table": {}}, {"rule": {}}]}`,
@@ -1234,6 +1235,28 @@ func TestEgressWithDevicePatterns(t *testing.T) {
 		if n := run.count("nft -f"); n != 1 || !strings.Contains(string(loaded), `"wlnv*"`) {
 			t.Errorf("%s: want one load with the pattern, got %d", release, n)
 		}
+	}
+}
+
+func TestEgressWithoutPatternSupportInNft(t *testing.T) {
+	// On a new kernel an nft before 1.1.6 would load the pattern as a
+	// device name: each veth gets its table instead.
+	for _, version := range []string{"nftables v1.0.9 (Old Doc Yak #3)", "nftables v1.1.5 (Commodore Bullmoose #6)", ""} {
+		a, p, run, _ := setup(t, "n2", nil)
+		writeFile(t, filepath.Join(a.Proc, "sys/kernel/osrelease"), "7.0.0-1020-azure\n")
+		run.out["nft --version"] = version
+		if err := a.Up(p); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := os.ReadFile(filepath.Join(a.StateDir, "wlnet.nft"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(loaded), `"wlnv*"`) {
+			t.Errorf("%q: the pattern loaded", version)
+		}
+		veth := wiredOf(p)[0].Link
+		run.has(t, "nft -f "+filepath.Join(a.StateDir, "filters", veth+".nft"))
 	}
 }
 

@@ -101,7 +101,8 @@ namespace, uid 0 with those dropped included:
 
 - **cannot send as a workload** by binding its address,
   `IPV6_FREEBIND`, `ip_nonlocal_bind`, `IPV6_TRANSPARENT`, a per-packet
-  source or a raw IP socket (`spoof_drops`, or the kernel refuses);
+  source or a raw IP socket (`egress_drops` leaving the machine,
+  `spoof_drops` on the same machine, or the kernel refuses);
 - **reaches nothing over the overlay** but ICMPv6, whatever the policy
   mode, unless it is a workload's user: it holds no overlay address, so
   what it sends there is dropped (`egress_drops`, or `spoof_drops` on
@@ -111,10 +112,12 @@ namespace, uid 0 with those dropped included:
 
 ## Known limits
 
-`lab/adversarial.sh` tries every way a local principal might send from
-an address it does not own, in each transport, with policy flushed so
-only identity decides. Each case must be refused, dropped with its
-counter growing, or delivered as one of these limits.
+`TestAdversarial` (`e2e/adversarial_test.go`) tries every way a local
+principal might send from an address it does not own, in each
+transport, with policy flushed so only identity decides. Each case must
+be refused or first dropped by the rule expected, but for one sent with
+the namespace filter removed, which shows the hole it closes; sends from
+owned sources must be delivered.
 
 **`CAP_NET_RAW` on the host.** A packet socket hands a frame straight to
 a device, past every IP hook. An owner check at netdev egress drops

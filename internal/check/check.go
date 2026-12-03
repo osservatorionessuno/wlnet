@@ -138,7 +138,7 @@ func (c *checker) vethTables() {
 		}
 	}
 	if len(missing) > 0 {
-		c.warn("egress: no owner check on %s (a table per veth before Linux 6.17, missing or unhooked), so a "+
+		c.warn("egress: no owner check on %s (a table per veth before Linux 6.17 or nft 1.1.6, missing or unhooked), so a "+
 			"process with CAP_NET_RAW can inject frames toward those workloads: run wlnet apply up",
 			strings.Join(missing, ", "))
 		return

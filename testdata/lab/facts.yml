@@ -1,7 +1,6 @@
-# Facts for the lab's split topology: n1 and n2 share segA, n3 is on segB
-# behind the lab router. Keys are throwaway test values. The uids exist in
-# the lab when your user has a subordinate uid range, or as root (see
-# lab/lab.sh).
+# Facts for the lab (e2e/lab): n1 and n2 share segA, n3 is on segB behind
+# the lab router. Keys are throwaway test values. The uids exist in the
+# lab when your user has a subordinate uid range, or as root.
 nodes:
   n1:
     underlay: 192.168.10.11/24

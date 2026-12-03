@@ -572,8 +572,8 @@ func (a *Applier) loadFilter(unhooked bool) error {
 		_, err := a.Run.Run("nft", "-f", loaded)
 		return err
 	}
-	// No device patterns before Linux 6.17: the chain covers the transport only.
-	if _, old := a.kernelBefore(6, 17); old {
+	// Without device patterns the chain covers the transport only.
+	if !a.devicePatterns() {
 		ruleset = strings.Replace(ruleset, render.VethPattern, "", 1)
 	}
 	if unhooked {
@@ -610,6 +610,21 @@ func (a *Applier) kernelBefore(major, minor int) (release string, before bool) {
 		return release, false
 	}
 	return release, ma < major || ma == major && mi < minor
+}
+
+// devicePatterns reports whether a chain's devices may be a pattern
+// ("wlnv*"): Linux 6.17 and nft 1.1.6. Otherwise each veth gets a table.
+// An older nft loads the pattern as a device name, which matches none.
+func (a *Applier) devicePatterns() bool {
+	if _, old := a.kernelBefore(6, 17); old {
+		return false
+	}
+	out, _ := a.Run.Run("nft", "--version")
+	var ma, mi, pa int
+	if _, err := fmt.Sscanf(strings.TrimPrefix(strings.TrimSpace(out), "nftables "), "v%d.%d.%d", &ma, &mi, &pa); err != nil {
+		return false
+	}
+	return ma > 1 || ma == 1 && (mi > 1 || mi == 1 && pa >= 6)
 }
 
 // failClosed handles a ruleset that did not load. nft -f is atomic, so the
@@ -1461,7 +1476,7 @@ table inet %[1]s {
 }
 
 func (a *Applier) vethEgress(link string) error {
-	if _, old := a.kernelBefore(6, 17); !old {
+	if a.devicePatterns() {
 		return nil
 	}
 	b, err := os.ReadFile(filepath.Join(a.Dir, render.VethEgressFile))
@@ -1559,13 +1574,13 @@ func (a *Applier) sweepVethEgress(all bool) {
 	if json.Unmarshal([]byte(out), &doc) != nil {
 		return
 	}
-	_, old := a.kernelBefore(6, 17)
+	patterns := a.devicePatterns()
 	for _, e := range doc.Nftables {
 		if e.Table == nil || !vethTableRE.MatchString(e.Table.Name) {
 			continue
 		}
 		link := e.Table.Name
-		if all || !old || a.ip("link", "show", link) != nil {
+		if all || patterns || a.ip("link", "show", link) != nil {
 			_, _ = a.Run.Run("nft", "delete", "table", "netdev", link)
 			for _, ext := range []string{".nft", ".sha256"} {
 				_ = os.Remove(filepath.Join(a.state(filtersDir), link+ext))

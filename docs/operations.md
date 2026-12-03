@@ -68,9 +68,9 @@ overlay traffic through cannot be read from them (see
 
 Counters in `nft list counters table inet wlnet` and
 `table netdev wlnet` survive a re-apply but start from zero after a
-restart, so read them as deltas. Before Linux 6.17 each workload veth
-has its own `table netdev wlnv<hex>` and `egress_drops`, removed at the
-first apply after the veth goes.
+restart, so read them as deltas. Before Linux 6.17 or nft 1.1.6, each
+workload veth has its own `table netdev wlnv<hex>` and `egress_drops`,
+removed at the first apply after the veth goes.
 
 | counter | counts | normally |
 |---|---|---|

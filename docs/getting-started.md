@@ -8,32 +8,36 @@ network of two machines.
 The lab is three throwaway machines made of network namespaces. It
 needs no root and does not touch your real network.
 
-Requirements: Go, iproute2, util-linux (`unshare`, `nsenter`, `setpriv`),
-wireguard-tools, nftables and tcpdump; unprivileged user namespaces; and a
-subordinate uid and gid range for your user in `/etc/subuid` and
-`/etc/subgid` (most distributions create one for every user).
+Requirements: Linux 5.16 or later; Go, iproute2, util-linux 2.38 or
+later (`unshare`, `nsenter`, `setpriv`), uidmap (`newuidmap`), procps
+(`sysctl`), `ping`, wireguard-tools, nftables and tcpdump; unprivileged
+user namespaces (on Ubuntu,
+`kernel.apparmor_restrict_unprivileged_userns=0`); and a subordinate uid
+and gid range for your user in `/etc/subuid` and `/etc/subgid` (most
+distributions create one for every user).
 
 ```
-lab/lab.sh doctor        # checks the tools and kernel features
-lab/e2e.sh wireguard     # builds wlnet, applies the lab's network, checks it
+go build -o bin/lab ./e2e/cmd/lab                  # the lab's command
+bin/lab doctor                                     # checks the tools and kernel features
+go test -tags e2e -run 'TestE2E/wireguard/' ./e2e/  # applies the lab's network, checks it
 ```
 
-`e2e.sh` compiles `testdata/lab/decl.yml` (workloads of every kind and
-a few flows), applies it in the lab and checks reachability, forged
+`TestE2E` compiles `testdata/lab/decl.yml` (workloads of every kind and
+a few flows), applies it in a lab and checks reachability, forged
 sources, declared and undeclared connections, and repairs.
 
-To look around afterwards, keep the lab up:
+To look around, bring up a lab with the network applied:
 
 ```
-KEEP=1 lab/e2e.sh wireguard     # prints where the compiled files are
-lab/lab.sh shell n1             # a shell on machine n1
+bin/lab overlay wireguard       # the lab's network applied; prints where the compiled files are
+bin/lab shell n1                # a shell on machine n1
   nft list table inet wlnet     # the identity filter and the policy
   nft list table netdev wlnet   # the owner check where packet sockets pass
   ip -6 route show proto 47     # the overlay's routes
   wg show                       # the WireGuard peers
-lab/lab.sh shell n2
-  ip netns                      # the workloads' namespaces
-lab/lab.sh down
+bin/lab shell n2
+  ip netns                      # the nodes' and their workloads' namespaces (one /run/netns)
+bin/lab down                    # also removes the compiled files
 ```
 
 ## 2. A first real network

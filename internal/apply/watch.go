@@ -653,7 +653,7 @@ func (a *Applier) namespacesChanged() bool {
 	}
 	why := a.Incomplete()
 	waiting := strings.Split(strings.TrimPrefix(why, waitingFor), ", ")
-	if _, old := a.kernelBefore(6, 17); old {
+	if !a.devicePatterns() {
 		hooked, links := a.VethEgressHooks(), a.links()
 		for _, n := range p.Namespaces {
 			if links[n.Link] && !hooked[n.Link] {
