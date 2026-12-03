@@ -63,7 +63,7 @@ systemctl start wlnet                                   # runs wlnet apply up
 
 Now `site` and `backup` can reach `db` on port 5432, and nothing else
 can. The Podman container joins with
-`--network ns:/run/wlnet/netns/wln-node1.site`, the database with
+`--network ns:$XDG_RUNTIME_DIR/wlnet/wln-node1.site`, the database with
 `--network container:db-holder`, and the service with
 `NetworkNamespacePath=/run/netns/wln-node2.backup`.
 

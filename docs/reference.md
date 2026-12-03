@@ -173,7 +173,7 @@ attention ([operations](operations.md)).
 |---|---|
 | `-d` | the compiled files (default `/etc/wlnet`) |
 | `-state` | apply's state and lock (default `/run/wlnet`) |
-| `-run-user` | where rootless Podman's pause PID is (default `/run/user`) |
+| `-run-user` | users' runtime directories: rootless Podman's pause PID, and where rootless namespaces are joined (default `/run/user`) |
 | `-node` | `down`: the node, if the plan is unreadable |
 | `-retry` | `up`: exit 0 on a partial failure, left for `watch` to retry |
 
@@ -187,7 +187,7 @@ attention ([operations](operations.md)).
 | `wlnwg` | WireGuard interface |
 | `wlnv<8 hex digits>` | host veth end, from the interface ID |
 | `/run/netns/wln-<node>.<workload>` | a netns workload's namespace |
-| `/run/wlnet/netns/wln-<node>.<workload>` | a rootless one's, for its user's containers |
+| `/run/user/<uid>/wlnet/wln-<node>.<workload>` | a rootless one's, for its user's containers and pasta: a bind of `/run/wlnet/join/<uid>` |
 | `table inet wlnet` | host firewall; counters `spoof_drops`, `rpf_drops`, `outside_drops`, `entry_drops`, `policy_denied` |
 | `table netdev wlnet` | owner check at egress on the transport and `wlnv*`; counter `egress_drops` |
 | `table netdev wlnv<hex>` | before Linux 6.17 or nft 1.1.6, the same on one veth; counter `egress_drops` |
