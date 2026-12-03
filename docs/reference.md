@@ -190,7 +190,7 @@ attention ([operations](operations.md)).
 | `/run/wlnet/netns/wln-<node>.<workload>` | a rootless one's, for its user's containers |
 | `table inet wlnet` | host firewall; counters `spoof_drops`, `rpf_drops`, `outside_drops`, `entry_drops`, `policy_denied` |
 | `table netdev wlnet` | owner check at egress on the transport and `wlnv*`; counter `egress_drops` |
-| `table netdev wlnv<hex>` | before Linux 6.17, the same on one veth; counter `egress_drops` |
+| `table netdev wlnv<hex>` | before Linux 6.17 or nft 1.1.6, the same on one veth; counter `egress_drops` |
 | `table inet wlnet_ns` | in each namespace; counter `foreign_drops` |
 | route protocol 47, `wlnet` | its routes and rules (`/etc/iproute2/rt_protos.d/wlnet.conf`) |
 | table and rule pref 4700+*n* | a `process` workload's routing (*n*: its position on the node) |
