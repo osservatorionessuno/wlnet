@@ -42,7 +42,10 @@ func setup(t *testing.T, node string) (*apply.Applier, *fake) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	write := func(path, data string) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			t.Fatal(err)
@@ -63,7 +66,7 @@ func setup(t *testing.T, node string) (*apply.Applier, *fake) {
 		{"rule": {"family": "inet", "table": "wlnet", "chain": "entry", "expr": [{"drop": null}]}}]}`},
 		fail: []string{"systemctl is-active --quiet systemd-networkd"}}
 	a := &apply.Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
-		NetnsDir: filepath.Join(root, "run/netns"), Proc: filepath.Join(root, "proc"),
+		NetnsDir: filepath.Join(root, "run/netns"), Proc: filepath.Join(root, "proc"), RunUser: filepath.Join(root, "run/user"),
 		HostsFile: filepath.Join(root, "etc/hosts"), Run: run}
 	// The names are installed as apply writes them.
 	write(a.HostsFile, "127.0.0.1\tlocalhost\n"+namesBlock(p))
@@ -265,28 +268,43 @@ func TestApplied(t *testing.T) {
 }
 
 func TestPublished(t *testing.T) {
-	// pod is rootless (its user's uid is a fact), so its namespace must be
-	// at its JoinPath, on a shared mount.
+	// pod is rootless: published in staging, bound at its JoinPath, on shared mounts.
 	a, _ := setup(t, "n2")
-	a.JoinDir = filepath.Join(a.StateDir, "../join")
-	name := "wln-n2.pod"
-	for _, f := range []string{filepath.Join(a.NetnsDir, name), filepath.Join(a.Proc, "self/mountinfo")} {
-		if err := os.MkdirAll(filepath.Dir(f), 0o755); err != nil {
-			t.Fatal(err)
+	p, err := a.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pod plan.Namespace
+	for _, n := range p.Namespaces {
+		if n.Workload == "pod" {
+			pod = n
 		}
-		if err := os.WriteFile(f, nil, 0o644); err != nil {
+	}
+	name, join := pod.Name, filepath.Dir(a.JoinPath(pod))
+	runtime, staging := filepath.Dir(join), a.StagingDir(pod.OwnerUID)
+	for _, d := range []string{runtime, staging, a.NetnsDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	mountinfo := func(run string) {
+	if err := os.WriteFile(filepath.Join(a.NetnsDir, name), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mountinfo := func(rootProp, runProp, boundAt string) {
 		t.Helper()
-		info := "22 1 0:21 / / rw shared:1 - ext4 /dev/vda1 rw\n" +
-			"25 22 0:24 / " + filepath.Dir(a.JoinDir) + " rw,nosuid " + run + " - tmpfs tmpfs rw\n"
+		info := "22 1 0:21 / / rw " + rootProp + " - ext4 /dev/vda1 rw\n" +
+			"25 22 0:24 / " + runtime + " rw,nosuid " + runProp + " - tmpfs tmpfs rw\n"
+		if boundAt != "" {
+			info += "30 25 0:21 " + staging + " " + boundAt + " rw shared:1 - ext4 /dev/vda1 rw\n"
+		}
+		if err := os.MkdirAll(filepath.Join(a.Proc, "self"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(a.Proc, "self/mountinfo"), []byte(info), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	mountinfo("shared:5")
+	mountinfo("shared:1", "shared:5", "")
 	// With no Podman user namespace and nothing in it, the workload waits
 	// and apply would not publish it, so check says only that.
 	if out := findings(t, a); strings.Contains(out, "is not at") {
@@ -299,20 +317,33 @@ func TestPublished(t *testing.T) {
 	if err := os.Link(filepath.Join(a.NetnsDir, name), filepath.Join(a.Proc, "777/ns/net")); err != nil {
 		t.Fatal(err)
 	}
-	has(t, findings(t, a), "WARN  pod: its namespace is not at "+a.JoinPath(name))
-	// Published, as the same file a bind mount would give.
-	if err := os.MkdirAll(a.JoinDir, 0o755); err != nil {
+	has(t, findings(t, a), "WARN  pod: its namespace is not at "+a.JoinPath(pod))
+	// Published.
+	if err := os.Link(filepath.Join(a.NetnsDir, name), filepath.Join(staging, name)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Link(filepath.Join(a.NetnsDir, name), a.JoinPath(name)); err != nil {
-		t.Fatal(err)
-	}
+	mountinfo("shared:1", "shared:5", join)
 	out := findings(t, a)
-	if strings.Contains(out, "is not at") || strings.Contains(out, "is not shared") {
-		t.Errorf("published on a shared mount, yet:\n%s", out)
+	if strings.Contains(out, "is not at") || strings.Contains(out, "is not shared") || strings.Contains(out, "bound at") {
+		t.Errorf("published on shared mounts, yet:\n%s", out)
 	}
-	mountinfo("master:3")
-	has(t, findings(t, a), "WARN  mount "+filepath.Dir(a.JoinDir)+" is not shared")
+	// The user moved the bind.
+	mountinfo("shared:1", "shared:5", runtime+"/moved")
+	has(t, findings(t, a), `WARN  pod: user dev: its namespaces are bound at "`+runtime+`/moved"`)
+	// A file where the bind goes.
+	mountinfo("shared:1", "shared:5", "")
+	if err := os.WriteFile(join, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	has(t, findings(t, a), "WARN  pod: user dev: something else is at "+join)
+	if err := os.Remove(join); err != nil {
+		t.Fatal(err)
+	}
+	// Either mount not shared.
+	mountinfo("shared:1", "master:3", join)
+	has(t, findings(t, a), "WARN  mount "+runtime+" is not shared")
+	mountinfo("master:1", "shared:5", join)
+	has(t, findings(t, a), "WARN  mount / is not shared")
 }
 
 func TestNames(t *testing.T) {

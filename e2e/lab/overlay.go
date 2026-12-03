@@ -115,7 +115,7 @@ func (l *Lab) UpOverlay(mode, dir, bin, kernel string, docker bool) (*Overlay, e
 		return nil, err
 	}
 	steps := []func() error{func() error { return l.writable(o.Dir) },
-		func() error { return l.addUsers(o.uids) },
+		func() error { return l.addUsers(o.uids) }, o.runUser,
 		o.writeDecl, o.addresses, o.byoLink, o.facts, o.compile,
 		o.holderUp, o.PauseUp, o.apply, o.providerRoutes}
 	for _, step := range steps {
@@ -162,7 +162,7 @@ func (o *Overlay) WlnetIn(tag, node string, args ...string) *exec.Cmd {
 	argv := []string{o.wlnet(), args[0],
 		"-d", filepath.Join(o.outIn(tag, node), "etc/wlnet"),
 		"-state", filepath.Join(o.Dir, "state", node),
-		"-run-user", filepath.Join(o.Dir, "run-user")}
+		"-run-user", "/run/user"}
 	return o.Cmd(node, append(argv, args[1:]...)...)
 }
 
@@ -471,7 +471,17 @@ func (o *Overlay) HolderNetns() (string, error) {
 
 func (o *Overlay) podUID() string { return strconv.Itoa(o.WorkloadUID("pod")) }
 
-// PausePidfile is Podman's pause pid file for the pod workload's user.
+// runUser binds Dir/run-user at /run/user: users can't traverse Dir.
+func (o *Overlay) runUser() error {
+	dir := filepath.Join(o.Dir, "run-user")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	_, err := o.Run("router", "sh", "-ec", `mkdir -p /run/user && mount --bind "$1" /run/user`, "sh", dir)
+	return err
+}
+
+// PausePidfile is the pod user's pause pid file, as the host sees it.
 func (o *Overlay) PausePidfile() string {
 	return filepath.Join(o.Dir, "run-user", o.podUID(), "libpod/tmp/pause.pid")
 }

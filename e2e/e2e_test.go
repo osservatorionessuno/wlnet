@@ -607,7 +607,7 @@ func (l *Lab) pod(t *testing.T) {
 	}
 	serves := func(t *testing.T) bool {
 		c := l.Start(t, "n2", func(string) {}, "setpriv", "--reuid", uid, "--regid", uid, "--clear-groups",
-			"nsenter", "-t", pause(), "-U", "--preserve-credentials", "--net=/run/wlnet/netns/"+ns,
+			"nsenter", "-t", pause(), "-U", "--preserve-credentials", "--net=/run/user/"+uid+"/wlnet/"+ns,
 			l.Probe(), "listen", "tcp", a["pod"], "8080")
 		defer func() { _ = c.Process.Kill() }()
 		l.waitPort(t, "n2/pod", "tcp", 8080)
@@ -622,6 +622,29 @@ func (l *Lab) pod(t *testing.T) {
 	t.Run("pod", func(t *testing.T) {
 		if !owned(t) || !serves(t) {
 			t.Error("not in its user's Podman user namespace, or not serving")
+		}
+	})
+	// A removed bind comes back; while one is elsewhere (moved), none is added.
+	t.Run("pod-rebound", func(t *testing.T) {
+		at, moved := "/run/user/"+uid+"/wlnet", "/run/user/"+uid+"/moved"
+		staging := filepath.Join(l.Dir, "state", "n2", "join", uid)
+		l.Run(t, "n2", "umount", "-l", at)
+		applied(t)
+		if !serves(t) {
+			t.Fatal("not back at its path once the bind went")
+		}
+		l.Run(t, "n2", "mkdir", moved)
+		l.Run(t, "n2", "mount", "--bind", staging, moved)
+		l.Run(t, "n2", "umount", "-l", at)
+		out := applied(t)
+		if !strings.Contains(out, "bound at "+strconv.Quote(moved)) || l.ok("n2", "mountpoint", "-q", at) {
+			t.Errorf("bound again beside the moved bind:\n%s", out)
+		}
+		l.Run(t, "n2", "umount", "-l", moved)
+		l.Run(t, "n2", "rmdir", moved)
+		applied(t)
+		if !serves(t) {
+			t.Error("not back at its path once the moved bind went")
 		}
 	})
 	t.Run("pod-pause-recreated", func(t *testing.T) {

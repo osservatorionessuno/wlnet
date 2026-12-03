@@ -436,6 +436,7 @@ awk 'BEGIN { want["/proc/sys"] = "ro"; want["/proc/sys/net"] = "rw"; want["/proc
 	{ o[$5] = $6 }
 	END { for (m in want) { split(o[m], f, ","); if (f[1] != want[m]) { print m " not " want[m]; exit 1 } } }' /proc/self/mountinfo
 mount -t tmpfs tmpfs /run
+mount --make-rshared /
 echo "$WLNET_GOLAB_MARK" >/run/.wlnet-golab
 mkdir /run/netns /run/wlnet /run/tmp
 chmod 1777 /run/tmp

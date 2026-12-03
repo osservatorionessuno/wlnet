@@ -100,7 +100,7 @@ func usage() {
 func applier(fs *flag.FlagSet) func() *apply.Applier {
 	dir := fs.String("d", apply.DefaultDir, "the compiled files: plan.json and the rendered ruleset, config and batches")
 	state := fs.String("state", apply.DefaultStateDir, "apply's state and lock")
-	runUser := fs.String("run-user", "/run/user", "users' runtime directories, where rootless Podman keeps its pause PID")
+	runUser := fs.String("run-user", "/run/user", "users' runtime directories: rootless Podman's pause PID, and where rootless namespaces are joined")
 	return func() *apply.Applier {
 		a := apply.New(*dir)
 		a.StateDir, a.RunUser = *state, *runUser

@@ -674,7 +674,7 @@ func (a *Applier) namespacesChanged() bool {
 			return true
 		}
 		id := NamespaceID(filepath.Join(a.NetnsDir, n.Name))
-		if s.Publishes(n) && NamespaceID(a.JoinPath(n.Name)) != id {
+		if s.Publishes(n) && !a.Published(n, id) {
 			return true
 		}
 	}
