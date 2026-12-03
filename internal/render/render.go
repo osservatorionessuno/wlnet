@@ -271,8 +271,8 @@ table inet wlnet {
 	return &b
 }
 
-// Before Linux 6.17 apply drops VethPattern and loads VethEgressFile for
-// each veth, VethName replaced.
+// Without device patterns (before Linux 6.17 or nft 1.1.6) apply drops
+// VethPattern and loads VethEgressFile for each veth, VethName replaced.
 const (
 	VethPattern    = `, "` + plan.WorkloadLinkPattern + `"`
 	VethEgressFile = "egress-veth.nft"
