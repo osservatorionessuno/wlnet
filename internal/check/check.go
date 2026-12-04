@@ -233,11 +233,20 @@ var (
 	SystemdDir = "/run/systemd/system"
 )
 
-// joinShared checks that JoinDir is on a shared mount. Rootless
-// namespaces are published there for Podman pause processes started
-// earlier, which only mount propagation reaches; systemd makes /run shared.
+// joinShared: only propagation reaches older pause processes.
 func (c *checker) joinShared() {
-	if !slices.ContainsFunc(c.p.Namespaces, func(n plan.Namespace) bool { return n.OwnerUID != 0 }) {
+	var dirs []string
+	for _, n := range c.p.Namespaces {
+		if n.OwnerUID == 0 {
+			continue
+		}
+		for _, d := range []string{c.a.StagingDir(n.OwnerUID), filepath.Dir(filepath.Dir(c.a.JoinPath(n)))} {
+			if !slices.Contains(dirs, d) && (d == c.a.StagingDir(n.OwnerUID) || apply.Exists(d)) {
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	if len(dirs) == 0 {
 		return
 	}
 	b, err := os.ReadFile(filepath.Join(c.a.Proc, "self/mountinfo"))
@@ -245,25 +254,27 @@ func (c *checker) joinShared() {
 		c.warn("mounts: %v", err)
 		return
 	}
-	// JoinDir's mount is the longest mount point it is under.
-	at, shared := "", false
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		sep := slices.Index(f, "-") // ends mountinfo's optional fields, which start at the 7th
-		if sep < 6 {
-			continue
+	for _, dir := range dirs {
+		// dir's mount is the longest mount point it is under.
+		at, shared := "", false
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			sep := slices.Index(f, "-") // ends mountinfo's optional fields, which start at the 7th
+			if sep < 6 {
+				continue
+			}
+			mp := f[4]
+			if (dir == mp || strings.HasPrefix(dir, strings.TrimSuffix(mp, "/")+"/")) && len(mp) >= len(at) {
+				at = mp
+				shared = slices.ContainsFunc(f[6:sep], func(o string) bool { return strings.HasPrefix(o, "shared:") })
+			}
 		}
-		mp := f[4]
-		if (c.a.JoinDir == mp || strings.HasPrefix(c.a.JoinDir, strings.TrimSuffix(mp, "/")+"/")) && len(mp) >= len(at) {
-			at = mp
-			shared = slices.ContainsFunc(f[6:sep], func(o string) bool { return strings.HasPrefix(o, "shared:") })
+		if shared {
+			c.ok("mount %s is shared: rootless namespaces reach their users' containers through %s", at, dir)
+		} else {
+			c.warn("mount %s is not shared: namespaces published through %s do not reach rootless containers "+
+				"whose Podman started earlier (on systemd hosts it is shared)", at, dir)
 		}
-	}
-	if shared {
-		c.ok("mount %s is shared: rootless containers join their namespaces under %s", at, c.a.JoinDir)
-	} else {
-		c.warn("mount %s is not shared: rootless containers whose Podman started before wlnet published their "+
-			"namespaces under %s cannot join them (on systemd hosts it is shared)", at, c.a.JoinDir)
 	}
 }
 
@@ -347,10 +358,14 @@ func (c *checker) planned(n plan.Namespace) {
 	case n.OwnerUID != 0:
 		c.ok("%s: in user %s's Podman user namespace", n.Workload, n.Owner)
 	}
-	if id := apply.NamespaceID(filepath.Join(c.a.NetnsDir, n.Name)); s.Publishes(n) && id != (apply.NSID{}) &&
-		apply.NamespaceID(c.a.JoinPath(n.Name)) != id {
-		c.warn("%s: its namespace is not at %s, where user %s's containers join it: run wlnet apply up",
-			n.Workload, c.a.JoinPath(n.Name), n.Owner)
+	if id := apply.NamespaceID(filepath.Join(c.a.NetnsDir, n.Name)); s.Publishes(n) && id != (apply.NSID{}) {
+		switch e, where := c.a.Exposure(n.OwnerUID); {
+		case e == apply.Moved || e == apply.Blocked:
+			c.warn("%s: user %s: %s", n.Workload, n.Owner, apply.ExposureNote(e, where, filepath.Dir(c.a.JoinPath(n))))
+		case !c.a.Published(n, id):
+			c.warn("%s: its namespace is not at %s, where user %s's containers join it: run wlnet apply up",
+				n.Workload, c.a.JoinPath(n), n.Owner)
+		}
 	}
 	// On systemd hosts, logging out without lingering removes
 	// /run/user/<uid>, which apply finds the user namespace by.

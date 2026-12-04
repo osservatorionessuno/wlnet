@@ -70,7 +70,7 @@ seed() {
   mkdir -p "$d/seed"
   local pkgs extra=""
   case "$distro" in
-    debian) pkgs="nftables wireguard-tools iproute2 python3 docker.io netcat-openbsd tcpdump"
+    debian) pkgs="nftables wireguard-tools iproute2 python3 docker.io podman passt uidmap netcat-openbsd tcpdump"
             extra='  - systemctl enable --now nftables docker' ;;
     ubuntu) pkgs="nftables wireguard-tools iproute2 python3 ufw netcat-openbsd tcpdump"
             extra=$'  - ufw allow 22/tcp\n  - ufw --force enable' ;;

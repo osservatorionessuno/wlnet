@@ -79,12 +79,12 @@ type Applier struct {
 	Dir       string // plan.json and the rendered files (/etc/wlnet)
 	StateDir  string // what apply remembers between runs (/run/wlnet)
 	NetnsDir  string // named network namespaces (/run/netns)
-	JoinDir   string // rootless workloads' namespaces for their users' containers (/run/wlnet/netns)
 	HostsFile string // the host's hosts file (/etc/hosts)
 	Proc      string // /proc
-	RunUser   string // users' runtime directories (/run/user), for rootless Podman's pause PID
+	RunUser   string // users' runtime directories (/run/user): rootless Podman's pause PID, and JoinPath
 	Run       Runner
-	Log       io.Writer // notices, such as workloads left unwired
+	Log       io.Writer    // notices, such as workloads left unwired
+	told      map[int]bool // users told this apply why their namespaces are not bound
 }
 
 // DefaultDir holds the compiled files and DefaultStateDir apply's state.
@@ -92,7 +92,7 @@ const DefaultDir, DefaultStateDir = "/etc/wlnet", "/run/wlnet"
 
 // New returns an Applier for the host's standard paths.
 func New(dir string) *Applier {
-	return &Applier{Dir: dir, StateDir: DefaultStateDir, NetnsDir: "/run/netns", JoinDir: "/run/wlnet/netns", HostsFile: "/etc/hosts", Proc: "/proc",
+	return &Applier{Dir: dir, StateDir: DefaultStateDir, NetnsDir: "/run/netns", HostsFile: "/etc/hosts", Proc: "/proc",
 		RunUser: "/run/user", Run: Exec{}, Log: os.Stderr}
 }
 
@@ -175,6 +175,7 @@ func (e *Retried) Unwrap() error { return e.Err }
 // apply runs up and records its outcome under one hold of the lock, so no
 // other apply's outcome can come between them.
 func (a *Applier) apply(p *plan.Plan, onlyIfUp bool) error {
+	a.told = map[int]bool{}
 	unlock, err := a.lock()
 	if err != nil {
 		return err
@@ -1258,9 +1259,9 @@ func (a *Applier) settle(n plan.Namespace, s Standing) (ok, waits bool, failed, 
 		}
 	}
 	if s.Publishes(n) {
-		if err := a.publish(n.Name); err != nil {
+		if err := a.publish(n); err != nil {
 			failed = errors.Join(failed, fmt.Errorf("%s: not at %s for its user's containers: %w",
-				n.Workload, a.JoinPath(n.Name), err))
+				n.Workload, a.JoinPath(n), err))
 		}
 	}
 	return true, s.Waits, failed, nil
@@ -1272,7 +1273,7 @@ func (a *Applier) settle(n plan.Namespace, s Standing) (ok, waits bool, failed, 
 // a reused pause PID cannot swap the namespace.
 func (a *Applier) Owned(n plan.Namespace) (userns *os.File, current bool, why string) {
 	none := fmt.Sprintf("user %s has no Podman user namespace yet", n.Owner)
-	b, err := os.ReadFile(filepath.Join(a.RunUser, strconv.Itoa(n.OwnerUID), "libpod/tmp/pause.pid"))
+	b, err := readUserFile(filepath.Join(a.runtimeDir(n.OwnerUID), "libpod/tmp/pause.pid"))
 	if err != nil {
 		return nil, false, none + " (no pause process)"
 	}
@@ -1606,84 +1607,6 @@ func (a *Applier) unwire(name string) {
 	a.unplug(name)
 	_ = a.unpublish(name)
 	_ = a.ip("netns", "del", name)
-}
-
-// JoinPath returns where a rootless workload's containers join its
-// namespace.
-func (a *Applier) JoinPath(name string) string { return filepath.Join(a.JoinDir, name) }
-
-// publish bind-mounts a rootless workload's namespace at its JoinPath. The
-// path under /run/netns does not work: ip netns makes /run/netns a mount of
-// its own on first use, and a pause process whose mount namespace was
-// copied before that sees only empty files there. Mounts under JoinDir
-// propagate to every such copy.
-func (a *Applier) publish(name string) error {
-	src, dst := filepath.Join(a.NetnsDir, name), a.JoinPath(name)
-	if id := NamespaceID(src); id != (NSID{}) && NamespaceID(dst) == id {
-		return nil
-	}
-	// A plain file left by a lost mount is mounted over in place: removing it
-	// would end the user's pasta, which quits when its path goes.
-	created := false
-	if fi, err := os.Lstat(dst); err != nil || !fi.Mode().IsRegular() || isNamespace(dst) {
-		if err := a.unpublish(name); err != nil {
-			return err
-		}
-		if err := os.MkdirAll(a.JoinDir, 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(dst, nil, 0); err != nil {
-			return err
-		}
-		created = true
-	}
-	if _, err := a.Run.Run("mount", "--bind", src, dst); err != nil {
-		if created {
-			_ = os.Remove(dst)
-		}
-		return err
-	}
-	return nil
-}
-
-// isNamespace reports whether path is on nsfs.
-var isNamespace = func(path string) bool {
-	var s syscall.Statfs_t
-	return syscall.Statfs(path, &s) == nil && s.Type == 0x6e736673 // NSFS_MAGIC
-}
-
-// unpublish removes a namespace's JoinPath: every mount on it, then the
-// file. Only removing the file drops the mount's copies in pause processes'
-// mount namespaces. Mounts are detached lazily, as ip netns del does,
-// because a plain umount fails while anything (pasta, any user) holds the
-// path open.
-func (a *Applier) unpublish(name string) error {
-	dst := a.JoinPath(name)
-	if !Exists(dst) {
-		return nil
-	}
-	for range 8 { // umount fails once no stacked mount is left
-		if _, err := a.Run.Run("umount", "-l", dst); err != nil {
-			break
-		}
-	}
-	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("cannot remove %s: %w", dst, err)
-	}
-	return nil
-}
-
-// sweep unpublishes node's namespaces whose name is gone, since each would
-// keep an unwired namespace alive for its user's containers to join.
-func (a *Applier) sweep(node string) (errs []error) {
-	entries, _ := os.ReadDir(a.JoinDir)
-	for _, e := range entries {
-		name := e.Name()
-		if strings.HasPrefix(name, plan.NamespacePrefix+node+".") && !Exists(filepath.Join(a.NetnsDir, name)) {
-			errs = append(errs, a.unpublish(name))
-		}
-	}
-	return errs
 }
 
 func (a *Applier) drop(n plan.Namespace) error {

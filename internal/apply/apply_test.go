@@ -242,7 +242,7 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	if err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
+	root := realTemp(t)
 	for path, file := range files {
 		dst := filepath.Join(root, path)
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -263,8 +263,28 @@ func setup(t *testing.T, node string, mut func(*decl.Declarations)) (*Applier, *
 	}}
 	var log bytes.Buffer
 	a := &Applier{Dir: filepath.Join(root, "etc/wlnet"), StateDir: filepath.Join(root, "run/wlnet"),
-		NetnsDir: filepath.Join(root, "run/netns"), JoinDir: filepath.Join(root, "join"), HostsFile: filepath.Join(root, "etc/hosts"), Proc: proc, RunUser: filepath.Join(root, "run/user"), Run: run, Log: &log}
+		NetnsDir: filepath.Join(root, "run/netns"), HostsFile: filepath.Join(root, "etc/hosts"), Proc: proc, RunUser: filepath.Join(root, "run/user"), Run: run, Log: &log}
 	run.netns, run.proc = a.NetnsDir, proc
+	// The bind needs root: a symlink and a mount table line stand in.
+	expose := exposeJoinDir
+	t.Cleanup(func() { exposeJoinDir = expose })
+	exposeJoinDir = func(staging, dir string) error {
+		fd, err := openNoFollow(filepath.Dir(dir)) // as the real one
+		if err != nil {
+			return err
+		}
+		closeFD(fd)
+		if err := os.Symlink(staging, dir); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		info := filepath.Join(proc, "self/mountinfo")
+		b, _ := os.ReadFile(info)
+		if len(b) == 0 {
+			b = []byte("1 0 0:1 / / rw - ext4 /dev/vda1 rw\n")
+		}
+		b = fmt.Appendf(b, "%d 1 0:1 %s %s rw shared:1 - ext4 /dev/vda1 rw\n", 100+strings.Count(string(b), "\n"), staging, dir)
+		return os.WriteFile(info, b, 0o644)
+	}
 	if err := os.MkdirAll(a.NetnsDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +442,7 @@ func TestCreatedNamespace(t *testing.T) {
 	if err := os.Remove(filepath.Join(a.NetnsDir, "wln-n2.api")); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, filepath.Join(a.JoinPath("wln-n2.api"), "busy"), "")
+	writeFile(t, filepath.Join(a.StagingDir(1000), "wln-n2.api", "busy"), "")
 	run.calls = nil
 	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "cannot remove") {
 		t.Errorf("want the leftover path's failure, got %v", err)
@@ -504,7 +524,7 @@ func TestOwnedNamespace(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFile(t, filepath.Join(a.Dir, "plan.json"), string(b))
-	podNS := filepath.Join(a.NetnsDir, pod.Name)
+	podNS, staged := filepath.Join(a.NetnsDir, pod.Name), filepath.Join(a.StagingDir(uid), pod.Name)
 	owners := map[string]NSID{} // network namespace -> its user namespace
 	ownerUID := uid             // the owner of every user namespace
 	held := 0
@@ -579,12 +599,12 @@ func TestOwnedNamespace(t *testing.T) {
 	// Published where the user's containers join it, outside /run/netns.
 	published := func() {
 		t.Helper()
-		if id := NamespaceID(podNS); id == (NSID{}) || NamespaceID(a.JoinPath(pod.Name)) != id {
-			t.Errorf("%s is not pod's namespace", a.JoinPath(pod.Name))
+		if id := NamespaceID(podNS); id == (NSID{}) || NamespaceID(a.JoinPath(pod)) != id {
+			t.Errorf("%s is not pod's namespace", a.JoinPath(pod))
 		}
 	}
 	published()
-	run.has(t, "mount --bind "+podNS+" "+a.JoinPath(pod.Name))
+	run.has(t, "mount --bind "+podNS+" "+staged)
 
 	// A namespace already in that user namespace is kept as is.
 	owners[podNS] = userns
@@ -623,6 +643,17 @@ func TestOwnedNamespace(t *testing.T) {
 	if !strings.Contains(log.String(), "kept as it is: process 777 is in it") {
 		t.Errorf("notice: %q", log.String())
 	}
+	// Logged out without lingering: nothing to bind onto, and no failure.
+	if err := os.RemoveAll(filepath.Join(a.RunUser, fmt.Sprint(uid))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(a.Proc, "self/mountinfo")); err != nil { // the bind went with it
+		t.Fatal(err)
+	}
+	up()
+	if a.Failed() != "" || a.namespacesChanged() {
+		t.Errorf("logged out: failed %q, or the watcher would re-apply", a.Failed())
+	}
 	pausePID("4343")
 	up()
 	run.lacks(t, "ip netns del "+pod.Name, "ip netns attach")
@@ -642,8 +673,8 @@ func TestOwnedNamespace(t *testing.T) {
 		t.Error("the watcher misses a stale namespace now empty")
 	}
 	up()
-	run.ordered(t, "umount -l "+a.JoinPath(pod.Name), "ip netns del "+pod.Name, "ip netns attach "+pod.Name+" 5002",
-		"mount --bind "+podNS+" "+a.JoinPath(pod.Name), "ip link add "+pod.Link)
+	run.ordered(t, "umount -l "+staged, "ip netns del "+pod.Name, "ip netns attach "+pod.Name+" 5002",
+		"mount --bind "+podNS+" "+staged, "ip link add "+pod.Link)
 	if a.Incomplete() != "" {
 		t.Errorf("incomplete %q after re-creating pod", a.Incomplete())
 	}
@@ -651,29 +682,29 @@ func TestOwnedNamespace(t *testing.T) {
 
 	// When its mount is gone but the file remains, the watcher notices and
 	// mounts over it in place, keeping the file, which pasta watches.
-	if _, err := run.Run("umount", "-l", a.JoinPath(pod.Name)); err != nil {
+	if _, err := run.Run("umount", "-l", staged); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(a.JoinPath(pod.Name)); err != nil {
+	if err := os.Remove(staged); err != nil {
 		t.Fatal(err)
 	}
-	writeFile(t, a.JoinPath(pod.Name), "")
+	writeFile(t, staged, "")
 	if !a.namespacesChanged() {
 		t.Error("the watcher misses pod's mount gone")
 	}
 	up()
 	run.lacks(t, "umount")
-	run.has(t, "mount --bind "+podNS+" "+a.JoinPath(pod.Name))
+	run.has(t, "mount --bind "+podNS+" "+staged)
 	published()
 
 	// Anything else at the path, such as a directory, is replaced.
-	if _, err := run.Run("umount", "-l", a.JoinPath(pod.Name)); err != nil {
+	if _, err := run.Run("umount", "-l", staged); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(a.JoinPath(pod.Name)); err != nil {
+	if err := os.Remove(staged); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Mkdir(a.JoinPath(pod.Name), 0o755); err != nil {
+	if err := os.Mkdir(staged, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	up()
@@ -681,10 +712,10 @@ func TestOwnedNamespace(t *testing.T) {
 
 	// The watcher notices a namespace unpublished (unmounted, removed).
 	run.calls = nil
-	if _, err := run.Run("umount", "-l", a.JoinPath(pod.Name)); err != nil {
+	if _, err := run.Run("umount", "-l", staged); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(a.JoinPath(pod.Name)); err != nil {
+	if err := os.Remove(staged); err != nil {
 		t.Fatal(err)
 	}
 	if !a.namespacesChanged() {
@@ -695,10 +726,10 @@ func TestOwnedNamespace(t *testing.T) {
 	// The rest is applied, and no empty file is left where the namespace
 	// should be.
 	run.fail = []string{"mount --bind"}
-	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "pod: not at "+a.JoinPath(pod.Name)) {
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "pod: not at "+a.JoinPath(pod)) {
 		t.Errorf("want pod's publishing failed, got %v", err)
 	}
-	if Exists(a.JoinPath(pod.Name)) || !strings.Contains(a.Failed(), "pod: not at") {
+	if Exists(a.JoinPath(pod)) || !strings.Contains(a.Failed(), "pod: not at") {
 		t.Errorf("placeholder left, or no failure recorded (%q)", a.Failed())
 	}
 	run.has(t, "ip -force -6 -batch "+a.Dir+"/routes.batch")
@@ -713,12 +744,12 @@ func TestOwnedNamespace(t *testing.T) {
 	}
 	pausePID("4444")
 	run.fail = []string{"umount"}
-	run.mounts = append(run.mounts, a.JoinPath(pod.Name)) // stacked
-	if err := os.Chmod(filepath.Dir(a.JoinPath(pod.Name)), 0o555); err != nil {
+	run.mounts = append(run.mounts, staged) // stacked
+	if err := os.Chmod(a.StagingDir(uid), 0o555); err != nil {
 		t.Fatal(err)
 	}
 	run.calls = nil
-	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "pod: kept as it is: cannot remove "+a.JoinPath(pod.Name)) {
+	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "pod: kept as it is: cannot remove "+staged) {
 		t.Errorf("want pod kept, a failure: %v", err)
 	}
 	run.lacks(t, "ip netns del "+pod.Name, "ip netns attach")
@@ -726,7 +757,7 @@ func TestOwnedNamespace(t *testing.T) {
 	if !strings.Contains(a.Failed(), "cannot remove") {
 		t.Errorf("not recorded as a failure: %q", a.Incomplete())
 	}
-	if err := os.Chmod(filepath.Dir(a.JoinPath(pod.Name)), 0o755); err != nil {
+	if err := os.Chmod(a.StagingDir(uid), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	run.fail = nil
@@ -748,7 +779,7 @@ func TestOwnedNamespace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if Exists(a.JoinPath(pod.Name)) {
+	if Exists(a.JoinPath(pod)) {
 		t.Error("still published once rootful")
 	}
 	if failed == nil || !strings.Contains(failed.Error(), "and process 888 is in it: stop it") {
@@ -770,7 +801,7 @@ func TestOwnedNamespace(t *testing.T) {
 	published()
 
 	// A published path whose name was deleted outside wlnet is swept.
-	orphan := a.JoinPath(plan.NamespacePrefix + "n2.gone")
+	orphan := filepath.Join(a.StagingDir(uid), plan.NamespacePrefix+"n2.gone")
 	writeFile(t, orphan, "")
 	up()
 	if Exists(orphan) {
@@ -785,7 +816,7 @@ func TestOwnedNamespace(t *testing.T) {
 	if err := a.Down(p.Node); err != nil {
 		t.Fatal(err)
 	}
-	if Exists(a.JoinPath(pod.Name)) {
+	if Exists(a.JoinPath(pod)) {
 		t.Error("down left the published path")
 	}
 }

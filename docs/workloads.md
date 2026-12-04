@@ -137,22 +137,32 @@ site: { node: node1, kind: netns, user: deploy, ports: { http: 3000 } }
 `apply up` creates the namespace inside the user namespace rootless
 Podman keeps for that user, held by its pause process
 (`/run/user/<uid>/libpod/tmp/pause.pid`). The user's containers join
-it under `/run/wlnet/netns`:
+it in the user's runtime directory, under `wlnet`:
 
 ```
-podman run -d --name site --network ns:/run/wlnet/netns/wln-node1.site <image>
+podman run -d --name site --network ns:$XDG_RUNTIME_DIR/wlnet/wln-node1.site <image>
 ```
 
 Not `/run/netns`: a pause process older than wlnet's first apply cannot
-see it. It sees `/run/wlnet/netns` as long as `/run` is a shared mount,
-as systemd makes it; `wlnet check` warns otherwise.
+see it. wlnet publishes the namespace in `/run/wlnet/join/<uid>`, which
+only root writes, and binds that directory onto `wlnet` in the user's
+runtime directory. The bind stays until the runtime directory goes, at
+logout without lingering or at reboot. A pause process sees what is
+published later as long as `/run` and the runtime directory are shared
+mounts, as systemd makes them; `wlnet check` warns otherwise. If the
+user moves the bind away, its containers lose the path, and `wlnet
+check` names where it is. wlnet binds again while fewer than two binds
+of the user's namespaces exist, wherever they are; beyond that, once
+one is unmounted or goes with the runtime directory. Anything else at that
+path, a file, a symlink or another mount, keeps the namespaces from
+being bound there until it is removed, and `wlnet check` says so.
 
 With Quadlet, in `~/.config/containers/systemd/site.container`:
 
 ```ini
 [Container]
 Image=<image>
-Network=ns:/run/wlnet/netns/wln-node1.site
+Network=ns:%t/wlnet/wln-node1.site
 
 [Service]
 Restart=on-failure
@@ -185,14 +195,16 @@ Podman's `ns:` mode starts no network of its own. For the internet,
 attach pasta to the namespace as the user:
 
 ```
-pasta --config-net --outbound-if6 <public interface> \
-  --userns /proc/<pause pid>/ns/user --netns /run/wlnet/netns/wln-node1.site
+pasta --config-net --no-map-gw --outbound-if6 <public interface> \
+  --userns /proc/<pause pid>/ns/user --netns $XDG_RUNTIME_DIR/wlnet/wln-node1.site
 ```
 
-`--outbound-if6` binds pasta's host side to the public interface, so
-traffic the container routes through pasta cannot reach the overlay.
-That interface needs a global IPv6 address, or pasta refuses it
-("External interface not usable").
+Without `--no-map-gw`, the gateway pasta gives the namespace leads to
+the host's loopback, and the workload reaches every service listening on
+`127.0.0.1` or `::1`. `--outbound-if6` binds pasta's host side to the
+public interface, so traffic the container routes through pasta cannot
+reach the overlay. That interface needs a global IPv6 address, or pasta
+refuses it ("External interface not usable").
 
 ## process: the host's network
 

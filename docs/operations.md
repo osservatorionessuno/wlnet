@@ -25,7 +25,8 @@ reload reports the failure.
 - the last apply failed or left a workload waiting;
 - a workload's namespace is gone, a rootless user's Podman user
   namespace appeared or changed, or a rootless workload's namespace is
-  missing from `/run/wlnet/netns`.
+  missing from `/run/wlnet/join/<uid>` or, with nothing in the way, not
+  bound at `/run/user/<uid>/wlnet`.
 
 The watcher reads the plan from `/etc/wlnet` each time and keeps no
 state. If it stops, only the repairs stop. Both units log to the

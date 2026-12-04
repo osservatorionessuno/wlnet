@@ -9,16 +9,16 @@
 # vmtest/vm.sh hosts prints), one line per machine:
 #   name ssh-target ssh-port ssh-key underlay-mac underlay4/len underlay6/len
 # The first three machines are used; their names become the node names.
-# The first needs Docker, the third Podman (and pasta).
+# The first needs Docker and Podman, the third Podman (both with pasta).
 #
 #   - deploy with contrib/ansible (needs ansible-core): the binary and
 #     units, wlnet facts, compile per machine, /etc/wlnet placed, the units
 #     enabled, and a second deploy that changes nothing;
 #   - workloads: a namespaced service on every machine (svc-<name>), a
 #     process workload on the second and third (proc-<name>), a Docker holder's
-#     namespace on the first (db-<name>), a rootless Podman user's
-#     (pod-<name>) and a rootful Podman container's (rootful-<name>) on the
-#     third;
+#     namespace on the first (db-<name>), a rootless Podman user's on the
+#     first and third (pod-<name>), a rootful Podman container's
+#     (rootful-<name>) on the third;
 #   - firewalls: wlnet check, every machine reaching every other's overlay
 #     address, declared and undeclared flows, first with each machine's
 #     firewall as installed, then with the allowances docs/adopting.md gives,
@@ -27,8 +27,10 @@
 #   - the watcher putting the table back after a stock nftables restart;
 #   - Docker: the co-tenant check (another container on the holder's
 #     bridge forging a source) with bridge filtering off;
-#   - rootless Podman: Quadlet's Network=ns:, pasta attached (and where its
-#     process lives), podman system migrate and how long the watcher takes;
+#   - rootless Podman, on the first and third: Quadlet's Network=ns: with an
+#     image run as a non-root user, pasta attached (and where its process
+#     lives), and on the third podman system migrate and how long the
+#     watcher takes;
 #   - each machine's network manager reapplying the underlay interface
 #     (systemd-networkd with and without the setting docs/operations.md
 #     gives), and the underlay link going down and up: the overlay's routes
@@ -114,13 +116,16 @@ on "$D" sh -c 'c="{\"ipv6\": true, \"fixed-cidr-v6\": \"fd00:d0c::/64\", \"ip6ta
   && info "$D: Docker with IPv6 filtering; a holder on Docker's bridge, db in its namespace" \
   || fail "$D: Docker setup"
 # A lingering rootless Podman user, its pause process started.
-on "$F" sh -c 'id poduser >/dev/null 2>&1 || useradd -m poduser; loginctl enable-linger poduser;
-  u=$(id -u poduser); for i in $(seq 30); do [ -d /run/user/$u ] && break; sleep 1; done
-  p() { runuser -u poduser -- env XDG_RUNTIME_DIR=/run/user/$u podman "$@"; }
-  { p image exists '"$IMG"' || p pull -q '"$IMG"' >/dev/null; } && p unshare true &&
-  { podman image exists '"$IMG"' || podman pull -q '"$IMG"' >/dev/null; }' \
-  && info "$F: rootless user poduser (lingering), its pause process started; busybox pulled" \
-  || fail "$F: Podman setup"
+ROOTLESS=("$D" "$F")
+for n in "${ROOTLESS[@]}"; do
+  on "$n" sh -c 'id poduser >/dev/null 2>&1 || useradd -m poduser; loginctl enable-linger poduser;
+    u=$(id -u poduser); for i in $(seq 30); do [ -d /run/user/$u ] && break; sleep 1; done
+    p() { runuser -u poduser -- env XDG_RUNTIME_DIR=/run/user/$u podman "$@"; }
+    { p image exists '"$IMG"' || p pull -q '"$IMG"' >/dev/null; } && p unshare true &&
+    { podman image exists '"$IMG"' || podman pull -q '"$IMG"' >/dev/null; }' \
+    && info "$n: rootless user poduser (lingering), its pause process started; busybox pulled" \
+    || fail "$n: Podman setup"
+done
 
 {
   cat <<EOF
@@ -134,11 +139,12 @@ EOF
   for n in "${NODES[@]}"; do echo "  svc-$n: { node: $n, kind: netns, ports: { http: 8080 } }"; done
   for n in "$p" "$F"; do echo "  proc-$n: { node: $n, kind: process, user: procuser, ports: { http: 8081 } }"; done
   echo "  db-${NODES[0]}: { node: ${NODES[0]}, kind: netns, netns_from: \"docker:holder\", ports: { http: 8080 } }"
-  echo "  pod-${NODES[2]}: { node: ${NODES[2]}, kind: netns, user: poduser, ports: { http: 8080 } }"
+  for n in "${ROOTLESS[@]}"; do echo "  pod-$n: { node: $n, kind: netns, user: poduser, ports: { http: 8080 } }"; done
   echo "  rootful-${NODES[2]}: { node: ${NODES[2]}, kind: netns, ports: { http: 8080 } }"
   echo "flows:"
   echo "  - { from: svc-${NODES[1]}, to: [db-${NODES[0]}:http, rootful-${NODES[2]}:http] }"
   echo "  - { from: svc-${NODES[0]}, to: [pod-${NODES[2]}:http] }"
+  echo "  - { from: svc-${NODES[1]}, to: [pod-${NODES[0]}:http] }"
   cat <<EOF
   - { from: svc-${NODES[0]}, to: [svc-${NODES[1]}:http] }
   - { from: svc-${NODES[1]}, to: [svc-${NODES[2]}:http] }
@@ -188,24 +194,29 @@ else
 fi
 on "$F" sh -c 'podman rm -f rootful >/dev/null 2>&1; podman run -d --name rootful --network "ns:/run/netns/wln-$1.rootful-$1" '"$IMG"' httpd -f -p "[::]:8080" >/dev/null' sh "$F" \
   && pass "$F: rootful Podman accepts --network ns: for a namespace wlnet created" || fail "$F: rootful podman run --network ns:"
-U="$(on "$F" id -u poduser)"
-asuser() { on "$F" runuser -u poduser -- env XDG_RUNTIME_DIR="/run/user/$U" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$U/bus" "$@"; }
-on "$F" sh -c 'd=/home/poduser/.config/containers/systemd; mkdir -p "$d" && cat >"$d/pod.container" <<EOF
+asuser() {  # asuser NODE CMD...: as poduser, with its session
+  local n="$1" u; u="$(on "$1" id -u poduser)"; shift
+  on "$n" runuser -u poduser -- env XDG_RUNTIME_DIR="/run/user/$u" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$u/bus" "$@"
+}
+for n in "${ROOTLESS[@]}"; do
+  on "$n" sh -c 'd=/home/poduser/.config/containers/systemd; mkdir -p "$d" && cat >"$d/pod.container" <<EOF
 [Container]
 Image='"$IMG"'
+User=1000
 Exec=httpd -f -p [::]:8080
-Network=ns:/run/wlnet/netns/wln-$1.pod-$1
+Network=ns:%t/wlnet/wln-$1.pod-$1
 [Service]
 Restart=on-failure
 RestartSec=5
 EOF
-chown -R poduser: /home/poduser/.config' sh "$F"
-asuser systemctl --user daemon-reload
-if asuser systemctl --user start pod.service; then
-  pass "$F: Quadlet's Network=ns: starts the rootless container in pod-$F's namespace"
-else
-  fail "$F: Quadlet: $(asuser journalctl --user -u pod -n 5 --no-pager -o cat 2>&1)"
-fi
+chown -R poduser: /home/poduser/.config' sh "$n"
+  asuser "$n" systemctl --user daemon-reload
+  if asuser "$n" systemctl --user start pod.service; then
+    pass "$n: Quadlet's Network=ns:%t/wlnet/ starts the rootless container, as a non-root user, in pod-$n's namespace"
+  else
+    fail "$n: Quadlet: $(asuser "$n" journalctl --user -u pod -n 5 --no-pager -o cat 2>&1)"
+  fi
+done
 "$W/wlnet" hosts -d "$W/decl.yml" >"$W/names"
 addr() { awk -v n="$1.wln" '$2 == n { print $1 }' "$W/names"; }
 
@@ -217,7 +228,9 @@ for n in "${NODES[@]}"; do
   [[ $(on "$n" getent ahosts "$name" | awk 'NR == 1 { print $1 }') == "$want" ]] || bad+=("$n")
 done
 on "$D" docker exec db grep -q "^$want	$name\$" /etc/hosts || bad+=("$D's db container")
-asuser podman exec systemd-pod grep -q "^$want	$name\$" /etc/hosts || bad+=("$F's rootless container")
+for n in "${ROOTLESS[@]}"; do
+  asuser "$n" podman exec systemd-pod grep -q "^$want	$name\$" /etc/hosts || bad+=("$n's rootless container")
+done
 # /etc/hosts is replaced whole and must keep its SELinux label (Fedora enforces it).
 [[ $(on "$F" stat -c %C /etc/hosts) == *:net_conf_t:* ]] || bad+=("$F's /etc/hosts label: $(on "$F" stat -c %C /etc/hosts)")
 [[ ${#bad[@]} -eq 0 ]] && pass "names: $name resolves on every machine, in the Docker and the rootless Podman container; /etc/hosts keeps its SELinux label" ||
@@ -307,6 +320,8 @@ svc-$c->db-$a(undeclared,docker) $c ns:wln-$c.svc-$c db-$a $a 8080 deny
 svc-$b->rootful-$c(declared,podman) $b ns:wln-$b.svc-$b rootful-$c $c 8080 allow
 svc-$a->pod-$c(declared,rootless) $a ns:wln-$a.svc-$a pod-$c $c 8080 allow
 svc-$b->pod-$c(undeclared,rootless) $b ns:wln-$b.svc-$b pod-$c $c 8080 deny
+svc-$b->pod-$a(declared,rootless) $b ns:wln-$b.svc-$b pod-$a $a 8080 allow
+svc-$c->pod-$a(undeclared,rootless) $c ns:wln-$c.svc-$c pod-$a $a 8080 deny
 EOF
   # Routed: a packet from a peer's overlay address to a machine's
   # underlay address passes the overlay's filter (it checks overlay
@@ -487,26 +502,28 @@ info "without the namespace's filter: $r1; with it: $r2"
 [[ $r2 == heard=nothing* && $r2 != *foreign_drops=+0* ]] && pass "co-tenant: dropped by the namespace's filter (foreign_drops)" || fail "co-tenant: with the filter: $r2"
 
 section "rootless Podman: pasta, podman system migrate"
-# pasta attached as the user; its process's namespace inspected as root.
-pause="$(on "$F" cat "/run/user/$U/libpod/tmp/pause.pid")"
-on "$F" sh -c 'runuser -u poduser -- setsid pasta -q --config-net --userns "/proc/$1/ns/user" --netns "/run/wlnet/netns/wln-$2.pod-$2" </dev/null >/dev/null 2>&1 &' sh "$pause" "$F"
-sleep 2
-ppid="$(on "$F" pgrep -u poduser -f '^pasta ' | head -1)"   # its binary may be pasta.avx2
-if [[ -n $ppid ]]; then
-  pns="$(on "$F" readlink "/proc/$ppid/ns/net")"; hns="$(on "$F" readlink /proc/1/ns/net)"; wns="$(on "$F" readlink "/run/netns/wln-$F.pod-$F" 2>/dev/null || on "$F" stat -L -c 'net:[%i]' "/run/netns/wln-$F.pod-$F")"
-  info "pasta's process: $pns; the host's: $hns; pod-$F's: $wns"
-  [[ $pns == "$hns" ]] && pass "pasta's process stays in the host's network namespace: it does not hold pod-$F's" ||
-    fail "pasta's process is not in the host's namespace ($pns)"
-  on "$F" ip netns exec "wln-$F.pod-$F" ip -6 route show default | grep -q . && pass "pasta gives pod-$F a default route; the overlay's route stays: $(on "$F" ip netns exec "wln-$F.pod-$F" ip -6 route get "$(addr "svc-$D")" | grep -o 'dev [^ ]*')" ||
-    fail "pasta: no default route in pod-$F"
-else
-  fail "pasta did not start"
-fi
+# pasta attached as docs/workloads.md gives it; inspected as root.
+for n in "${ROOTLESS[@]}"; do
+  u="$(on "$n" id -u poduser)"; pause="$(on "$n" cat "/run/user/$u/libpod/tmp/pause.pid")"
+  on "$n" sh -c 'runuser -u poduser -- setsid pasta -q --config-net --no-map-gw --userns "/proc/$1/ns/user" --netns "/run/user/$2/wlnet/wln-$3.pod-$3" </dev/null >/dev/null 2>&1 &' sh "$pause" "$u" "$n"
+  sleep 2
+  ppid="$(on "$n" pgrep -u poduser -f '^pasta ' | head -1)"   # its binary may be pasta.avx2
+  if [[ -z $ppid ]]; then
+    fail "$n: pasta did not start: $(on "$n" sh -c 'journalctl -k --since -1min | grep DENIED | tail -1')"
+    continue
+  fi
+  pns="$(on "$n" readlink "/proc/$ppid/ns/net")"; hns="$(on "$n" readlink /proc/1/ns/net)"
+  [[ $pns == "$hns" ]] && pass "$n: pasta's process stays in the host's network namespace: it does not hold pod-$n's" ||
+    fail "$n: pasta's process is not in the host's namespace ($pns)"
+  # pasta copies the host's outbound families.
+  on "$n" ip netns exec "wln-$n.pod-$n" sh -c 'ip -4 route show default; ip -6 route show default' | grep -q . && pass "$n: pasta gives pod-$n a default route; the overlay's route stays: $(on "$n" ip netns exec "wln-$n.pod-$n" ip -6 route get "$(addr "svc-$D")" | grep -o 'dev [^ ]*')" ||
+    fail "$n: pasta: no default route in pod-$n"
+done
 
 # podman system migrate starts a new pause process; the watcher must
 # re-create the namespace, then the unit starts again.
-asuser podman system migrate >/dev/null 2>&1
-asuser podman unshare true   # the new pause process: from here, the watcher's time
+asuser "$F" podman system migrate >/dev/null 2>&1
+asuser "$F" podman unshare true   # the new pause process: from here, the watcher's time
 t0=$(date +%s)
 ok=no
 for _ in $(seq 75); do
@@ -516,7 +533,7 @@ for _ in $(seq 75); do
 done
 [[ $ok == yes ]] && pass "after podman system migrate, a new pause process; the watcher re-created pod-$F's namespace within $(( $(date +%s) - t0 )) s" ||
   fail "after migrate: $(on "$F" wlnet check 2>&1 | grep "pod-$F")"
-asuser systemctl --user restart pod.service || true
+asuser "$F" systemctl --user restart pod.service || true
 sleep 2
 check_flow "svc-$D->pod-$F after the migrate (the unit restarted)" "$D" "ns:wln-$D.svc-$D" "pod-$F" 8080 allow
 
