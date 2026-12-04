@@ -22,6 +22,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"maps"
 	"net/netip"
 	"os"
@@ -55,7 +56,8 @@ func moduleVersion() string {
 
 func main() {
 	if len(os.Args) < 2 {
-		usage()
+		usage(os.Stderr)
+		os.Exit(2)
 	}
 	var err error
 	ok := true
@@ -72,8 +74,12 @@ func main() {
 		ok, err = cmdCheck(args)
 	case "version":
 		fmt.Println(moduleVersion())
+	case "-h", "-help", "--help", "help":
+		usage(os.Stdout)
 	default:
-		usage()
+		fmt.Fprintf(os.Stderr, "wlnet: unknown command %q\n", cmd)
+		usage(os.Stderr)
+		os.Exit(2)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "wlnet:", err)
@@ -84,15 +90,14 @@ func main() {
 	}
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, "usage: wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]\n"+
+func usage(w io.Writer) {
+	_, _ = fmt.Fprintln(w, "usage: wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]\n"+
 		"       wlnet hosts -d decl.yml [-json]\n"+
 		"       wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]\n"+
 		"       wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] [-retry] up|down\n"+
 		"       wlnet watch [-d DIR] [-state DIR] [-run-user DIR]\n"+
 		"       wlnet check [-d DIR] [-state DIR] [-run-user DIR]\n"+
 		"       wlnet version")
-	os.Exit(2)
 }
 
 // applier defines the flags apply, watch and check share, and returns a
@@ -242,7 +247,13 @@ func cmdApply(cmd string, args []string) error {
 		}
 		return a.Down(n)
 	}
-	usage()
+	if fs.NArg() == 0 {
+		fmt.Fprintln(os.Stderr, "wlnet apply: want up or down")
+	} else {
+		fmt.Fprintf(os.Stderr, "wlnet apply: want up or down, not %q\n", fs.Arg(0))
+	}
+	usage(os.Stderr)
+	os.Exit(2)
 	return nil
 }
 
