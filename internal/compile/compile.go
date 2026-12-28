@@ -45,69 +45,12 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		return nil, fmt.Errorf("node %q not declared", node)
 	}
 
-	var errs []error
+	errs := checkFacts(d, f, node)
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
-
-	if err := plan.CheckTransportLink(d.Transport.Link); err != nil {
-		add("transport.link: %v", err)
-	}
-	routed := d.Transport.Mode == decl.ModeRouted
-	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
-		nf, ok := f.Nodes[n]
-		if !ok {
-			add("facts: node %s missing", n)
-			continue
-		}
-		// An external WireGuard link knows its own endpoints.
-		if !nf.Underlay.IsValid() && (routed || d.Transport.Link == "") {
-			add("facts.nodes.%s.underlay: missing or invalid", n)
-		}
-		// Only routed mode uses the underlay interface, and only this node's.
-		if routed && n == node && nf.Interface == "" {
-			add("facts.nodes.%s.interface: missing (routed mode routes over it)", n)
-		}
-		if nf.Interface != "" && !plan.ValidIfname(nf.Interface) {
-			add("facts.nodes.%s.interface: %q is not a valid interface name", n, nf.Interface)
-		}
-		switch {
-		case !routed && n != node && nf.WireGuardPublicKey == "":
-			add("facts.nodes.%s.wireguard_public_key: missing (needed by %s's peer list)", n, node)
-		case nf.WireGuardPublicKey != "" && !validWireGuardKey(nf.WireGuardPublicKey):
-			add("facts.nodes.%s.wireguard_public_key: not a WireGuard key (base64 of 32 bytes, as wg pubkey prints)", n)
-		}
-		if p := nf.WireGuardPort; p < 0 || p > 65535 {
-			add("facts.nodes.%s.wireguard_port: %d out of range", n, p)
-		}
-		if m := nf.MTU; m != 0 && (m < minIPv6MTU || m > 65535) {
-			add("facts.nodes.%s.mtu: %d out of range", n, m)
-		}
-		if m := nf.LinkMTU; m != 0 && (m < minIPv6MTU || m > 65535) {
-			add("facts.nodes.%s.link_mtu: %d out of range", n, m)
-		}
-		for _, u := range slices.Sorted(maps.Keys(nf.Users)) {
-			// uid 0 is refused later, where a workload uses it.
-			if uid := nf.Users[u]; uid < 0 || uid > maxUID {
-				add("facts.nodes.%s.users.%s: uid %d out of range", n, u, uid)
-			}
-		}
-		if routed && (!nf.Underlay6.IsValid() || !nf.Underlay6.Addr().Is6()) {
-			add("facts.nodes.%s.underlay6: routed mode needs an IPv6 address on the underlay "+
-				"(an IPv6 route cannot use an IPv4 next hop); use wireguard on IPv4-only underlays", n)
-		} else if routed && nf.Underlay6.Addr().IsLinkLocalUnicast() {
-			// Every link-local address is in fe80::/64, so the on-link test
-			// would take every peer for a neighbour.
-			add("facts.nodes.%s.underlay6: %s is link-local, which cannot tell whether two nodes "+
-				"share a segment; give the underlay a global or unique-local address", n, nf.Underlay6)
-		}
-	}
-	for _, n := range slices.Sorted(maps.Keys(f.Nodes)) {
-		if _, ok := d.Nodes[n]; !ok {
-			add("facts.nodes.%s: not a declared node", n)
-		}
-	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
+	routed := d.Transport.Mode == decl.ModeRouted
 
 	subnets := nodeSubnets(d)
 	self := f.Nodes[node]
@@ -197,40 +140,24 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		}
 
 	case decl.ModeWireGuard:
-		overhead := wireGuardOverhead4
-		for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
-			if a := f.Nodes[n].Underlay.Addr(); a.Is6() && !a.Is4In6() {
-				overhead = wireGuardOverhead6
-			}
-		}
-		// Use the smallest MTU across the mesh: a packet sent here must fit
-		// every peer's underlay, and inner MTUs must agree.
-		underlayMTU, linkMTU := 0, 0
-		for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
-			nf := f.Nodes[n]
-			if m := orDefault(nf.MTU, defaultUnderlayMTU); underlayMTU == 0 || m < underlayMTU {
-				underlayMTU = m
-			}
-			if m := orDefault(nf.LinkMTU, defaultLinkMTU); linkMTU == 0 || m < linkMTU {
-				linkMTU = m
-			}
-		}
-		p.MTU = underlayMTU - overhead
+		p.MTU = wireGuardMTU(d, f)
 		wg := &plan.WireGuard{
 			Link:       plan.WireGuardLink,
 			ListenPort: orDefault(self.WireGuardPort, defaultWireGuardPort),
 		}
 		if l := d.Transport.Link; l != "" {
-			p.MTU = linkMTU
 			wg = &plan.WireGuard{Link: l, External: true}
+			p.MTU = 0
+			for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
+				if m := orDefault(f.Nodes[n].LinkMTU, defaultLinkMTU); p.MTU == 0 || m < p.MTU {
+					p.MTU = m
+				}
+			}
+			if d.Transport.MTU != 0 {
+				p.MTU = d.Transport.MTU
+			}
 		} else {
-			p.Links = append(p.Links, plan.Link{Name: plan.WireGuardLink, Kind: "wireguard"})
-		}
-		if d.Transport.MTU != 0 {
-			p.MTU = d.Transport.MTU
-		}
-		if !wg.External {
-			p.Links[len(p.Links)-1].MTU = p.MTU
+			p.Links = append(p.Links, plan.Link{Name: plan.WireGuardLink, Kind: "wireguard", MTU: p.MTU})
 		}
 		for _, peer := range slices.Sorted(maps.Keys(d.Nodes)) {
 			if peer == node {
@@ -372,6 +299,93 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		return nil, errors.Join(errs...)
 	}
 	return p, nil
+}
+
+// wireGuardMTU is the overlay MTU over wlnet's WireGuard link: the
+// smallest underlay MTU across the mesh, since a packet sent here must fit
+// every peer's underlay and inner MTUs must agree, less the overhead of
+// IPv6 if any node is reached over it.
+func wireGuardMTU(d *decl.Declarations, f *decl.Facts) int {
+	if d.Transport.MTU != 0 {
+		return d.Transport.MTU
+	}
+	overhead, underlayMTU := wireGuardOverhead4, 0
+	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
+		nf := f.Nodes[n]
+		if a := nf.Underlay.Addr(); a.Is6() && !a.Is4In6() {
+			overhead = wireGuardOverhead6
+		}
+		if m := orDefault(nf.MTU, defaultUnderlayMTU); underlayMTU == 0 || m < underlayMTU {
+			underlayMTU = m
+		}
+	}
+	return underlayMTU - overhead
+}
+
+// checkFacts returns what is wrong with the facts for node's plan.
+func checkFacts(d *decl.Declarations, f *decl.Facts, node string) []error {
+	var errs []error
+	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+
+	if err := plan.CheckTransportLink(d.Transport.Link); err != nil {
+		add("transport.link: %v", err)
+	}
+	routed := d.Transport.Mode == decl.ModeRouted
+	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
+		nf, ok := f.Nodes[n]
+		if !ok {
+			add("facts: node %s missing", n)
+			continue
+		}
+		// An external WireGuard link knows its own endpoints.
+		if !nf.Underlay.IsValid() && (routed || d.Transport.Link == "") {
+			add("facts.nodes.%s.underlay: missing or invalid", n)
+		}
+		// Only routed mode uses the underlay interface, and only this node's.
+		if routed && n == node && nf.Interface == "" {
+			add("facts.nodes.%s.interface: missing (routed mode routes over it)", n)
+		}
+		if nf.Interface != "" && !plan.ValidIfname(nf.Interface) {
+			add("facts.nodes.%s.interface: %q is not a valid interface name", n, nf.Interface)
+		}
+		switch {
+		case !routed && n != node && nf.WireGuardPublicKey == "":
+			add("facts.nodes.%s.wireguard_public_key: missing (needed by %s's peer list)", n, node)
+		case nf.WireGuardPublicKey != "" && !validWireGuardKey(nf.WireGuardPublicKey):
+			add("facts.nodes.%s.wireguard_public_key: not a WireGuard key (base64 of 32 bytes, as wg pubkey prints)", n)
+		}
+		if p := nf.WireGuardPort; p < 0 || p > 65535 {
+			add("facts.nodes.%s.wireguard_port: %d out of range", n, p)
+		}
+		if m := nf.MTU; m != 0 && (m < minIPv6MTU || m > 65535) {
+			add("facts.nodes.%s.mtu: %d out of range", n, m)
+		}
+		if m := nf.LinkMTU; m != 0 && (m < minIPv6MTU || m > 65535) {
+			add("facts.nodes.%s.link_mtu: %d out of range", n, m)
+		}
+		for _, u := range slices.Sorted(maps.Keys(nf.Users)) {
+			// uid 0 is refused later, where a workload uses it.
+			if uid := nf.Users[u]; uid < 0 || uid > maxUID {
+				add("facts.nodes.%s.users.%s: uid %d out of range", n, u, uid)
+			}
+		}
+		if routed && (!nf.Underlay6.IsValid() || !nf.Underlay6.Addr().Is6()) {
+			add("facts.nodes.%s.underlay6: routed mode needs an IPv6 address on the underlay "+
+				"(an IPv6 route cannot use an IPv4 next hop); use wireguard on IPv4-only underlays", n)
+		} else if routed && nf.Underlay6.Addr().IsLinkLocalUnicast() {
+			// Every link-local address is in fe80::/64, so the on-link test
+			// would take every peer for a neighbour.
+			add("facts.nodes.%s.underlay6: %s is link-local, which cannot tell whether two nodes "+
+				"share a segment; give the underlay a global or unique-local address", n, nf.Underlay6)
+		}
+	}
+	for _, n := range slices.Sorted(maps.Keys(f.Nodes)) {
+		if _, ok := d.Nodes[n]; !ok {
+			add("facts.nodes.%s: not a declared node", n)
+		}
+	}
+
+	return errs
 }
 
 // compilePolicy returns this node's set elements: the receiver side for
