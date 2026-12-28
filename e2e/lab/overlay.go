@@ -357,6 +357,13 @@ func (o *Overlay) Variant(tag string, edit func(decl string) string, users map[s
 	return nil
 }
 
+// ClientConf is wlnet client's configuration of client, from the files of
+// a Variant without users of its own.
+func (o *Overlay) ClientConf(tag, client string) (string, error) {
+	return o.Run("router", o.wlnet(), "client", "-d", filepath.Join(o.Dir, "decl-"+tag+".yml"),
+		"-f", o.factsFile(), "-c", client)
+}
+
 // byoLink is the operator's own wg0 mesh, peers' AllowedIPs including
 // their overlay /64.
 func (o *Overlay) byoLink() error {

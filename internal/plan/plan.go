@@ -148,8 +148,8 @@ type Identity struct {
 	// TransportLink is the only non-local interface overlay traffic may
 	// arrive on: wlnwg, or the underlay interface in routed mode.
 	TransportLink string
-	// PeerSubnets are the other nodes' /64s, the only sources accepted from
-	// the transport.
+	// PeerSubnets are the other nodes' /64s and the clients' /64, the only
+	// sources accepted from the transport.
 	PeerSubnets []netip.Prefix
 	// UserSpoof lists process workloads, whose addresses may leave the
 	// node only from sockets of their uid.
@@ -157,6 +157,9 @@ type Identity struct {
 	// LinkSpoof lists namespaced workloads, whose veth may send only their
 	// addresses.
 	LinkSpoof []Spoof
+	// ClientSubnet is the clients' /64, if any are declared. Nothing starts
+	// a connection toward it, whatever the policy mode.
+	ClientSubnet netip.Prefix `json:",omitzero"`
 }
 
 // Policy holds the allowed flows as set elements. Traffic into the overlay
@@ -311,12 +314,28 @@ type WireGuard struct {
 	Peers      []Peer
 }
 
+// Peer is another node, or a client (Client set, Node empty). A client
+// has no endpoint: it roams, and always starts the session.
 type Peer struct {
-	Node       string
+	Node       string `json:",omitempty"`
+	Client     string `json:",omitempty"`
 	PublicKey  string
 	Endpoint   netip.AddrPort
 	AllowedIPs []netip.Prefix
 }
+
+// ClientConfig is a client's side of the overlay, as wlnet client prints
+// it for wg-quick: its address, and every node as a peer (Node set).
+type ClientConfig struct {
+	Name    string
+	Address netip.Addr
+	MTU     int
+	Peers   []Peer
+}
+
+// ClientKeepalive keeps a client's sessions, and the NAT mappings in front
+// of it, alive: nodes never start one toward a client.
+const ClientKeepalive = 25
 
 type Workload struct {
 	Name    string // the declared workload; one instance per node

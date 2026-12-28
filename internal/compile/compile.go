@@ -5,11 +5,12 @@
 //	node subnet      fdca:cf60:e073:<index>::/64    (index declared per node)
 //	node address     <node subnet>::1
 //	workload         <node subnet> + IID(name)      (IID = 64-bit hash of the name)
+//	clients' subnet  fdca:cf60:e073:0::/64          (subnet 0, never a node's)
+//	client           <clients' subnet> + IID(name)
 package compile
 
 import (
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -71,6 +72,10 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	}
 
 	workloads, err := allocate(d, subnets)
+	if err != nil {
+		return nil, err
+	}
+	clients, err := clientAddresses(d)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +184,19 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 				Dst: subnets[peer], Dev: wg.Link, Src: p.NodeAddress, Node: peer, Comment: peer,
 			})
 		}
+		// Each client is a peer pinned to its address, so one route covers
+		// them all: WireGuard picks the peer.
+		for _, c := range slices.Sorted(maps.Keys(clients)) {
+			wg.Peers = append(wg.Peers, plan.Peer{
+				Client: c, PublicKey: d.Clients[c].PublicKey,
+				AllowedIPs: []netip.Prefix{netip.PrefixFrom(clients[c], 128)},
+			})
+		}
+		if len(clients) > 0 {
+			p.Routes = append(p.Routes, plan.Route{
+				Dst: ClientSubnet(d), Dev: wg.Link, Src: p.NodeAddress, Comment: "clients",
+			})
+		}
 		p.WireGuard = wg
 	}
 	if p.MTU < minIPv6MTU {
@@ -271,6 +289,10 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			id.PeerSubnets = append(id.PeerSubnets, subnets[peer])
 		}
 	}
+	if len(clients) > 0 {
+		id.PeerSubnets = append(id.PeerSubnets, ClientSubnet(d))
+		id.ClientSubnet = ClientSubnet(d)
+	}
 	for i, w := range p.Workloads {
 		if w.Kind == decl.KindNetns {
 			id.LinkSpoof = append(id.LinkSpoof, plan.Spoof{Workload: w.Name, Link: w.Link, Addr: w.Address})
@@ -293,7 +315,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	}
 	p.Identity = id
 
-	p.Policy = compilePolicy(d, node, workloads, p.Workloads)
+	p.Policy = compilePolicy(d, node, workloads, p.Workloads, clients)
 
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
@@ -304,7 +326,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 // wireGuardMTU is the overlay MTU over wlnet's WireGuard link: the
 // smallest underlay MTU across the mesh, since a packet sent here must fit
 // every peer's underlay and inner MTUs must agree, less the overhead of
-// IPv6 if any node is reached over it.
+// IPv6 if any node is reached over it, by nodes or clients.
 func wireGuardMTU(d *decl.Declarations, f *decl.Facts) int {
 	if d.Transport.MTU != 0 {
 		return d.Transport.MTU
@@ -312,8 +334,10 @@ func wireGuardMTU(d *decl.Declarations, f *decl.Facts) int {
 	overhead, underlayMTU := wireGuardOverhead4, 0
 	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
 		nf := f.Nodes[n]
-		if a := nf.Underlay.Addr(); a.Is6() && !a.Is4In6() {
-			overhead = wireGuardOverhead6
+		for _, a := range []netip.Addr{nf.Underlay.Addr(), d.Nodes[n].ClientEndpoint().Addr()} {
+			if a.Is6() && !a.Is4In6() {
+				overhead = wireGuardOverhead6
+			}
 		}
 		if m := orDefault(nf.MTU, defaultUnderlayMTU); underlayMTU == 0 || m < underlayMTU {
 			underlayMTU = m
@@ -322,10 +346,19 @@ func wireGuardMTU(d *decl.Declarations, f *decl.Facts) int {
 	return underlayMTU - overhead
 }
 
-// checkFacts returns what is wrong with the facts for node's plan.
+// checkFacts returns what is wrong with the facts for node's plan, or for
+// a client's config if node is empty.
 func checkFacts(d *decl.Declarations, f *decl.Facts, node string) []error {
 	var errs []error
 	add := func(format string, a ...any) { errs = append(errs, fmt.Errorf(format, a...)) }
+	of := node
+	if node == "" {
+		of = "a client"
+	}
+	clientKeys := map[string]string{}
+	for name, c := range d.Clients {
+		clientKeys[c.PublicKey] = name
+	}
 
 	if err := plan.CheckTransportLink(d.Transport.Link); err != nil {
 		add("transport.link: %v", err)
@@ -337,8 +370,10 @@ func checkFacts(d *decl.Declarations, f *decl.Facts, node string) []error {
 			add("facts: node %s missing", n)
 			continue
 		}
-		// An external WireGuard link knows its own endpoints.
-		if !nf.Underlay.IsValid() && (routed || d.Transport.Link == "") {
+		// An external WireGuard link knows its own endpoints, and a client
+		// reaches a node at its declared endpoint, if any.
+		if !nf.Underlay.IsValid() && (routed || d.Transport.Link == "") &&
+			(node != "" || d.Nodes[n].Endpoint == "") {
 			add("facts.nodes.%s.underlay: missing or invalid", n)
 		}
 		// Only routed mode uses the underlay interface, and only this node's.
@@ -348,11 +383,13 @@ func checkFacts(d *decl.Declarations, f *decl.Facts, node string) []error {
 		if nf.Interface != "" && !plan.ValidIfname(nf.Interface) {
 			add("facts.nodes.%s.interface: %q is not a valid interface name", n, nf.Interface)
 		}
-		switch {
+		switch c, isClient := clientKeys[nf.WireGuardPublicKey]; {
 		case !routed && n != node && nf.WireGuardPublicKey == "":
-			add("facts.nodes.%s.wireguard_public_key: missing (needed by %s's peer list)", n, node)
-		case nf.WireGuardPublicKey != "" && !validWireGuardKey(nf.WireGuardPublicKey):
+			add("facts.nodes.%s.wireguard_public_key: missing (needed by %s's peer list)", n, of)
+		case nf.WireGuardPublicKey != "" && !decl.ValidWireGuardKey(nf.WireGuardPublicKey):
 			add("facts.nodes.%s.wireguard_public_key: not a WireGuard key (base64 of 32 bytes, as wg pubkey prints)", n)
+		case isClient:
+			add("facts.nodes.%s.wireguard_public_key: client %s has the same key; each peer needs its own", n, c)
 		}
 		if p := nf.WireGuardPort; p < 0 || p > 65535 {
 			add("facts.nodes.%s.wireguard_port: %d out of range", n, p)
@@ -391,7 +428,8 @@ func checkFacts(d *decl.Declarations, f *decl.Facts, node string) []error {
 // compilePolicy returns this node's set elements: the receiver side for
 // flows into its workloads, and the sender side for flows out of them.
 // Groups stand for each of their members.
-func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Workload, local []plan.Workload) plan.Policy {
+func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Workload, local []plan.Workload,
+	clients map[string]netip.Addr) plan.Policy {
 	pol := plan.Policy{Mode: d.Policy.Mode}
 	if m := d.Nodes[node].Policy; m != "" {
 		pol.Mode = m
@@ -415,6 +453,10 @@ func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Work
 	}
 	for _, w := range local {
 		instances[w.Name] = append(instances[w.Name], w)
+	}
+	// A client is on no node: only receivers check its flows.
+	for c, a := range clients {
+		instances[c] = []plan.Workload{{Name: c, Host: c, Address: a}}
 	}
 
 	seen := map[plan.Flow]bool{}
@@ -560,11 +602,73 @@ func allocate(d *decl.Declarations, subnets map[string]netip.Prefix) (map[string
 	return out, errors.Join(errs...)
 }
 
-// Names maps every node's and workload's name, under the overlay's
-// domain, to its overlay address.
+// ClientSubnet is the /64 of every client: subnet 0, which no node has.
+func ClientSubnet(d *decl.Declarations) netip.Prefix {
+	return netip.PrefixFrom(d.Overlay.Prefix.Addr(), decl.NodeBits)
+}
+
+// clientAddresses gives each client its address in the clients' subnet,
+// hashed from its name like a workload's.
+func clientAddresses(d *decl.Declarations) (map[string]netip.Addr, error) {
+	var errs []error
+	out := map[string]netip.Addr{}
+	used := map[netip.Addr]string{}
+	for _, c := range slices.Sorted(maps.Keys(d.Clients)) {
+		a := withIID(ClientSubnet(d), hashIID(c))
+		if other, taken := used[a]; taken {
+			errs = append(errs, fmt.Errorf("clients.%s: address %s is already %s's; rename one of them", c, a, other))
+			continue
+		}
+		used[a] = c
+		out[c] = a
+	}
+	return out, errors.Join(errs...)
+}
+
+// Client returns client name's side of the overlay: every node as a peer,
+// reached at its declared endpoint, or else at its underlay address.
+func Client(d *decl.Declarations, f *decl.Facts, name string) (*plan.ClientConfig, error) {
+	if err := d.Validate(); err != nil {
+		return nil, err
+	}
+	if _, ok := d.Clients[name]; !ok {
+		return nil, fmt.Errorf("client %q not declared", name)
+	}
+	if errs := checkFacts(d, f, ""); len(errs) > 0 {
+		return nil, errors.Join(errs...)
+	}
+	clients, err := clientAddresses(d)
+	if err != nil {
+		return nil, err
+	}
+	c := &plan.ClientConfig{Name: name, Address: clients[name], MTU: wireGuardMTU(d, f)}
+	if c.MTU < minIPv6MTU {
+		return nil, fmt.Errorf("overlay MTU %d is below IPv6's minimum of %d", c.MTU, minIPv6MTU)
+	}
+	subnets := nodeSubnets(d)
+	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
+		nf := f.Nodes[n]
+		e := d.Nodes[n].ClientEndpoint()
+		if !e.IsValid() {
+			e = netip.AddrPortFrom(nf.Underlay.Addr(), uint16(orDefault(nf.WireGuardPort, defaultWireGuardPort)))
+		}
+		c.Peers = append(c.Peers, plan.Peer{
+			Node: n, PublicKey: nf.WireGuardPublicKey, Endpoint: e,
+			AllowedIPs: []netip.Prefix{subnets[n]},
+		})
+	}
+	return c, nil
+}
+
+// Names maps every node's, workload's and client's name, under the
+// overlay's domain, to its overlay address.
 func Names(d *decl.Declarations) (map[string]netip.Addr, error) {
 	subnets := nodeSubnets(d)
 	all, err := allocate(d, subnets)
+	if err != nil {
+		return nil, err
+	}
+	clients, err := clientAddresses(d)
 	if err != nil {
 		return nil, err
 	}
@@ -581,19 +685,25 @@ func Names(d *decl.Declarations) (map[string]netip.Addr, error) {
 			out[fqdn(w.Host)] = w.Address
 		}
 	}
+	for c, a := range clients {
+		out[fqdn(c)] = a
+	}
 	return out, nil
 }
 
-// Addresses computes every node's address, and every workload's on each of
-// its nodes, from the declarations alone.
-func Addresses(d *decl.Declarations) (map[string]netip.Addr, map[string]map[string]netip.Addr, error) {
+// Addresses computes every node's address, every workload's on each of
+// its nodes, and every client's, from the declarations alone.
+func Addresses(d *decl.Declarations) (nodes map[string]netip.Addr, workloads map[string]map[string]netip.Addr,
+	clients map[string]netip.Addr, err error) {
 	subnets := nodeSubnets(d)
 	all, err := allocate(d, subnets)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	nodes := map[string]netip.Addr{}
-	workloads := map[string]map[string]netip.Addr{}
+	if clients, err = clientAddresses(d); err != nil {
+		return nil, nil, nil, err
+	}
+	nodes, workloads = map[string]netip.Addr{}, map[string]map[string]netip.Addr{}
 	for node, subnet := range subnets {
 		nodes[node] = withIID(subnet, 1)
 		for _, w := range all[node] {
@@ -603,7 +713,7 @@ func Addresses(d *decl.Declarations) (map[string]netip.Addr, map[string]map[stri
 			workloads[w.Name][node] = w.Address
 		}
 	}
-	return nodes, workloads, nil
+	return nodes, workloads, clients, nil
 }
 
 func orDefault(v, def int) int {
@@ -615,8 +725,3 @@ func orDefault(v, def int) int {
 
 // maxUID is the largest valid uid, since (uid_t)-1 means no uid.
 const maxUID = 1<<32 - 2
-
-func validWireGuardKey(s string) bool {
-	b, err := base64.StdEncoding.DecodeString(s)
-	return err == nil && len(b) == 32
-}

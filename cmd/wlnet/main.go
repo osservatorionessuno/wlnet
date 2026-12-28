@@ -3,8 +3,9 @@
 //
 //   - compile: renders one node's files from the declarations and facts,
 //     printed or written under a directory (-o), or its plan as JSON (-plan).
-//   - hosts: prints every node's and workload's overlay address as an
-//     /etc/hosts fragment, or as JSON (-json).
+//   - hosts: prints every node's, workload's and client's overlay address
+//     as an /etc/hosts fragment, or as JSON (-json).
+//   - client: prints a client's wg-quick configuration.
 //   - facts: on a node, prints its facts as a facts.yml fragment.
 //   - apply up|down: on a node, applies the compiled files, or removes
 //     everything wlnet owns.
@@ -66,6 +67,8 @@ func main() {
 		err = cmdCompile(args)
 	case "hosts":
 		err = cmdHosts(args)
+	case "client":
+		err = cmdClient(args)
 	case "apply", "watch":
 		err = cmdApply(cmd, args)
 	case "facts":
@@ -93,6 +96,7 @@ func main() {
 func usage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "usage: wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]\n"+
 		"       wlnet hosts -d decl.yml [-json]\n"+
+		"       wlnet client -d decl.yml -f facts.yml -c CLIENT\n"+
 		"       wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]\n"+
 		"       wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] [-retry] up|down\n"+
 		"       wlnet watch [-d DIR] [-state DIR] [-run-user DIR]\n"+
@@ -199,7 +203,7 @@ func cmdHosts(args []string) error {
 		_, err = fmt.Print(render.HostsFile(names))
 		return err
 	}
-	nodes, workloads, err := compile.Addresses(d)
+	nodes, workloads, clients, err := compile.Addresses(d)
 	if err != nil {
 		return err
 	}
@@ -209,7 +213,34 @@ func cmdHosts(args []string) error {
 		Domain    string                           `json:"domain"`
 		Nodes     map[string]netip.Addr            `json:"nodes"`
 		Workloads map[string]map[string]netip.Addr `json:"workloads"`
-	}{d.Overlay.Domain, nodes, workloads})
+		Clients   map[string]netip.Addr            `json:"clients"`
+	}{d.Overlay.Domain, nodes, workloads, clients})
+}
+
+func cmdClient(args []string) error {
+	fs := flag.NewFlagSet("client", flag.ExitOnError)
+	declPath := fs.String("d", "", "declarations file")
+	factsPath := fs.String("f", "", "facts file")
+	name := fs.String("c", "", "client to print the configuration of")
+	_ = fs.Parse(args)
+	if *declPath == "" || *factsPath == "" || *name == "" {
+		fs.Usage()
+		os.Exit(2)
+	}
+	d, err := decl.LoadDeclarations(*declPath)
+	if err != nil {
+		return err
+	}
+	f, err := decl.LoadFacts(*factsPath)
+	if err != nil {
+		return err
+	}
+	c, err := compile.Client(d, f, *name)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Print(render.ClientConf(c))
+	return err
 }
 
 func cmdApply(cmd string, args []string) error {

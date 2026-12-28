@@ -80,7 +80,7 @@ flows:
 		"user and netns_from exclude each other",
 		"clashes with a node",
 		`destination "db" has no ports`,
-		`unknown destination workload "nope"`,
+		`unknown destination "nope" (a workload or group)`,
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing error %q in:\n%v", want, err)
@@ -259,5 +259,108 @@ func TestDomain(t *testing.T) {
 		if ok != (err == nil) {
 			t.Errorf("domain %q: %v", domain, err)
 		}
+	}
+}
+
+const clientKey = "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
+
+func TestClientsAndGroups(t *testing.T) {
+	d, err := load(t, strings.Replace(valid, "flows:", `clients:
+  alice: { public_key: "`+clientKey+`" }
+groups:
+  ops: [alice, web]
+  stores: [db]
+flows:
+  - { from: ops, to: [stores, db:sql] }`, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := d.Members("ops"); len(got) != 2 || got[0] != "alice" {
+		t.Fatalf("members of ops: %v", got)
+	}
+	if got := d.Members("web"); len(got) != 1 || got[0] != "web" {
+		t.Fatalf("members of web: %v", got)
+	}
+}
+
+func TestClientsAndGroupsErrors(t *testing.T) {
+	_, err := load(t, `
+overlay: { prefix: "fdca:cf60:e073::/48" }
+transport: { mode: routed }
+nodes: { a: { index: 1, endpoint: "203.0.113.1:51820" }, b: { index: 2 } }
+workloads:
+  web: { node: a, kind: process, user: www-data, ports: { http: 80 } }
+  idle: { node: b, kind: netns }
+clients:
+  alice: { public_key: "`+clientKey+`" }
+  carol: { public_key: "`+clientKey+`" }
+  dave: { public_key: "nope" }
+  web: { public_key: "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=" }
+  b: { public_key: "Y2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2M=" }
+groups:
+  ops: [alice, ghost, alice]
+  a: [web]
+  empty: []
+  mixed: [web, alice]
+  lazy: [idle]
+  idle: [web]
+  dave: [web]
+flows:
+  - { from: nobody, to: alice }
+  - { from: ops, to: [ops:http, mixed, lazy] }
+`)
+	if err == nil {
+		t.Fatal("want errors")
+	}
+	for _, want := range []string{
+		"nodes.a.endpoint: only with mode wireguard",
+		"clients: only with mode wireguard",
+		"clients.carol.public_key: already alice's",
+		"clients.dave.public_key: not a WireGuard key",
+		"clients.web: name clashes with a workload",
+		"clients.b: name clashes with a node",
+		"groups.idle: name clashes with a workload",
+		"groups.dave: name clashes with a client",
+		`groups.ops: unknown member "ghost"`,
+		`groups.ops: "alice" listed twice`,
+		"groups.a: name clashes with a node",
+		"groups.empty: no members",
+		`flows[0]: unknown source "nobody"`,
+		`flows[0]: destination "alice" is a client`,
+		`flows[1]: "ops:http": a group takes no port`,
+		`flows[1]: destination group "mixed" has client "alice"`,
+		`flows[1]: destination group "lazy" has "idle", which has no ports`,
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing error %q in:\n%v", want, err)
+		}
+	}
+
+	_, err = load(t, strings.Replace(valid, "transport: { mode: wireguard }",
+		"transport: { mode: wireguard, link: wg0 }\nclients: { alice: { public_key: \""+clientKey+"\" } }", 1))
+	if err == nil || !strings.Contains(err.Error(), "clients: only with mode wireguard, without transport.link") {
+		t.Fatalf("clients with transport.link: %v", err)
+	}
+	_, err = load(t, strings.Replace(valid, "b: { index: 2 }", `b: { index: 2, endpoint: "203.0.113.2:0" }`, 1))
+	if err == nil || !strings.Contains(err.Error(), "nodes.b.endpoint: 203.0.113.2:0 has no port") {
+		t.Fatalf("endpoint without a port: %v", err)
+	}
+	for _, e := range []string{"0.0.0.0:51820", "[::]:51820", "[fe80::1%eth0]:51820", "[ff02::1]:51820",
+		"127.0.0.1:51820", "[::1]:51820", "[fe80::1]:51820", "255.255.255.255:51820"} {
+		_, err = load(t, strings.Replace(valid, "b: { index: 2 }", `b: { index: 2, endpoint: "`+e+`" }`, 1))
+		if err == nil || !strings.Contains(err.Error(), "is not an address a client can reach") {
+			t.Errorf("endpoint %s: %v", e, err)
+		}
+	}
+	_, err = load(t, strings.Replace(valid, "b: { index: 2 }", `b: { index: 2, endpoint: "vpn.example.org:51820" }`, 1))
+	if err == nil || !strings.Contains(err.Error(), `nodes.b.endpoint: "vpn.example.org:51820" is not an address and port`) {
+		t.Errorf("a name as endpoint: %v", err)
+	}
+	_, err = load(t, strings.Replace(valid, "b: { index: 2 }", `b: { index: 2, endpoint: "[::ffff:203.0.113.2]:51821" }`, 1))
+	if err == nil || !strings.Contains(err.Error(), "is an IPv4 address; write it as 203.0.113.2:51821") {
+		t.Errorf("a mapped endpoint: %v", err)
+	}
+	if _, err = load(t, strings.Replace(valid, "b: { index: 2 }", `b: { index: 2, endpoint: "203.0.113.2:51821" }`, 1)); err != nil {
+		t.Errorf("a valid endpoint: %v", err)
 	}
 }

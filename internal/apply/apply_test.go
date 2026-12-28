@@ -859,13 +859,19 @@ func TestUserTables(t *testing.T) {
 func TestGreetAfterNewLink(t *testing.T) {
 	// A link apply creates has no sessions, while peers still send with the
 	// old ones. One ping per peer starts the handshakes at once.
-	a, p, run, _ := setup(t, "n1", nil)
+	// A client starts its own sessions, so only nodes are greeted.
+	a, p, run, _ := setup(t, "n1", func(d *decl.Declarations) {
+		d.Clients = map[string]decl.Client{"alice": {PublicKey: "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="}}
+	})
 	run.fail = []string{"ip link show wlnwg"}
 	if err := a.Up(p); err != nil {
 		t.Fatal(err)
 	}
 	run.has(t, "ping -6 -c1 -W1 -I fdca:cf60:e073:1::1 fdca:cf60:e073:2::1",
 		"ping -6 -c1 -W1 -I fdca:cf60:e073:1::1 fdca:cf60:e073:3::1")
+	if n := run.count("ping"); n != 2 {
+		t.Errorf("%d pings, want one per node", n)
+	}
 	// A link that was already there keeps its sessions and is not greeted.
 	run.fail, run.calls = nil, nil
 	if err := a.Up(p); err != nil {

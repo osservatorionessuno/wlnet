@@ -347,6 +347,9 @@ func (l *Lab) e2e(t *testing.T) {
 		}
 	})
 
+	// Clients are peers of wlnet's own WireGuard link only.
+	step("clients", local, l.clients)
+
 	// The lab's nodes share the host's systemd: its networkd warnings don't count.
 	step("check-healthy", true, func(t *testing.T) {
 		for node, want := range map[string][]string{

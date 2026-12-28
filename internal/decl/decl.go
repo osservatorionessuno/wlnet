@@ -5,6 +5,7 @@ package decl
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -49,9 +50,16 @@ type Declarations struct {
 	Policy    Policy              `yaml:"policy"`
 	Nodes     map[string]Node     `yaml:"nodes"`
 	Workloads map[string]Workload `yaml:"workloads"`
-	// Groups name lists of workloads, usable in flows.
+	Clients   map[string]Client   `yaml:"clients"`
+	// Groups name lists of workloads and clients, usable in flows.
 	Groups map[string]StringList `yaml:"groups"`
 	Flows  []Flow                `yaml:"flows"`
+}
+
+// Client is a device outside the overlay, such as a person's laptop, that
+// joins as a WireGuard peer of every node. Its private key stays on it.
+type Client struct {
+	PublicKey string `yaml:"public_key"`
 }
 
 // Overlay is the IPv6-only addressing: a ULA /48 (RFC 4193), one /64 per
@@ -92,6 +100,17 @@ type Node struct {
 	Index int `yaml:"index"`
 	// Policy overrides Policy.Mode for this node (e.g. log during a rollout).
 	Policy PolicyMode `yaml:"policy"`
+	// Endpoint is where clients reach this node's WireGuard, an address and
+	// port, when it is not the underlay address other nodes use, such as a
+	// private one. ClientEndpoint parses it.
+	Endpoint string `yaml:"endpoint"`
+}
+
+// ClientEndpoint is Endpoint parsed, or the zero AddrPort if unset or
+// invalid (Validate reports it).
+func (n Node) ClientEndpoint() netip.AddrPort {
+	e, _ := netip.ParseAddrPort(n.Endpoint)
+	return e
 }
 
 // PolicyMode is what happens to traffic into the overlay that no flow
@@ -335,13 +354,19 @@ func hasKey[V any](m map[string]V, k string) bool {
 	return ok
 }
 
-// Members returns the workloads a flow's name stands for: a group's
-// members, or the name itself.
+// Members returns the workloads and clients a flow's name stands for: a
+// group's members, or the name itself.
 func (d *Declarations) Members(name string) []string {
 	if g, ok := d.Groups[name]; ok {
 		return g
 	}
 	return []string{name}
+}
+
+// ValidWireGuardKey reports whether s is a WireGuard key as wg prints it.
+func ValidWireGuardKey(s string) bool {
+	b, err := base64.StdEncoding.DecodeString(s)
+	return err == nil && len(b) == 32
 }
 
 // Validate checks the declarations without facts and returns every
@@ -497,6 +522,56 @@ func (d *Declarations) Validate() error {
 		}
 	}
 
+	wireguard := d.Transport.Mode == ModeWireGuard && d.Transport.Link == ""
+	for _, name := range slices.Sorted(maps.Keys(d.Nodes)) {
+		s := d.Nodes[name].Endpoint
+		if s == "" {
+			continue
+		}
+		e, err := netip.ParseAddrPort(s)
+		a := e.Addr()
+		switch {
+		case !wireguard:
+			add("nodes.%s.endpoint: only with mode wireguard, without transport.link (clients use it)", name)
+		case err != nil:
+			add("nodes.%s.endpoint: %q is not an address and port, such as 203.0.113.10:51820 "+
+				"or [2001:db8::10]:51820 (names are not supported)", name, s)
+		case e.Port() == 0:
+			add("nodes.%s.endpoint: %s has no port", name, e)
+		case a.Is4In6():
+			add("nodes.%s.endpoint: %s is an IPv4 address; write it as %s", name, e,
+				netip.AddrPortFrom(a.Unmap(), e.Port()))
+		case a.Zone() != "" || a.IsUnspecified() || a.IsMulticast() || a.IsLoopback() ||
+			a.IsLinkLocalUnicast() || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}):
+			add("nodes.%s.endpoint: %s is not an address a client can reach", name, e)
+		}
+	}
+
+	if len(d.Clients) > 0 && !wireguard {
+		add("clients: only with mode wireguard, without transport.link (each client is a peer of wlnet's link)")
+	}
+	keyOwner := map[string]string{}
+	for _, name := range slices.Sorted(maps.Keys(d.Clients)) {
+		c := d.Clients[name]
+		where := "clients." + name
+		if !nameRE.MatchString(name) {
+			add("%s: invalid name (lowercase letters, digits, '-')", where)
+		}
+		if _, clash := d.Nodes[name]; clash {
+			add("%s: name clashes with a node (they share the overlay's name space)", where)
+		}
+		if _, clash := d.Workloads[name]; clash {
+			add("%s: name clashes with a workload (they share the overlay's name space)", where)
+		}
+		switch other, dup := keyOwner[c.PublicKey]; {
+		case !ValidWireGuardKey(c.PublicKey):
+			add("%s.public_key: not a WireGuard key (base64 of 32 bytes, as wg pubkey prints)", where)
+		case dup:
+			add("%s.public_key: already %s's; each client needs its own key", where, other)
+		}
+		keyOwner[c.PublicKey] = name
+	}
+
 	for _, name := range slices.Sorted(maps.Keys(d.Groups)) {
 		where := "groups." + name
 		if !nameRE.MatchString(name) {
@@ -507,14 +582,16 @@ func (d *Declarations) Validate() error {
 			add("%s: name clashes with a node (they share the overlay's name space)", where)
 		case hasKey(d.Workloads, name):
 			add("%s: name clashes with a workload (they share the overlay's name space)", where)
+		case hasKey(d.Clients, name):
+			add("%s: name clashes with a client (they share the overlay's name space)", where)
 		}
 		if len(d.Groups[name]) == 0 {
 			add("%s: no members", where)
 		}
 		seen := map[string]bool{}
 		for _, m := range d.Groups[name] {
-			if !hasKey(d.Workloads, m) {
-				add("%s: unknown member %q (a workload)", where, m)
+			if !hasKey(d.Workloads, m) && !hasKey(d.Clients, m) {
+				add("%s: unknown member %q (a workload or client)", where, m)
 			}
 			if seen[m] {
 				add("%s: %q listed twice", where, m)
@@ -529,8 +606,8 @@ func (d *Declarations) Validate() error {
 			add("%s: needs from and to", where)
 		}
 		for _, s := range f.From {
-			if !hasKey(d.Workloads, s) && !hasKey(d.Groups, s) {
-				add("%s: unknown source %q (a workload or group)", where, s)
+			if !hasKey(d.Workloads, s) && !hasKey(d.Clients, s) && !hasKey(d.Groups, s) {
+				add("%s: unknown source %q (a workload, client or group)", where, s)
 			}
 		}
 		for _, t := range f.To {
@@ -540,13 +617,19 @@ func (d *Declarations) Validate() error {
 					add("%s: %q: a group takes no port; it means every port of each member", where, t)
 				}
 				for i, m := range members {
-					if !hasKey(d.Workloads, m) || slices.Contains(members[:i], m) {
+					if !hasKey(d.Workloads, m) && !hasKey(d.Clients, m) || slices.Contains(members[:i], m) {
 						continue // reported with the group
 					}
-					if len(d.Workloads[m].Ports) == 0 {
+					if hasKey(d.Clients, m) {
+						add("%s: destination group %q has client %q, and clients take no connections", where, name, m)
+					} else if len(d.Workloads[m].Ports) == 0 {
 						add("%s: destination group %q has %q, which has no ports", where, name, m)
 					}
 				}
+				continue
+			}
+			if hasKey(d.Clients, name) {
+				add("%s: destination %q is a client, and clients take no connections", where, name)
 				continue
 			}
 			w, ok := d.Workloads[name]
