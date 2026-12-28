@@ -390,6 +390,7 @@ func checkFacts(d *decl.Declarations, f *decl.Facts, node string) []error {
 
 // compilePolicy returns this node's set elements: the receiver side for
 // flows into its workloads, and the sender side for flows out of them.
+// Groups stand for each of their members.
 func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Workload, local []plan.Workload) plan.Policy {
 	pol := plan.Policy{Mode: d.Policy.Mode}
 	if m := d.Nodes[node].Policy; m != "" {
@@ -425,13 +426,25 @@ func compilePolicy(d *decl.Declarations, node string, all map[string][]plan.Work
 			*list = append(*list, f)
 		}
 	}
+	type dest struct{ name, port string }
 	for _, f := range d.Flows {
-		for _, srcName := range f.From {
-			for _, to := range f.To {
-				dstName, portName, _ := strings.Cut(to, ":")
+		var srcs []string
+		for _, s := range f.From {
+			srcs = append(srcs, d.Members(s)...)
+		}
+		var dsts []dest
+		for _, to := range f.To {
+			name, port, _ := strings.Cut(to, ":")
+			for _, m := range d.Members(name) {
+				dsts = append(dsts, dest{m, port})
+			}
+		}
+		for _, srcName := range srcs {
+			for _, to := range dsts {
+				dstName := to.name
 				var names []string
-				if portName != "" {
-					names = []string{portName}
+				if to.port != "" {
+					names = []string{to.port}
 				} else {
 					names = slices.Sorted(maps.Keys(d.Workloads[dstName].Ports))
 				}

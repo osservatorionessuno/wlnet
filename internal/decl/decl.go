@@ -49,7 +49,9 @@ type Declarations struct {
 	Policy    Policy              `yaml:"policy"`
 	Nodes     map[string]Node     `yaml:"nodes"`
 	Workloads map[string]Workload `yaml:"workloads"`
-	Flows     []Flow              `yaml:"flows"`
+	// Groups name lists of workloads, usable in flows.
+	Groups map[string]StringList `yaml:"groups"`
+	Flows  []Flow                `yaml:"flows"`
 }
 
 // Overlay is the IPv6-only addressing: a ULA /48 (RFC 4193), one /64 per
@@ -328,6 +330,20 @@ func domainProblem(d string) string {
 	return ""
 }
 
+func hasKey[V any](m map[string]V, k string) bool {
+	_, ok := m[k]
+	return ok
+}
+
+// Members returns the workloads a flow's name stands for: a group's
+// members, or the name itself.
+func (d *Declarations) Members(name string) []string {
+	if g, ok := d.Groups[name]; ok {
+		return g
+	}
+	return []string{name}
+}
+
 // Validate checks the declarations without facts and returns every
 // problem found.
 func (d *Declarations) Validate() error {
@@ -481,21 +497,61 @@ func (d *Declarations) Validate() error {
 		}
 	}
 
+	for _, name := range slices.Sorted(maps.Keys(d.Groups)) {
+		where := "groups." + name
+		if !nameRE.MatchString(name) {
+			add("%s: invalid name (lowercase letters, digits, '-')", where)
+		}
+		switch {
+		case hasKey(d.Nodes, name):
+			add("%s: name clashes with a node (they share the overlay's name space)", where)
+		case hasKey(d.Workloads, name):
+			add("%s: name clashes with a workload (they share the overlay's name space)", where)
+		}
+		if len(d.Groups[name]) == 0 {
+			add("%s: no members", where)
+		}
+		seen := map[string]bool{}
+		for _, m := range d.Groups[name] {
+			if !hasKey(d.Workloads, m) {
+				add("%s: unknown member %q (a workload)", where, m)
+			}
+			if seen[m] {
+				add("%s: %q listed twice", where, m)
+			}
+			seen[m] = true
+		}
+	}
+
 	for i, f := range d.Flows {
 		where := fmt.Sprintf("flows[%d]", i)
 		if len(f.From) == 0 || len(f.To) == 0 {
 			add("%s: needs from and to", where)
 		}
 		for _, s := range f.From {
-			if _, ok := d.Workloads[s]; !ok {
-				add("%s: unknown source workload %q", where, s)
+			if !hasKey(d.Workloads, s) && !hasKey(d.Groups, s) {
+				add("%s: unknown source %q (a workload or group)", where, s)
 			}
 		}
 		for _, t := range f.To {
 			name, port, hasPort := strings.Cut(t, ":")
+			if members, ok := d.Groups[name]; ok {
+				if hasPort {
+					add("%s: %q: a group takes no port; it means every port of each member", where, t)
+				}
+				for i, m := range members {
+					if !hasKey(d.Workloads, m) || slices.Contains(members[:i], m) {
+						continue // reported with the group
+					}
+					if len(d.Workloads[m].Ports) == 0 {
+						add("%s: destination group %q has %q, which has no ports", where, name, m)
+					}
+				}
+				continue
+			}
 			w, ok := d.Workloads[name]
 			if !ok {
-				add("%s: unknown destination workload %q", where, name)
+				add("%s: unknown destination %q (a workload or group)", where, name)
 				continue
 			}
 			if len(w.Ports) == 0 {
