@@ -504,6 +504,9 @@ sysctl -qw net.ipv6.conf.default.accept_dad=0
 # The highest gid mapped into the lab (0 without a subordinate range).
 maxgid=$(awk '{ m = $1 + $3 - 1 } m > x { x = m } END { print x + 0 }' /proc/self/gid_map)
 `)
+	// A bridge takes its lowest port's MAC unless given one, so a port
+	// added later (a test's client) would change the router's address
+	// under the nodes' neighbour caches.
 	seen := map[string]bool{}
 	for _, n := range Nodes {
 		t := nets[n]
@@ -511,9 +514,9 @@ maxgid=$(awk '{ m = $1 + $3 - 1 } m > x { x = m } END { print x + 0 }' /proc/sel
 			continue
 		}
 		seen[t.Segment] = true
-		fmt.Fprintf(&b, `ip link add %[1]s type bridge && ip link set %[1]s up
+		fmt.Fprintf(&b, `ip link add %[1]s address 02:00:00:00:00:%02[6]x type bridge && ip link set %[1]s up
 ip addr add %[2]s/%[3]d dev %[1]s && ip addr add %[4]s/%[5]d dev %[1]s
-`, t.Segment, t.Gw4, netip.MustParsePrefix(t.Addr4).Bits(), t.Gw6, netip.MustParsePrefix(t.Addr6).Bits())
+`, t.Segment, t.Gw4, netip.MustParsePrefix(t.Addr4).Bits(), t.Gw6, netip.MustParsePrefix(t.Addr6).Bits(), len(seen))
 	}
 	for _, n := range Nodes {
 		t := nets[n]
