@@ -43,10 +43,16 @@ namespaces are kept, so traffic keeps flowing.
 The Ansible role in [contrib/ansible](../contrib/ansible) runs these
 steps, and the facts and first start before them.
 
+Adding or removing a client changes every node's peers, so it is a
+deploy to every node. A client reaches a node only once that node has
+it.
+
 A restart (`down`, then `up`) recreates the overlay's WireGuard
 interface, though a link you manage yourself is left alone. Namespaces
 a process is still in are kept and wired again, and the machine pings
-each peer so they pick the new interface up at once.
+each peer node so they pick the new interface up at once. Clients are
+not pinged: each starts a new session on its next traffic, about 15
+seconds after that goes unanswered.
 
 To bring in machines that already run services, with their firewalls,
 an existing WireGuard mesh and the deploy order, see
@@ -81,6 +87,7 @@ removed at the first apply after the veth goes.
 | `rpf_drops` | overlay sources arriving where their replies would not leave | 0 |
 | `entry_drops` | packets for overlay addresses arriving where the overlay does not enter, or for the machine's own address that are not ICMPv6 | 0, or underlay noise |
 | `policy_denied` | undeclared flows (absent in policy `off`) | a missing flow, or probing |
+| `client_drops` | new connections toward clients, in policy `log` or `off` (with clients only); also replies to them that another table exempts from connection tracking | 0 |
 
 Inside each workload's namespace, `foreign_drops` in table
 `inet wlnet_ns` counts packets for its address from another network of

@@ -75,14 +75,15 @@ Running them is covered in [operations](operations.md).
 
 The prefix is a random ULA `/48`. Each machine owns a `/64`, numbered by
 its declared index, and is `::1` in it. A workload's address is its
-machine's `/64` plus a hash of its name.
+machine's `/64` plus a hash of its name. Clients share subnet 0, which
+no machine has, each at a hash of its name.
 
 ## What is in the kernel, per machine
 
 | object | layer | what |
 |---|---|---|
-| `wlnwg`, or an existing link | transport | the WireGuard interface; each peer's AllowedIPs is its `/64` |
-| routes, route protocol 47 | transport | other machines' `/64`s via the transport; each local workload's address via its interface |
+| `wlnwg`, or an existing link | transport | the WireGuard interface; each peer's AllowedIPs is its `/64`, a client's its address |
+| routes, route protocol 47 | transport | other machines' `/64`s and the clients' via the transport; each local workload's address via its interface |
 | `wln0` (dummy) | attachment | the machine's address and its `process` workloads' addresses |
 | `wln-<node>.<workload>` | attachment | a `netns` workload's network namespace |
 | `wlnv<hex>` and `wln0` | attachment | a `netns` workload's veth pair, host end and namespace end |
@@ -167,6 +168,28 @@ reads the link, because `wg syncconf` on a shared device would delete
 peers wlnet does not know about. `apply` refuses to start until each
 peer's AllowedIPs carries its `/64`. Every machine must be a direct peer:
 a hub relaying for others could forge their addresses.
+
+### Clients are peers of every machine
+
+A device that is not a machine, such as a laptop, joins as a WireGuard
+peer of every machine, as the machines are of each other. Each
+machine's peer for it has its address as AllowedIPs, so the address is
+bound to the device's key, and no machine relays for it: a relay could
+send as the clients behind it. The machines' own peers are pinned to
+their `/64`s, so none of them can send as a client either.
+
+Clients share one `/64`, subnet 0, which takes one route and one entry
+in the set of sources accepted from the transport. A client is checked
+like any sender by the receiving machine's policy; it has no sender
+side, since wlnet does not run on it. Clients take no ports: in every
+policy mode, a machine sends a client only replies and ICMPv6. The
+machines never start a session toward a client, which may be behind NAT
+or roaming: its keepalive keeps the session and the NAT mapping, and
+`wg syncconf` keeps the endpoint it last used.
+
+Routed mode has no key to bind an address to, and a link managed
+elsewhere has its peers managed there too, so clients need wlnet's own
+WireGuard link.
 
 ### Two attachment tiers
 

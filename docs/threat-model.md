@@ -30,6 +30,10 @@ because binding a foreign address needs no privilege (`IPV6_FREEBIND`),
 and it works because a `netns` workload's traffic is forwarded and
 carries no socket.
 
+A client's address is bound to its key on every machine: WireGuard
+accepts a packet from it only if the key that decrypted it is the
+client's.
+
 On the receiving side, Linux accepts a packet for any local address on
 any interface, so an entry rule accepts overlay destinations only from
 the transport, the machine's own workloads, or the machine itself
@@ -76,6 +80,28 @@ overlay. A packet for one arriving any other way is dropped
   workloads, unless the underlay checks each machine's sources.
 - It is not a router for others. A machine accepts from the transport
   only traffic for its own `/64`.
+
+### A client, compromised or its key stolen
+
+Whoever holds a client's key is that client until it is removed from
+the declarations and every machine is deployed. It:
+
+- **cannot send as another client, a workload or a machine.** Every
+  machine's WireGuard drops what it sends from any other address;
+- **reaches only what flows from it allow**, checked by the receiving
+  machine;
+- **cannot use a machine to reach another client**, nor another
+  machine's workloads through it (`entry_drops`).
+
+On a machine in policy `log` or `off`, a client reaches every workload
+there, as any source does.
+
+What a machine's network stack sends a client is only replies and
+ICMPv6, whatever the policy mode (`client_drops`). A packet socket
+skips that rule ([known limits](#known-limits)). A compromised machine
+cannot send as a client, since its peers are pinned to its own `/64`,
+but its root can remove the rule and reach whatever the device listens
+on over the overlay. Firewall the device's services as on any network.
 
 ### A compromised workload
 
@@ -129,15 +155,19 @@ packet carries, so it is dropped (`spoof_drops`). A user with
 
 - send to the machine's namespaced workloads as any of its workloads,
   with an AF_XDP socket on their veths, which skips the egress hook;
+- open connections to clients from an overlay address it owns, with a
+  packet socket on the WireGuard link, which skips the rule that lets
+  only replies reach them;
 - in routed mode, send blind packets as other machines' workloads, with
   an AF_XDP socket on the underlay, or a packet socket on a device below
   or beside it (a bond member, a VLAN's parent, a bridge port, another
   NIC on the segment), which wlnet does not check. On an underlay that
   is not Ethernet, a frame labelled other than IPv6 passes the check.
 
-Neither reaches a WireGuard link. Treat `CAP_NET_RAW` on the host like
-root. Docker grants it by default, and its default seccomp profile
-allows AF_XDP sockets: drop it from host-network containers
+Only the second reaches a WireGuard link, and only from the sender's
+own addresses. Treat `CAP_NET_RAW` on the host like root. Docker grants
+it by default, and its default seccomp profile allows AF_XDP sockets:
+drop it from host-network containers
 (`--cap-drop NET_RAW`). For a service, `RestrictAddressFamilies=~AF_XDP`
 in its unit refuses AF_XDP sockets. Inside a workload's namespace,
 `CAP_NET_RAW` gives none of this.
@@ -211,9 +241,10 @@ Identity has no log mode. A machine can override the mode with
 |---|---|---|
 | internet hosts | kept out | kept out |
 | other underlay hosts | kept out | kept out if the underlay prevents spoofing; otherwise blind packets as other machines' workloads, and an on-path host reads and alters traffic |
-| a compromised machine | its own workloads only | its own, and blind packets as other machines' |
+| a compromised machine | its own workloads only; its root can also open connections to clients | its own, and blind packets as other machines' |
 | a compromised `netns` workload | itself and its flows only | the same |
-| local users | nothing; with `CAP_NET_RAW` on the host, its machine's workloads | the same, and blind packets as other machines' workloads |
+| a client, or its stolen key | itself and its flows only | no clients |
+| local users | nothing; with `CAP_NET_RAW` on the host, its machine's workloads, and connections to clients | nothing; with `CAP_NET_RAW` on the host, its machine's workloads, and blind packets as other machines' workloads |
 | root on a machine | that machine's workloads | the same, and blind packets as other machines' |
 
 *Blind* means one-way packets with no replies: no TCP connection, and a
