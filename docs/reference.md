@@ -30,7 +30,7 @@ flows:
 | key | | |
 |---|---|---|
 | `prefix` | required | a random ULA `/48` (in `fd00::/8`, not `fd00::/48`, no host bits): `printf 'fd%s:%s%s:%s%s::/48\n' $(od -An -N5 -tx1 /dev/urandom)`. Node *K* owns `<prefix>:K::/64`, address `<prefix>:K::1`; clients are in `<prefix>:0::/64`. |
-| `domain` | | the names' suffix (`db.wln`); unset, bare names. Labels of `a-z0-9-` up to 63 characters, not ending in `-`; 253 in all; the last starts with a letter and is not `localhost`. |
+| `domain` | | the names' suffix (`db.wln`); unset, bare names. Labels of `a-z0-9-` up to 63 characters, not ending in `-`; 253 in all; the last starts with a letter and is not `localhost`. Each name in hosts files, the domain included, is at most 253 characters. |
 | `hosts` | | `true`: `apply up` keeps the names in `/etc/hosts` and adopted Docker holders' hosts files ([workloads](workloads.md#addresses-and-names)). Needs `domain`. Default `false`. |
 
 ### `transport`
@@ -50,8 +50,8 @@ flows:
 
 ### `nodes.<name>`
 
-Names: `a-z0-9-`, not starting with `-`, shared with workloads, clients
-and groups. At least one node.
+Names: `a-z0-9-`, not starting with `-`, at most 63 characters, shared
+with workloads, clients and groups. At least one node.
 
 | key | | |
 |---|---|---|
@@ -147,9 +147,10 @@ place): `DIR/etc/wlnet/` and `DIR/etc/iproute2/rt_protos.d/wlnet.conf`.
 wlnet hosts -d decl.yml [-json]
 ```
 
-Every name and address as a hosts file, or `-json`: `{"domain",
-"nodes": {node: addr}, "workloads": {workload: {node: addr}},
-"clients": {client: addr}}`.
+Every node's and workload's name and address as a hosts file, or
+`-json`, which also lists clients' addresses: `{"domain", "nodes":
+{node: addr}, "workloads": {workload: {node: addr}}, "clients": {client:
+addr}}`.
 
 ```
 wlnet client -d decl.yml -f facts.yml -c CLIENT [-merge]
