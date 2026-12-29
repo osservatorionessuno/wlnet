@@ -57,7 +57,7 @@ and groups. At least one node.
 |---|---|---|
 | `index` | required | 1 to 65535, unique. Every address on the node contains it. |
 | `policy` | | overrides `policy.mode` on this node |
-| `endpoint` | wireguard, without `link` | where clients reach this node's WireGuard, `203.0.113.10:51820` or `[2001:db8::10]:51820`, when it is not the `underlay` and `wireguard_port` the other nodes use. Unset, clients use those too. |
+| `endpoint` | wireguard | the address and port where clients reach this node's WireGuard, when they differ from the `underlay` and `wireguard_port` the other nodes use. Unset, clients use those; with `link`, `wlnet client` needs it, except with `-merge`. |
 
 ### `workloads.<name>`
 
@@ -80,8 +80,11 @@ or pin an address.
 ### `clients.<name>`
 
 Names: as nodes', and not a node's or a workload's. Only with
-`transport.mode: wireguard` without `link`
-([workloads](workloads.md#clients-devices-outside-the-overlay)).
+`transport.mode: wireguard`
+([workloads](workloads.md#clients-devices-outside-the-overlay)). With
+`link`, a client's address is accepted only while its key's peer there
+carries it in `AllowedIPs`; `apply up` and `wlnet check` name the
+clients whose peer does not.
 
 | key | | |
 |---|---|---|
@@ -149,13 +152,18 @@ Every name and address as a hosts file, or `-json`: `{"domain",
 "clients": {client: addr}}`.
 
 ```
-wlnet client -d decl.yml -f facts.yml -c CLIENT
+wlnet client -d decl.yml -f facts.yml -c CLIENT [-merge]
 ```
 
 Prints the client's `wg-quick` configuration: its address, the overlay
 MTU, and every node as a peer at its `endpoint`, or else at its
 `underlay` and `wireguard_port`, with a keepalive of 25 seconds. The
-`PrivateKey` line is left for the device's own key.
+`PrivateKey` line is left for the device's own key. With
+`transport.link`, every node needs an `endpoint`. `-merge` prints only
+what a device whose configuration already has every node as a peer
+adds to it: its address, and each node's `/64` in that node's peer
+`AllowedIPs`; it needs `transport.link`, and the client's `public_key`
+is then the key the device already uses there.
 
 ```
 wlnet version

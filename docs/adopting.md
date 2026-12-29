@@ -96,10 +96,12 @@ transport: { mode: wireguard, link: wg0 }
 
 wlnet never configures that link. In the tool that does, add each
 machine's overlay `/64` to its peer `AllowedIPs`; `apply up` refuses,
-naming what is missing, until it is there. Every machine must be a
-direct peer of every other. The link's MTU is the `link_mtu` fact (1420
-by default), and its name must not start with `wln`. `apply down`
-leaves the link and its peers alone.
+naming what is missing, until it is there. Add each client's address to
+its device's peer too: until it is there, `apply up` and `wlnet check`
+name the client, and nothing from that address is accepted. Every
+machine must be a direct peer of every other. The link's MTU is the
+`link_mtu` fact (1420 by default), and its name must not start with
+`wln`. `apply down` leaves the link and its peers alone.
 
 ## Compose services
 

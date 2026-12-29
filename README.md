@@ -91,8 +91,8 @@ Known limits:
   guarantees than those with a namespace of their own.
 - The WireGuard mesh is full, which suits tens of machines.
 - Renaming or moving a workload changes its address.
-- Clients need WireGuard mode on wlnet's own link, and reach workloads
-  only on machines they reach directly.
+- Clients need WireGuard mode, and reach workloads only on machines they
+  reach directly.
 
 Planned next: an optional nftables flowtable, and `.deb` and `.rpm`
 packages. See the [threat model](docs/threat-model.md) for the limits in

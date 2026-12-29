@@ -166,8 +166,9 @@ the machines are the only hosts, and the compiler warns about it.
 wlnet can use a WireGuard link managed by another tool. It then only
 reads the link, because `wg syncconf` on a shared device would delete
 peers wlnet does not know about. `apply` refuses to start until each
-peer's AllowedIPs carries its `/64`. Every machine must be a direct peer:
-a hub relaying for others could forge their addresses.
+machine's peer carries its `/64` in AllowedIPs. Every machine and client
+must be a direct peer: a hub relaying for others could forge their
+addresses.
 
 ### Clients are peers of every machine
 
@@ -188,9 +189,12 @@ toward a client, which may be behind NAT or roaming: its keepalive
 keeps the session and the NAT mapping, and `wg syncconf` keeps the
 endpoint it last used.
 
-Routed mode has no key to bind an address to, and a link managed
-elsewhere has its peers managed there too, so clients need wlnet's own
-WireGuard link.
+Routed mode has no key to bind an address to, so clients need
+WireGuard. Over a link managed elsewhere, the operator binds each
+client's address to its key there. `apply` reads the link before it
+loads the filter, and accepts a client's address only while its peer
+carries it, since WireGuard then pins the address to that peer even
+beside a broader one, such as a hub's `::/0`.
 
 ### Two attachment tiers
 
