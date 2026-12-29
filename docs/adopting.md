@@ -69,8 +69,11 @@ ip6tables -I DOCKER-USER -o wlnv+ -j ACCEPT
 ```
 
 51820 is the default WireGuard port; a node with `wireguard_port` in
-its facts needs that one instead. Running the firewalld commands again
-reports `NAME_CONFLICT` for the existing policies and changes nothing.
+its facts needs that one instead. With clients, it must be open to
+wherever they connect from, in front of the machine too (a cloud
+security group, a NAT forwarding the `endpoint` to it). Running the
+firewalld commands again reports `NAME_CONFLICT` for the existing
+policies and changes nothing.
 Workloads need no further rules for Docker, Podman or pasta.
 
 In policy `enforce`, allowing the overlay prefix is safe, because the

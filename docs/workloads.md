@@ -250,6 +250,38 @@ instance per node, `exporter.node1` and so on, each with its own
 address. A flow to or from `exporter` covers every instance. It cannot
 pin an address.
 
+## Clients: devices outside the overlay
+
+```yaml
+clients:
+  alice: { public_key: "…" }   # wg pubkey of the device's key
+groups:
+  ops: [alice, bob]
+flows:
+  - { from: ops, to: [db:sql, grafana] }
+```
+
+A client, such as a laptop, is a WireGuard peer of every node
+(`transport.mode: wireguard`, without `transport.link`). Its address is
+`<prefix>:0::/64` plus a hash of its name.
+
+Declare the public key of a key made on the device (`wg genkey`), deploy
+every node, then print the device's `wg-quick` configuration and fill in
+its private key:
+
+```
+wlnet client -d decl.yml -f facts.yml -c alice > wlnet.conf
+```
+
+- A client reaches only what flows from it allow (in policy
+  `enforce`), and the machines send it only replies and ICMPv6.
+- It must reach every node's WireGuard port, at the node's underlay or
+  `nodes.<name>.endpoint`.
+- Removing it and deploying every node revokes it.
+
+In `from`, a group stands for each member; in `to`, for every port of
+each member.
+
 ## Addresses and names
 
 A workload's address is its node's `/64` plus an interface ID hashed

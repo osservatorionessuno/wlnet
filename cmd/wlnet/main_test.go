@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -50,5 +53,63 @@ func TestUsage(t *testing.T) {
 			(c.stdout == "" && stdout.Len() > 0) || (c.stderr == "" && stderr.Len() > 0) {
 			t.Errorf("wlnet %s: exit %d, stdout %q, stderr %q", c.args, code, stdout.String(), stderr.String())
 		}
+	}
+}
+
+func wlnet(t *testing.T, args ...string) (string, string, int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "WLNET_ARGS="+strings.Join(args, " "))
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	code := 0
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) {
+			t.Fatal(err)
+		}
+		code = exit.ExitCode()
+	}
+	return stdout.String(), stderr.String(), code
+}
+
+// clientDecl is testdata/lab with a client.
+func clientDecl(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("../../testdata/lab/decl.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "decl.yml")
+	b = append(b, "clients: { alice: { public_key: \"YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=\" } }\n"...)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestHostsJSONHasClients(t *testing.T) {
+	out, stderr, code := wlnet(t, "hosts", "-d", clientDecl(t), "-json")
+	var h struct{ Clients map[string]netip.Addr }
+	if err := json.Unmarshal([]byte(out), &h); err != nil || code != 0 {
+		t.Fatalf("exit %d, %v: %s%s", code, err, out, stderr)
+	}
+	if a := h.Clients["alice"]; !netip.MustParsePrefix("fdca:cf60:e073::/64").Contains(a) {
+		t.Fatalf("clients: %v", h.Clients)
+	}
+}
+
+func TestClientCommand(t *testing.T) {
+	d, facts := clientDecl(t), "../../testdata/lab/facts.yml"
+	out, stderr, code := wlnet(t, "client", "-d", d, "-f", facts, "-c", "alice")
+	if code != 0 || !strings.HasPrefix(out, "# Client alice") || strings.Count(out, "[Peer]") != 3 {
+		t.Errorf("wlnet client: exit %d\n%s%s", code, out, stderr)
+	}
+	if _, stderr, code := wlnet(t, "client", "-d", d, "-f", facts, "-c", "carol"); code != 1 ||
+		!strings.Contains(stderr, `client "carol" not declared`) {
+		t.Errorf("an unknown client: exit %d, %s", code, stderr)
+	}
+	if _, _, code := wlnet(t, "client", "-d", d, "-f", facts); code != 2 {
+		t.Errorf("without -c: exit %d, want 2", code)
 	}
 }

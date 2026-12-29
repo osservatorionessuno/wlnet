@@ -629,7 +629,7 @@ func TestExternalWireGuardLink(t *testing.T) {
 
 func TestAddressesFromDeclarations(t *testing.T) {
 	d, f := lab(t)
-	nodes, workloads, err := Addresses(d)
+	nodes, workloads, _, err := Addresses(d)
 	if err != nil {
 		t.Fatal(err)
 	}

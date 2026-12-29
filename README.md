@@ -17,6 +17,9 @@ into plain configuration that each machine applies.
   by the receiving one. Anything not declared is refused.
 - **WireGuard or plain routing** between machines, including over a
   WireGuard mesh you already run.
+- **Clients**, such as people's laptops, as WireGuard peers of every
+  machine, reaching only the flows declared from them when policy is
+  enforced.
 - **No server or protocol between machines.** A small watcher on each
   machine puts the network back when something removes it.
 
@@ -47,9 +50,13 @@ workloads:
             netns_from: "docker:db-holder", ports: { sql: 5432 } }
   backup: { node: node2, kind: netns }               # a systemd service
 
+clients:
+  alice: { public_key: "…" }                         # a laptop
+
 flows:
   - { from: site, to: [db:sql] }
   - { from: backup, to: [db:sql] }
+  - { from: alice, to: [site] }
 ```
 
 Each machine reports its underlay address, WireGuard key and workload
@@ -61,11 +68,13 @@ wlnet compile -d decl.yml -f facts.yml -n node2 -o /   # writes /etc/wlnet
 systemctl start wlnet                                   # runs wlnet apply up
 ```
 
-Now `site` and `backup` can reach `db` on port 5432, and nothing else
-can. The Podman container joins with
-`--network ns:$XDG_RUNTIME_DIR/wlnet/wln-node1.site`, the database with
-`--network container:db-holder`, and the service with
-`NetworkNamespacePath=/run/netns/wln-node2.backup`.
+Now `site` and `backup` can reach `db` on port 5432, alice's laptop
+can reach `site`, and nothing else gets through. The Podman container
+joins with `--network ns:$XDG_RUNTIME_DIR/wlnet/wln-node1.site`, the
+database with `--network container:db-holder`, and the service with
+`NetworkNamespacePath=/run/netns/wln-node2.backup`. `wlnet client -d
+decl.yml -f facts.yml -c alice` prints the laptop's `wg-quick`
+configuration.
 
 ## Status
 
@@ -82,6 +91,8 @@ Known limits:
   guarantees than those with a namespace of their own.
 - The WireGuard mesh is full, which suits tens of machines.
 - Renaming or moving a workload changes its address.
+- Clients need WireGuard mode on wlnet's own link, and reach workloads
+  only on machines they reach directly.
 
 Planned next: an optional nftables flowtable, and `.deb` and `.rpm`
 packages. See the [threat model](docs/threat-model.md) for the limits in

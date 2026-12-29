@@ -335,3 +335,61 @@ func TestEgressCheck(t *testing.T) {
 		"jump ether_socket",
 		`counter name "egress_drops" drop`)
 }
+
+const aliceKey = "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
+
+func TestClientFiles(t *testing.T) {
+	d, f := labtest.Load(t)
+	d.Clients = map[string]decl.Client{"alice": {PublicKey: aliceKey}}
+	names, err := compile.Names(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alice := names["alice.wln"].String()
+	files := filesOf(t, d, f, "n1")
+	contains(t, files, "etc/wlnet/wireguard.conf",
+		"# client alice\n[Peer]\nPublicKey = "+aliceKey+"\nAllowedIPs = "+alice+"/128\n")
+	contains(t, files, "etc/wlnet/routes.batch",
+		"route replace fdca:cf60:e073::/64 dev wlnwg src fdca:cf60:e073:1::1 proto 47")
+	nft := string(files["etc/wlnet/wlnet.nft"].Data)
+	set := nft[strings.Index(nft, "set peer_subnets {"):]
+	if set = set[:strings.Index(set, "}")]; !strings.Contains(set, "fdca:cf60:e073::/64") {
+		t.Errorf("peer_subnets lacks the clients' /64:\n%s", set)
+	}
+	contains(t, files, "etc/wlnet/wlnet.nft",
+		"type filter hook postrouting priority filter; policy accept;\n\t\tip6 daddr fdca:cf60:e073::/64 jump to_client",
+		"chain to_client {\n\t\tct state established,related accept\n\t\tmeta l4proto ipv6-icmp accept\n\t\tcounter name \"client_drops\" drop",
+		"counter client_drops {}")
+	contains(t, files, "etc/wlnet/hosts", alice+"\talice.wln")
+	// Whatever the policy mode.
+	d.Policy.Mode = decl.PolicyOff
+	contains(t, filesOf(t, d, f, "n1"), "etc/wlnet/wlnet.nft", "jump to_client")
+	d.Policy.Mode = ""
+	// Without clients, no such chain.
+	d.Clients = nil
+	lacks(t, filesOf(t, d, f, "n1"), "etc/wlnet/wlnet.nft", "to_client", "client_drops")
+	d.Clients = map[string]decl.Client{"alice": {PublicKey: aliceKey}}
+
+	n := d.Nodes["n2"]
+	n.Endpoint = "203.0.113.12:51821"
+	d.Nodes["n2"] = n
+	c, err := compile.Client(d, f, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := ClientConf(c).String()
+	for _, want := range []string{
+		"[Interface]\nPrivateKey = <this device's private key>\nAddress = " + alice + "/128\nMTU = 1440\n",
+		"\n# n1\n[Peer]\nPublicKey = " + f.Nodes["n1"].WireGuardPublicKey +
+			"\nEndpoint = 192.168.10.11:51820\nAllowedIPs = fdca:cf60:e073:1::/64\nPersistentKeepalive = 25\n",
+		"\n# n2\n[Peer]\nPublicKey = " + f.Nodes["n2"].WireGuardPublicKey +
+			"\nEndpoint = 203.0.113.12:51821\nAllowedIPs = fdca:cf60:e073:2::/64\nPersistentKeepalive = 25\n",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("client config: missing %q in:\n%s", want, conf)
+		}
+	}
+	if strings.Count(conf, "[Peer]") != 3 {
+		t.Errorf("client config: want a peer per node:\n%s", conf)
+	}
+}

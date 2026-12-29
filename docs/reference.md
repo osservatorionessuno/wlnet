@@ -29,7 +29,7 @@ flows:
 
 | key | | |
 |---|---|---|
-| `prefix` | required | a random ULA `/48` (in `fd00::/8`, not `fd00::/48`, no host bits): `printf 'fd%s:%s%s:%s%s::/48\n' $(od -An -N5 -tx1 /dev/urandom)`. Node *K* owns `<prefix>:K::/64`, address `<prefix>:K::1`. |
+| `prefix` | required | a random ULA `/48` (in `fd00::/8`, not `fd00::/48`, no host bits): `printf 'fd%s:%s%s:%s%s::/48\n' $(od -An -N5 -tx1 /dev/urandom)`. Node *K* owns `<prefix>:K::/64`, address `<prefix>:K::1`; clients are in `<prefix>:0::/64`. |
 | `domain` | | the names' suffix (`db.wln`); unset, bare names. Labels of `a-z0-9-` up to 63 characters, not ending in `-`; 253 in all; the last starts with a letter and is not `localhost`. |
 | `hosts` | | `true`: `apply up` keeps the names in `/etc/hosts` and adopted Docker holders' hosts files ([workloads](workloads.md#addresses-and-names)). Needs `domain`. Default `false`. |
 
@@ -38,7 +38,7 @@ flows:
 | key | | |
 |---|---|---|
 | `mode` | required | `wireguard` (encrypted) or `routed` (plain IPv6 on a private network you trust) |
-| `mtu` | | `0` (default): wireguard, the smallest underlay MTU minus 60 (80 if any endpoint is IPv6), or with `link` the smallest `link_mtu`; routed, this node's `mtu`. Else 1280 to 9000. |
+| `mtu` | | `0` (default): wireguard, the smallest underlay MTU minus 60 (80 if any underlay or `endpoint` is IPv6), or with `link` the smallest `link_mtu`; routed, this node's `mtu`. Else 1280 to 9000. |
 | `link` | wireguard only | an existing WireGuard interface used instead of `wlnwg`, not named `wln…`. Each peer's `AllowedIPs` must carry its node's `/64`. |
 | `underlay` | routed only | `private`: a private network with global IPv6 (a cloud VPC). Unset, global `underlay6` and `gateway6` are refused. |
 
@@ -50,13 +50,14 @@ flows:
 
 ### `nodes.<name>`
 
-Names: `a-z0-9-`, not starting with `-`, shared with workloads. At
-least one node.
+Names: `a-z0-9-`, not starting with `-`, shared with workloads, clients
+and groups. At least one node.
 
 | key | | |
 |---|---|---|
 | `index` | required | 1 to 65535, unique. Every address on the node contains it. |
 | `policy` | | overrides `policy.mode` on this node |
+| `endpoint` | wireguard, without `link` | where clients reach this node's WireGuard, `203.0.113.10:51820` or `[2001:db8::10]:51820`, when it is not the `underlay` and `wireguard_port` the other nodes use. Unset, clients use those too. |
 
 ### `workloads.<name>`
 
@@ -76,12 +77,29 @@ Workloads sharing an address, or netns workloads whose host interface
 names collide ([names](#names-on-a-machine)), are refused; rename one
 or pin an address.
 
+### `clients.<name>`
+
+Names: as nodes', and not a node's or a workload's. Only with
+`transport.mode: wireguard` without `link`
+([workloads](workloads.md#clients-devices-outside-the-overlay)).
+
+| key | | |
+|---|---|---|
+| `public_key` | required | the device's WireGuard public key, as `wg pubkey` prints it, unique among clients and nodes |
+
+### `groups`
+
+A map of names to lists of workloads and clients, for flows: `ops:
+[alice, web]`. Names: as nodes', and not a node's, a workload's or a
+client's.
+
 ### `flows`
 
 A list of `{ from, to }`, each a name or a list of names.
 
-`from` names workloads (every instance); `to` names `workload` (all
-its ports) or `workload:port`. Destinations must declare ports.
+`from` names workloads (every instance), clients or groups; `to` names
+`workload` (all its ports), `workload:port`, or a group (all ports of
+each member). Destinations must declare ports, so a client is never one.
 
 ## Facts (`facts.yml`)
 
@@ -100,7 +118,7 @@ nodes:
 
 | key | | |
 |---|---|---|
-| `underlay` | required, except with `transport.link` | where peers reach this node, with prefix, either family (behind 1:1 NAT, the public one) |
+| `underlay` | required, except with `transport.link` | where peers reach this node, with prefix, either family (behind 1:1 NAT, the public one). `wlnet client` needs none for a node with an `endpoint`. |
 | `interface` | routed: required | the interface carrying the underlay |
 | `mtu` | | underlay MTU (default 1500) |
 | `link_mtu` | | `transport.link`'s MTU (default 1420) |
@@ -127,7 +145,17 @@ wlnet hosts -d decl.yml [-json]
 ```
 
 Every name and address as a hosts file, or `-json`: `{"domain",
-"nodes": {node: addr}, "workloads": {workload: {node: addr}}}`.
+"nodes": {node: addr}, "workloads": {workload: {node: addr}},
+"clients": {client: addr}}`.
+
+```
+wlnet client -d decl.yml -f facts.yml -c CLIENT
+```
+
+Prints the client's `wg-quick` configuration: its address, the overlay
+MTU, and every node as a peer at its `endpoint`, or else at its
+`underlay` and `wireguard_port`, with a keepalive of 25 seconds. The
+`PrivateKey` line is left for the device's own key.
 
 ```
 wlnet version
@@ -184,11 +212,11 @@ attention ([operations](operations.md)).
 | name | what |
 |---|---|
 | `wln0` | host: dummy with the node's and `process` addresses; namespace: the workload's veth end |
-| `wlnwg` | WireGuard interface |
+| `wlnwg` | WireGuard interface: a peer per other node, and per client |
 | `wlnv<8 hex digits>` | host veth end, from the interface ID |
 | `/run/netns/wln-<node>.<workload>` | a netns workload's namespace |
 | `/run/user/<uid>/wlnet/wln-<node>.<workload>` | a rootless one's, for its user's containers and pasta: a bind of `/run/wlnet/join/<uid>` |
-| `table inet wlnet` | host firewall; counters `spoof_drops`, `rpf_drops`, `outside_drops`, `entry_drops`, `policy_denied` |
+| `table inet wlnet` | host firewall; counters `spoof_drops`, `rpf_drops`, `outside_drops`, `entry_drops`, `policy_denied`, `client_drops` |
 | `table netdev wlnet` | owner check at egress on the transport and `wlnv*`; counter `egress_drops` |
 | `table netdev wlnv<hex>` | before Linux 6.17 or nft 1.1.6, the same on one veth; counter `egress_drops` |
 | `table inet wlnet_ns` | in each namespace; counter `foreign_drops` |

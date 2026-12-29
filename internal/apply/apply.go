@@ -372,6 +372,9 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 func (a *Applier) greet(p *plan.Plan) {
 	var wg sync.WaitGroup
 	for _, peer := range p.WireGuard.Peers {
+		if peer.Client != "" {
+			continue // a client starts its own sessions
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

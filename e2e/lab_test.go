@@ -28,7 +28,14 @@ import (
 type Lab struct {
 	*lab.Overlay
 	Trace *Collector
+	// monitors are the trace monitors by namespace, restarted retraces
+	// times.
+	monitors map[string]*exec.Cmd
+	retraces int
 }
+
+// traced are the namespaces whose probe traffic is traced.
+var traced = []string{"n1", "n2", "n3", "n2/api"}
 
 var (
 	bin    string // wlnet and the probe, readable by workload users
@@ -170,10 +177,22 @@ func Up(t *testing.T, suite, mode string) *Lab {
 	if suite == "bench" { // tracing costs
 		return l
 	}
-	for i, ns := range []string{"n1", "n2", "n3", "n2/api"} {
+	for i, ns := range traced {
 		l.traceNS(t, ns, sentinelSport+i)
 	}
 	return l
+}
+
+// retrace restarts the trace monitors. A monitor names rules by handle
+// from the ruleset it saw at its start, so it must follow a ruleset that
+// gained or lost chains, rules, sets or counters.
+func (l *Lab) retrace(t *testing.T) {
+	t.Helper()
+	l.retraces++
+	for i, ns := range traced {
+		_ = syscall.Kill(-l.monitors[ns].Process.Pid, syscall.SIGKILL)
+		l.traceNS(t, ns, sentinelSport+10*l.retraces+i)
+	}
 }
 
 // flushPolicy leaves node's identity layer alone to decide.
@@ -250,7 +269,10 @@ const (
 func (l *Lab) traceNS(t *testing.T, ns string, sentinel int) {
 	t.Helper()
 	l.traceTables(t, ns)
-	l.Start(t, ns, func(line string) { l.Trace.addTrace(ns, line) }, "nft", "monitor", "trace")
+	if l.monitors == nil {
+		l.monitors = map[string]*exec.Cmd{}
+	}
+	l.monitors[ns] = l.Start(t, ns, func(line string) { l.Trace.addTrace(ns, line) }, "nft", "monitor", "trace")
 
 	// The monitor subscribes late: send until one is seen.
 	seen := func(ev []Event, _ *Delivery) bool {
