@@ -66,8 +66,14 @@ func TestClientsOnEveryNode(t *testing.T) {
 				t.Errorf("%s: peer %+v", node, pe)
 			}
 		}
-		if !slices.Contains(p.Identity.PeerSubnets, clients) {
-			t.Errorf("%s: peer subnets %v lack the clients'", node, p.Identity.PeerSubnets)
+		// Each client's own address, and no other client source.
+		for _, c := range []string{"alice", "bob"} {
+			if !slices.Contains(p.Identity.PeerSubnets, netip.PrefixFrom(h[c], 128)) {
+				t.Errorf("%s: peer subnets %v lack %s's address", node, p.Identity.PeerSubnets, c)
+			}
+		}
+		if slices.ContainsFunc(p.Identity.PeerSubnets, func(s netip.Prefix) bool { return s.Bits() < 128 && s.Overlaps(clients) }) {
+			t.Errorf("%s: peer subnets %v accept more of the clients' /64 than their addresses", node, p.Identity.PeerSubnets)
 		}
 		i := slices.IndexFunc(p.Routes, func(r plan.Route) bool { return r.Dst == clients })
 		if i < 0 || p.Routes[i].Dev != plan.WireGuardLink || p.Routes[i].Src != p.NodeAddress {

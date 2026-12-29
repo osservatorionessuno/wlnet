@@ -178,14 +178,15 @@ bound to the device's key, and no machine relays for it: a relay could
 send as the clients behind it. The machines' own peers are pinned to
 their `/64`s, so none of them can send as a client either.
 
-Clients share one `/64`, subnet 0, which takes one route and one entry
-in the set of sources accepted from the transport. A client is checked
-like any sender by the receiving machine's policy; it has no sender
-side, since wlnet does not run on it. Clients take no ports: in every
-policy mode, a machine sends a client only replies and ICMPv6. The
-machines never start a session toward a client, which may be behind NAT
-or roaming: its keepalive keeps the session and the NAT mapping, and
-`wg syncconf` keeps the endpoint it last used.
+Clients share subnet 0, so one route reaches them all, and each
+machine's entry filter lists every client's address beside the other
+machines' `/64`s. A client is checked like any sender by the receiving
+machine's policy; it has no sender side, since wlnet does not run on
+it. Clients take no ports: in every policy mode, a machine sends a
+client only replies and ICMPv6. The machines never start a session
+toward a client, which may be behind NAT or roaming: its keepalive
+keeps the session and the NAT mapping, and `wg syncconf` keeps the
+endpoint it last used.
 
 Routed mode has no key to bind an address to, and a link managed
 elsewhere has its peers managed there too, so clients need wlnet's own

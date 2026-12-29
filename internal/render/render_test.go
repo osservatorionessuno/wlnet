@@ -353,8 +353,8 @@ func TestClientFiles(t *testing.T) {
 		"route replace fdca:cf60:e073::/64 dev wlnwg src fdca:cf60:e073:1::1 proto 47")
 	nft := string(files["etc/wlnet/wlnet.nft"].Data)
 	set := nft[strings.Index(nft, "set peer_subnets {"):]
-	if set = set[:strings.Index(set, "}")]; !strings.Contains(set, "fdca:cf60:e073::/64") {
-		t.Errorf("peer_subnets lacks the clients' /64:\n%s", set)
+	if set = set[:strings.Index(set, "}")]; !strings.Contains(set, alice+"/128") || strings.Contains(set, "fdca:cf60:e073::/64") {
+		t.Errorf("peer_subnets: want alice's address and no more of the clients' /64:\n%s", set)
 	}
 	contains(t, files, "etc/wlnet/wlnet.nft",
 		"type filter hook postrouting priority filter; policy accept;\n\t\tip6 daddr fdca:cf60:e073::/64 jump to_client",
