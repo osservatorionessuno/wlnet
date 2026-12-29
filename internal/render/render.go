@@ -74,9 +74,9 @@ func nftables(p *plan.Plan) *strings.Builder {
 	b.WriteString(`# Identity filter. Loaded atomically, before any overlay address exists.
 #
 #   entry: anything addressed to the overlay arrives only through the
-#          transport (from other nodes' /64s), from this node, or from its
-#          workloads' veths; overlay sources must pass a strict
-#          reverse-path check.
+#          transport (from other nodes' /64s and clients' addresses), from
+#          this node, or from its workloads' veths; overlay sources must
+#          pass a strict reverse-path check.
 #   lo:    same-node traffic leaves from its sender's address (a workload's
 #          uid gets its own, others are dropped), and frames injected on lo
 #          are dropped.
@@ -213,9 +213,9 @@ table inet wlnet {
 
 	if id.ClientSubnet.IsValid() {
 		fmt.Fprintf(&b, `
-	# Clients, peers of the transport like other nodes (in peer_subnets),
-	# take no connections in any policy mode: toward them only replies and
-	# ICMPv6, sent from this node or forwarded.
+	# Clients, peers of the transport like other nodes (their addresses in
+	# peer_subnets), take no connections in any policy mode: toward them
+	# only replies and ICMPv6, sent from this node or forwarded.
 	chain clients_out {
 		type filter hook postrouting priority filter; policy accept;
 		ip6 daddr %s jump to_client

@@ -148,8 +148,8 @@ type Identity struct {
 	// TransportLink is the only non-local interface overlay traffic may
 	// arrive on: wlnwg, or the underlay interface in routed mode.
 	TransportLink string
-	// PeerSubnets are the other nodes' /64s and the clients' /64, the only
-	// sources accepted from the transport.
+	// PeerSubnets are the other nodes' /64s and each client's address, the
+	// only sources accepted from the transport.
 	PeerSubnets []netip.Prefix
 	// UserSpoof lists process workloads, whose addresses may leave the
 	// node only from sockets of their uid.

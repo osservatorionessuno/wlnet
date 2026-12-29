@@ -289,8 +289,12 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 			id.PeerSubnets = append(id.PeerSubnets, subnets[peer])
 		}
 	}
+	// Each client's own address: a source no declared client holds is not
+	// accepted from the transport.
+	for _, c := range slices.Sorted(maps.Keys(clients)) {
+		id.PeerSubnets = append(id.PeerSubnets, netip.PrefixFrom(clients[c], 128))
+	}
 	if len(clients) > 0 {
-		id.PeerSubnets = append(id.PeerSubnets, ClientSubnet(d))
 		id.ClientSubnet = ClientSubnet(d)
 	}
 	for i, w := range p.Workloads {

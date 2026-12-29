@@ -118,6 +118,21 @@ func (l *Lab) clients(t *testing.T) {
 			l.Run(t, "cl-bob", "wg", "show", "wgc"), l.Run(t, "cl-bob", "ip", "-6", "route"))
 	}
 
+	// Only declared clients' addresses are accepted from the transport:
+	// with bob's peer on n2 widened by hand to the clients' subnet, a
+	// source no client holds stops at n2's entry. The next apply puts the
+	// peer back.
+	stray := netip.PrefixFrom(netip.MustParseAddr(addr["bob"]), 64).Masked().Addr().Next().String()
+	l.Run(t, "n2", "wg", "set", "wlnwg", "peer", pub("bob"), "allowed-ips",
+		netip.PrefixFrom(netip.MustParseAddr(addr["bob"]), 64).Masked().String())
+	l.Run(t, "cl-bob", "ip", "-6", "addr", "add", stray+"/128", "dev", "wgc", "nodad")
+	before = l.counter(t, "n2", "inet", "entry_drops")
+	if !l.noPing("cl-bob", nil, "-I", stray, a["api"]) || l.counter(t, "n2", "inet", "entry_drops") == before {
+		t.Errorf("n2 took %s, a clients' address no client holds, from the transport", stray)
+	}
+	l.Run(t, "cl-bob", "ip", "-6", "addr", "del", stray+"/128", "dev", "wgc")
+	l.apply(t, "clients", "n2")
+
 	// Nothing starts a connection toward a client, even with policy off on
 	// the sender's node, forwarded (api) or sent by the node (web); alice's
 	// own connections still pass.
