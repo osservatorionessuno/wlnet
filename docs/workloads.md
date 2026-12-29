@@ -282,8 +282,9 @@ wlnet client -d decl.yml -f facts.yml -c alice > wlnet.conf
 
 Over a WireGuard mesh you already run (`transport.link`), wlnet does not
 add the client's peer: in the tool that manages the link, add the
-client's address (from `wlnet hosts`) to its peer on every node, as for
-the nodes' `/64`s ([adopting](adopting.md#an-existing-wireguard-mesh)).
+client's address (from `wlnet hosts -json`) to its peer on every node,
+as for the nodes' `/64`s
+([adopting](adopting.md#an-existing-wireguard-mesh)).
 A device already peered with every node keeps its key: declare its
 current public key, and print its additions with `wlnet client
 -merge`.
@@ -301,10 +302,10 @@ can pin one with `address:`.
 
 Each node is named `<node>.<domain>`, each workload
 `<workload>.<domain>`, and each instance of a multi-node workload
-`<workload>.<node>.<domain>`. The names are always in
-`/etc/wlnet/hosts`. With `overlay.hosts: true`, `apply up` also puts
-them where each kind of workload looks, in a block between
-`# BEGIN wlnet` and `# END wlnet`:
+`<workload>.<node>.<domain>`. Clients have no name: nothing connects to
+them. The names are always in `/etc/wlnet/hosts`. With
+`overlay.hosts: true`, `apply up` also puts them where each kind of
+workload looks, in a block between `# BEGIN wlnet` and `# END wlnet`:
 
 - `/etc/hosts`, read by host processes, `process` workloads and units
   with `NetworkNamespacePath=`. Podman copies it into each container it

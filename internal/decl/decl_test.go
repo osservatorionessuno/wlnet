@@ -252,7 +252,8 @@ func TestDomain(t *testing.T) {
 		"0.0.1": false, "wln.42": false, "42.wln": true, "localhost": false, "wln.localhost": false,
 		"0x1f": false, "wln.0x1f": false, "x0.wln": true, "localhost.wln": true,
 		strings.Repeat("a", 63): true, strings.Repeat("a", 64): false,
-		strings.Repeat("a.", 126) + "a": true, strings.Repeat("a.", 126) + "ab": false,
+		strings.Repeat("a.", 123) + "a": true, strings.Repeat("a.", 126) + "a": false, // node and workload names fit beside it
+		strings.Repeat("a.", 126) + "ab": false,
 	} {
 		_, err := load(t, strings.Replace(valid, `overlay: { prefix: "fdca:cf60:e073::/48" }`,
 			`overlay: { prefix: "fdca:cf60:e073::/48", domain: "`+domain+`" }`, 1))
@@ -362,5 +363,48 @@ flows:
 	}
 	if _, err = load(t, strings.Replace(valid, "b: { index: 2 }", `b: { index: 2, endpoint: "203.0.113.2:51821" }`, 1)); err != nil {
 		t.Errorf("a valid endpoint: %v", err)
+	}
+}
+
+func TestNameLength(t *testing.T) {
+	long, longer := strings.Repeat("a", MaxName), strings.Repeat("a", MaxName+1)
+	if _, err := load(t, strings.ReplaceAll(valid, "web", long)); err != nil {
+		t.Fatalf("a %d-character name: %v", MaxName, err)
+	}
+	for what, yml := range map[string]string{
+		"nodes." + longer:     strings.Replace(strings.Replace(valid, "a: { index: 1 }", longer+": { index: 1 }", 1), "node: a,", "node: "+longer+",", 1),
+		"workloads." + longer: strings.ReplaceAll(valid, "web", longer),
+		"workloads.web.ports": strings.Replace(valid, "http: 80", longer+": 80", 1),
+		"groups." + longer:    valid + "groups: { " + longer + ": [web] }\n",
+		"clients." + longer:   valid + "clients: { " + longer + `: { public_key: "` + clientKey + `" } }` + "\n",
+	} {
+		_, err := load(t, yml)
+		if err == nil || !strings.Contains(err.Error(), what) || !strings.Contains(err.Error(), "longer than 63 characters (names are DNS labels)") {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	// With the domain, a name in hosts files is at most 253 characters.
+	domain := strings.Repeat("d", 63) + "." + strings.Repeat("d", 63) + "." + strings.Repeat("d", 63) + "." + strings.Repeat("d", 60)
+	_, err := load(t, strings.Replace(valid, `overlay: { prefix: "fdca:cf60:e073::/48" }`,
+		`overlay: { prefix: "fdca:cf60:e073::/48", domain: "`+domain+`" }`, 1))
+	if err == nil || !strings.Contains(err.Error(), "workloads.web: its name web with the domain is 256 characters, over 253") {
+		t.Errorf("a name over 253 with the domain: %v", err)
+	}
+	// A workload on several nodes is named per node: exp.a.<domain> is
+	// over 253 where exp.<domain> would not be.
+	domain249 := strings.Repeat("d", 63) + "." + strings.Repeat("d", 63) + "." + strings.Repeat("d", 63) + "." + strings.Repeat("d", 57)
+	_, err = load(t, strings.Replace(strings.Replace(valid, `overlay: { prefix: "fdca:cf60:e073::/48" }`,
+		`overlay: { prefix: "fdca:cf60:e073::/48", domain: "`+domain249+`" }`, 1),
+		"workloads:\n", "workloads:\n  exp: { node: [a, b], kind: netns }\n", 1))
+	if err == nil || !strings.Contains(err.Error(), "workloads.exp: its name exp.a with the domain is 255 characters, over 253") ||
+		strings.Contains(err.Error(), "workloads.web") {
+		t.Errorf("a multi-node workload over 253 with the domain: %v", err)
+	}
+
+	// An invalid domain is reported alone, not again with every name.
+	_, err = load(t, strings.Replace(valid, `overlay: { prefix: "fdca:cf60:e073::/48" }`,
+		`overlay: { prefix: "fdca:cf60:e073::/48", domain: "`+domain+`dd" }`, 1))
+	if err == nil || !strings.Contains(err.Error(), "overlay.domain:") || strings.Contains(err.Error(), "with the domain is") {
+		t.Errorf("an invalid domain: %v", err)
 	}
 }

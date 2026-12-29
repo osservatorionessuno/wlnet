@@ -672,15 +672,12 @@ func Client(d *decl.Declarations, f *decl.Facts, name string) (*plan.ClientConfi
 	return c, nil
 }
 
-// Names maps every node's, workload's and client's name, under the
-// overlay's domain, to its overlay address.
+// Names maps every node's and workload's name, under the overlay's
+// domain, to its overlay address. Clients take no connections, so they
+// have no name.
 func Names(d *decl.Declarations) (map[string]netip.Addr, error) {
 	subnets := nodeSubnets(d)
 	all, err := allocate(d, subnets)
-	if err != nil {
-		return nil, err
-	}
-	clients, err := clientAddresses(d)
 	if err != nil {
 		return nil, err
 	}
@@ -696,9 +693,6 @@ func Names(d *decl.Declarations) (map[string]netip.Addr, error) {
 		for _, w := range all[node] {
 			out[fqdn(w.Host)] = w.Address
 		}
-	}
-	for c, a := range clients {
-		out[fqdn(c)] = a
 	}
 	return out, nil
 }

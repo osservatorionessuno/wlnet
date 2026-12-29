@@ -328,25 +328,43 @@ func loadStrict(path string, out any) error {
 var containerRE = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 var nameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]*$`)
 
-// domainProblem returns why d cannot be the names' suffix in hosts files,
-// or "". The last label must start with a letter, or a name under it could
-// read as an IPv4 address (10.0x1f is 10.0.0.31).
-func domainProblem(d string) string {
+// maxHostname is the longest name in a hosts file, as DNS.
+const maxHostname = 253
+
+// MaxName is the longest name of a node, workload, client, group or port:
+// a DNS label, as names become labels in hosts files (web.node1.wln).
+const MaxName = 63
+
+// checkName returns why n cannot be a name.
+func checkName(n string) error {
+	switch {
+	case !nameRE.MatchString(n):
+		return errors.New("invalid name (lowercase letters, digits, '-')")
+	case len(n) > MaxName:
+		return fmt.Errorf("name longer than %d characters (names are DNS labels)", MaxName)
+	}
+	return nil
+}
+
+// checkDomain returns why d cannot be the names' suffix in hosts files.
+// The last label must start with a letter, or a name under it could read
+// as an IPv4 address (10.0x1f is 10.0.0.31).
+func checkDomain(d string) error {
 	labels := strings.Split(d, ".")
 	for _, l := range labels {
 		if len(l) > 63 || !nameRE.MatchString(l) || strings.HasSuffix(l, "-") {
-			return "not a domain name (labels of a-z, 0-9 and -, at most 63 characters, separated by dots)"
+			return errors.New("not a domain name (labels of a-z, 0-9 and -, at most 63 characters, separated by dots)")
 		}
 	}
 	switch last := labels[len(labels)-1]; {
 	case len(d) > 253:
-		return "longer than 253 characters"
+		return errors.New("longer than 253 characters")
 	case last[0] < 'a' || last[0] > 'z':
-		return "its last label must start with a letter, or names under it could read as IPv4 addresses"
+		return errors.New("its last label must start with a letter, or names under it could read as IPv4 addresses")
 	case last == "localhost":
-		return "localhost names are answered by resolvers themselves, never from a hosts file"
+		return errors.New("localhost names are answered by resolvers themselves, never from a hosts file")
 	}
-	return ""
+	return nil
 }
 
 func hasKey[V any](m map[string]V, k string) bool {
@@ -392,8 +410,11 @@ func (d *Declarations) Validate() error {
 		add("overlay.prefix: fd00::/48 has no random Global ID; generate one (RFC 4193)")
 	}
 
-	if why := domainProblem(o.Domain); o.Domain != "" && why != "" {
-		add("overlay.domain: %q: %s", o.Domain, why)
+	var domainErr error
+	if o.Domain != "" {
+		if domainErr = checkDomain(o.Domain); domainErr != nil {
+			add("overlay.domain: %q: %v", o.Domain, domainErr)
+		}
 	}
 	if o.Hosts && o.Domain == "" {
 		add("overlay.hosts: needs overlay.domain (bare names could shadow the machines' own)")
@@ -436,8 +457,8 @@ func (d *Declarations) Validate() error {
 	byIndex := map[int]string{}
 	for _, name := range slices.Sorted(maps.Keys(d.Nodes)) {
 		n := d.Nodes[name]
-		if !nameRE.MatchString(name) {
-			add("nodes.%s: invalid name (lowercase letters, digits, '-')", name)
+		if err := checkName(name); err != nil {
+			add("nodes.%s: %v", name, err)
 		}
 		if n.Index < 1 || n.Index > maxIndex {
 			add("nodes.%s: index %d out of range 1-%d", name, n.Index, maxIndex)
@@ -451,8 +472,8 @@ func (d *Declarations) Validate() error {
 	for _, name := range slices.Sorted(maps.Keys(d.Workloads)) {
 		w := d.Workloads[name]
 		where := "workloads." + name
-		if !nameRE.MatchString(name) {
-			add("%s: invalid name (lowercase letters, digits, '-')", where)
+		if err := checkName(name); err != nil {
+			add("%s: %v", where, err)
 		}
 		if _, clash := d.Nodes[name]; clash {
 			add("%s: name clashes with a node (they share the overlay's name space)", where)
@@ -507,8 +528,8 @@ func (d *Declarations) Validate() error {
 			add("%s.source: only for kind process", where)
 		}
 		for p, port := range w.Ports {
-			if !nameRE.MatchString(p) {
-				add("%s.ports: invalid port name %q", where, p)
+			if err := checkName(p); err != nil {
+				add("%s.ports: %q: %v", where, p, err)
 			}
 			if port.Port < 1 || port.Port > 65535 {
 				add("%s.ports.%s: %d out of range", where, p, port.Port)
@@ -519,6 +540,40 @@ func (d *Declarations) Validate() error {
 		}
 		if w.Address.IsValid() && (!w.Address.Is6() || w.Address.Is4In6()) {
 			add("%s.address: must be IPv6", where)
+		}
+	}
+
+	// Hosts files name <node>.<domain> and <workload>[.<node>].<domain>,
+	// at most 253 characters each, as DNS. With an invalid domain, only
+	// the domain's error is reported.
+	fqdn := func(n string) string {
+		if o.Domain == "" {
+			return n
+		}
+		return n + "." + o.Domain
+	}
+	for _, name := range slices.Sorted(maps.Keys(d.Nodes)) {
+		if domainErr != nil {
+			break
+		}
+		if l := len(fqdn(name)); l > maxHostname {
+			add("nodes.%s: its name with the domain is %d characters, over %d", name, l, maxHostname)
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(d.Workloads)) {
+		if domainErr != nil {
+			break
+		}
+		w := d.Workloads[name]
+		for _, n := range w.Node.Nodes(d) {
+			host := name
+			if w.Node.Multi() {
+				host += "." + n
+			}
+			if l := len(fqdn(host)); l > maxHostname {
+				add("workloads.%s: its name %s with the domain is %d characters, over %d", name, host, l, maxHostname)
+				break
+			}
 		}
 	}
 
@@ -554,8 +609,8 @@ func (d *Declarations) Validate() error {
 	for _, name := range slices.Sorted(maps.Keys(d.Clients)) {
 		c := d.Clients[name]
 		where := "clients." + name
-		if !nameRE.MatchString(name) {
-			add("%s: invalid name (lowercase letters, digits, '-')", where)
+		if err := checkName(name); err != nil {
+			add("%s: %v", where, err)
 		}
 		if _, clash := d.Nodes[name]; clash {
 			add("%s: name clashes with a node (they share the overlay's name space)", where)
@@ -574,8 +629,8 @@ func (d *Declarations) Validate() error {
 
 	for _, name := range slices.Sorted(maps.Keys(d.Groups)) {
 		where := "groups." + name
-		if !nameRE.MatchString(name) {
-			add("%s: invalid name (lowercase letters, digits, '-')", where)
+		if err := checkName(name); err != nil {
+			add("%s: %v", where, err)
 		}
 		switch {
 		case hasKey(d.Nodes, name):

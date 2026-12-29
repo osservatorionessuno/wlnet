@@ -415,15 +415,28 @@ func block(b *strings.Builder, kind, name, typ string, elems []element) {
 			}
 			// A map element's comment goes after its key.
 			key, value, isMap := strings.Cut(e.value, " : ")
+			comment := clip(e.workload)
 			if kind == "map" && isMap {
-				fmt.Fprintf(b, "\t\t\t%s comment %q : %s%s\n", key, e.workload, value, sep)
+				fmt.Fprintf(b, "\t\t\t%s comment %q : %s%s\n", key, comment, value, sep)
 			} else {
-				fmt.Fprintf(b, "\t\t\t%s comment %q%s\n", e.value, e.workload, sep)
+				fmt.Fprintf(b, "\t\t\t%s comment %q%s\n", e.value, comment, sep)
 			}
 		}
 		b.WriteString("\t\t}\n")
 	}
 	b.WriteString("\t}\n")
+}
+
+// maxComment is the longest element comment nft takes; a longer one fails
+// the whole ruleset.
+const maxComment = 128
+
+// clip cuts c to maxComment: comments only label elements.
+func clip(c string) string {
+	if len(c) <= maxComment {
+		return c
+	}
+	return c[:maxComment]
 }
 
 func elements(items []string) string {

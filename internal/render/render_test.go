@@ -341,11 +341,11 @@ const aliceKey = "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
 func TestClientFiles(t *testing.T) {
 	d, f := labtest.Load(t)
 	d.Clients = map[string]decl.Client{"alice": {PublicKey: aliceKey}}
-	names, err := compile.Names(d)
+	_, _, clients, err := compile.Addresses(d)
 	if err != nil {
 		t.Fatal(err)
 	}
-	alice := names["alice.wln"].String()
+	alice := clients["alice"].String()
 	files := filesOf(t, d, f, "n1")
 	contains(t, files, "etc/wlnet/wireguard.conf",
 		"# client alice\n[Peer]\nPublicKey = "+aliceKey+"\nAllowedIPs = "+alice+"/128\n")
@@ -361,7 +361,7 @@ func TestClientFiles(t *testing.T) {
 		"type filter hook postrouting priority filter; policy accept;\n\t\tip6 daddr fdca:cf60:e073::/64 jump to_client",
 		"chain to_client {\n\t\tct state established,related accept\n\t\tmeta l4proto ipv6-icmp accept\n\t\tcounter name \"client_drops\" drop",
 		"counter client_drops {}")
-	contains(t, files, "etc/wlnet/hosts", alice+"\talice.wln")
+	lacks(t, files, "etc/wlnet/hosts", alice) // clients have no name
 	// Whatever the policy mode.
 	d.Policy.Mode = decl.PolicyOff
 	contains(t, filesOf(t, d, f, "n1"), "etc/wlnet/wlnet.nft", "jump to_client")
@@ -405,5 +405,55 @@ func TestClientFiles(t *testing.T) {
 	}
 	if strings.Contains(merge, "Endpoint") || strings.Contains(merge, "PrivateKey") {
 		t.Errorf("client -merge: only additions, got:\n%s", merge)
+	}
+}
+
+// nft refuses an element comment over 128 characters, and with it the
+// whole ruleset: flows between long names are labelled cut short.
+func TestLongCommentsClipped(t *testing.T) {
+	d, f := labtest.Load(t)
+	long := strings.Repeat("w", decl.MaxName)
+	w := d.Workloads["web"]
+	delete(d.Workloads, "web")
+	d.Workloads[long] = w
+	for i, fl := range d.Flows {
+		for j, s := range fl.From {
+			if s == "web" {
+				d.Flows[i].From[j] = long
+			}
+		}
+	}
+	// web -> app becomes a 135-character comment.
+	long2 := strings.Repeat("a", decl.MaxName)
+	d.Workloads[long2] = d.Workloads["app"]
+	delete(d.Workloads, "app")
+	for i, fl := range d.Flows {
+		for j, s := range fl.From {
+			if s == "app" {
+				d.Flows[i].From[j] = long2
+			}
+		}
+		for j, s := range fl.To {
+			if s == "app:http" {
+				d.Flows[i].To[j] = long2 + ":http"
+			}
+		}
+	}
+	nft := string(filesOf(t, d, f, "n1")["etc/wlnet/wlnet.nft"].Data)
+	n := 0
+	for _, line := range strings.Split(nft, "\n") {
+		if i := strings.Index(line, ` comment "`); i >= 0 {
+			c := line[i+len(` comment "`):]
+			c = c[:strings.Index(c, `"`)]
+			if len(c) > maxComment {
+				t.Errorf("comment of %d characters: %s", len(c), line)
+			}
+			if len(c) == maxComment {
+				n++
+			}
+		}
+	}
+	if n == 0 {
+		t.Errorf("no comment reached %d characters, so none was clipped:\n%s", maxComment, nft)
 	}
 }

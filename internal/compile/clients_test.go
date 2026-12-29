@@ -43,6 +43,16 @@ func TestClientAddresses(t *testing.T) {
 	if err != nil || clients["alice"] != h["alice"] {
 		t.Fatalf("Addresses: %v %v", clients, err)
 	}
+	// Clients take no connections: no name resolves to one.
+	names, err := Names(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for n, a := range names {
+		if ClientSubnet(d).Contains(a) {
+			t.Errorf("name %s for a client's address %s", n, a)
+		}
+	}
 }
 
 func TestClientsOnEveryNode(t *testing.T) {
