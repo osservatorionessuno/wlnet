@@ -353,9 +353,10 @@ func TestClientFiles(t *testing.T) {
 		"route replace fdca:cf60:e073::/64 dev wlnwg src fdca:cf60:e073:1::1 proto 47")
 	nft := string(files["etc/wlnet/wlnet.nft"].Data)
 	set := nft[strings.Index(nft, "set peer_subnets {"):]
-	if set = set[:strings.Index(set, "}")]; !strings.Contains(set, alice+"/128") || strings.Contains(set, "fdca:cf60:e073::/64") {
-		t.Errorf("peer_subnets: want alice's address and no more of the clients' /64:\n%s", set)
+	if set = set[:strings.Index(set, "}")]; strings.Contains(set, "fdca:cf60:e073::") {
+		t.Errorf("peer_subnets: the clients' subnet in the set itself:\n%s", set)
 	}
+	contains(t, files, "etc/wlnet/wlnet.nft", "\nadd element inet wlnet peer_subnets { "+alice+"/128 }\n")
 	contains(t, files, "etc/wlnet/wlnet.nft",
 		"type filter hook postrouting priority filter; policy accept;\n\t\tip6 daddr fdca:cf60:e073::/64 jump to_client",
 		"chain to_client {\n\t\tct state established,related accept\n\t\tmeta l4proto ipv6-icmp accept\n\t\tcounter name \"client_drops\" drop",
@@ -391,5 +392,18 @@ func TestClientFiles(t *testing.T) {
 	}
 	if strings.Count(conf, "[Peer]") != 3 {
 		t.Errorf("client config: want a peer per node:\n%s", conf)
+	}
+	merge := ClientMerge(c).String()
+	for _, want := range []string{
+		"# [Interface]: add to Address, and keep MTU at most 1440\nAddress = " + alice + "/128\n",
+		"\n# n2, the [Peer] with PublicKey = " + f.Nodes["n2"].WireGuardPublicKey +
+			": add to AllowedIPs, and keep\n# PersistentKeepalive set: nodes never start a session\nAllowedIPs = fdca:cf60:e073:2::/64\n",
+	} {
+		if !strings.Contains(merge, want) {
+			t.Errorf("client -merge: missing %q in:\n%s", want, merge)
+		}
+	}
+	if strings.Contains(merge, "Endpoint") || strings.Contains(merge, "PrivateKey") {
+		t.Errorf("client -merge: only additions, got:\n%s", merge)
 	}
 }

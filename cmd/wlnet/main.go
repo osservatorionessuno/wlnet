@@ -31,6 +31,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"slices"
+	"strings"
 	"syscall"
 
 	"github.com/osservatorionessuno/wlnet/internal/apply"
@@ -96,7 +97,7 @@ func main() {
 func usage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "usage: wlnet compile -d decl.yml -f facts.yml -n NODE [-o DIR] [-plan]\n"+
 		"       wlnet hosts -d decl.yml [-json]\n"+
-		"       wlnet client -d decl.yml -f facts.yml -c CLIENT\n"+
+		"       wlnet client -d decl.yml -f facts.yml -c CLIENT [-merge]\n"+
 		"       wlnet facts -d decl.yml -n NODE [-interface IF] [-underlay ADDR/LEN] [-key FILE] [-genkey]\n"+
 		"       wlnet apply [-d DIR] [-state DIR] [-run-user DIR] [-node NODE] [-retry] up|down\n"+
 		"       wlnet watch [-d DIR] [-state DIR] [-run-user DIR]\n"+
@@ -222,6 +223,7 @@ func cmdClient(args []string) error {
 	declPath := fs.String("d", "", "declarations file")
 	factsPath := fs.String("f", "", "facts file")
 	name := fs.String("c", "", "client to print the configuration of")
+	merge := fs.Bool("merge", false, "print only what a device already peered with every node adds to its configuration")
 	_ = fs.Parse(args)
 	if *declPath == "" || *factsPath == "" || *name == "" {
 		fs.Usage()
@@ -238,6 +240,18 @@ func cmdClient(args []string) error {
 	c, err := compile.Client(d, f, *name)
 	if err != nil {
 		return err
+	}
+	if *merge && d.Transport.Link == "" {
+		return errors.New("-merge is for a device already peered over transport.link; without one, wlnet adds the peers itself")
+	}
+	if *merge {
+		_, err = fmt.Print(render.ClientMerge(c))
+		return err
+	}
+	if missing := c.NoEndpoint(); len(missing) > 0 {
+		return fmt.Errorf("no endpoint for %s: over transport.link, clients reach a node at "+
+			"nodes.<name>.endpoint; declare one, or use -merge on a device already peered with every node",
+			strings.Join(missing, ", "))
 	}
 	_, err = fmt.Print(render.ClientConf(c))
 	return err

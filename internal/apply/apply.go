@@ -273,7 +273,17 @@ func (a *Applier) up(p *plan.Plan, waiting *[]string) error {
 	fresh, linkErr := a.createLinks(p)
 	_, old := a.kernelBefore(6, 17)
 	unhooked := errors.Is(linkErr, errNoTransport) && old
-	err := a.loadFilter(unhooked)
+	missing, readErr := a.MissingClients(p)
+	err := a.loadFilter(unhooked, missing)
+	if err == nil && readErr != nil {
+		a.notice("clients: %v, so no client's address is accepted", readErr)
+	} else if err == nil {
+		// Only once loaded: a failed load leaves the table in force.
+		for _, c := range missing {
+			a.notice("client %s: %s is not in its peer's AllowedIPs on %s as its own /128, so nothing from it is accepted; "+
+				"add it there, then apply", c.Workload, netip.PrefixFrom(c.Addr, 128), p.WireGuard.Link)
+		}
+	}
 	if err != nil && linkErr != nil {
 		err = errors.Join(linkErr, err)
 	}
@@ -562,7 +572,7 @@ func withCounters(ruleset string, counts map[string][2]uint64) string {
 // table whose rules were flushed still exists. The counters' current values
 // are carried into the new ruleset. A digest of the loaded table is kept
 // for wlnet check.
-func (a *Applier) loadFilter(unhooked bool) error {
+func (a *Applier) loadFilter(unhooked bool, missing []plan.Spoof) error {
 	b, err := os.ReadFile(filepath.Join(a.Dir, "wlnet.nft"))
 	if err != nil {
 		return err
@@ -582,6 +592,9 @@ func (a *Applier) loadFilter(unhooked bool) error {
 	}
 	if unhooked {
 		ruleset = egressHookRE.ReplaceAllString(ruleset, "")
+	}
+	for _, c := range missing {
+		ruleset = strings.Replace(ruleset, render.ClientElement(c)+"\n", "", 1)
 	}
 	if err := load(ruleset); err != nil {
 		return a.kernelHint(err)
@@ -1039,24 +1052,22 @@ func (a *Applier) transport(p *plan.Plan) (bool, error) {
 	return fresh, a.ip("link", "set", plan.WireGuardLink, "up")
 }
 
-// verifyLink checks, without changing it, that each peer of an external
-// WireGuard link has its node's prefixes in AllowedIPs.
+// verifyLink checks, without changing it, that each node's peer on an
+// external WireGuard link has its node's prefixes in AllowedIPs. Clients
+// missing there only lose their addresses at entry (MissingClients).
 func (a *Applier) verifyLink(wg *plan.WireGuard) error {
 	if a.ip("link", "show", wg.Link) != nil {
 		return fmt.Errorf("transport link %s does not exist", wg.Link)
 	}
-	out, err := a.Run.Run("wg", "show", wg.Link, "allowed-ips")
+	allowed, err := a.linkAllowedIPs(wg.Link)
 	if err != nil {
 		return err
 	}
-	allowed := map[string][]string{}
-	for _, line := range strings.Split(out, "\n") {
-		if f := strings.Fields(line); len(f) > 0 {
-			allowed[f[0]] = f[1:]
-		}
-	}
 	var missing []string
 	for _, peer := range wg.Peers {
+		if peer.Client != "" {
+			continue
+		}
 		for _, pfx := range peer.AllowedIPs {
 			if !slices.Contains(allowed[peer.PublicKey], pfx.String()) {
 				missing = append(missing, peer.Node+":"+pfx.String())
@@ -1069,6 +1080,45 @@ func (a *Applier) verifyLink(wg *plan.WireGuard) error {
 			"through a hub is not its node's)", wg.Link, strings.Join(missing, " "), wg.Link)
 	}
 	return nil
+}
+
+// linkAllowedIPs maps each peer of link to its AllowedIPs, as wg prints
+// them.
+func (a *Applier) linkAllowedIPs(link string) (map[string][]string, error) {
+	out, err := a.Run.Run("wg", "show", link, "allowed-ips")
+	if err != nil {
+		return nil, err
+	}
+	allowed := map[string][]string{}
+	for _, line := range strings.Split(out, "\n") {
+		if f := strings.Fields(line); len(f) > 0 {
+			allowed[f[0]] = f[1:]
+		}
+	}
+	return allowed, nil
+}
+
+// MissingClients returns the clients whose peer on an external WireGuard
+// link lacks their address. If the link cannot be read, it returns all of
+// them and why. Their addresses are not accepted from the transport:
+// another peer covering one could send as its client.
+func (a *Applier) MissingClients(p *plan.Plan) ([]plan.Spoof, error) {
+	wg := p.WireGuard
+	if wg == nil || !wg.External || len(p.Identity.Clients) == 0 {
+		return nil, nil
+	}
+	allowed, err := a.linkAllowedIPs(wg.Link)
+	if err != nil {
+		return p.Identity.Clients, fmt.Errorf("cannot read %s: %w", wg.Link, err)
+	}
+	var missing []plan.Spoof
+	for _, c := range p.Identity.Clients {
+		i := slices.IndexFunc(wg.Peers, func(pe plan.Peer) bool { return pe.Client == c.Workload })
+		if i < 0 || !slices.Contains(allowed[wg.Peers[i].PublicKey], netip.PrefixFrom(c.Addr, 128).String()) {
+			missing = append(missing, c)
+		}
+	}
+	return missing, nil
 }
 
 // namespaces wires every netns workload and removes this node's stale

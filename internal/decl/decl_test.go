@@ -338,7 +338,7 @@ flows:
 
 	_, err = load(t, strings.Replace(valid, "transport: { mode: wireguard }",
 		"transport: { mode: wireguard, link: wg0 }\nclients: { alice: { public_key: \""+clientKey+"\" } }", 1))
-	if err == nil || !strings.Contains(err.Error(), "clients: only with mode wireguard, without transport.link") {
+	if err != nil {
 		t.Fatalf("clients with transport.link: %v", err)
 	}
 	_, err = load(t, strings.Replace(valid, "b: { index: 2 }", `b: { index: 2, endpoint: "203.0.113.2:0" }`, 1))

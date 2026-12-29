@@ -67,13 +67,11 @@ func TestClientsOnEveryNode(t *testing.T) {
 			}
 		}
 		// Each client's own address, and no other client source.
-		for _, c := range []string{"alice", "bob"} {
-			if !slices.Contains(p.Identity.PeerSubnets, netip.PrefixFrom(h[c], 128)) {
-				t.Errorf("%s: peer subnets %v lack %s's address", node, p.Identity.PeerSubnets, c)
-			}
+		if want := []plan.Spoof{{Workload: "alice", Addr: h["alice"]}, {Workload: "bob", Addr: h["bob"]}}; !slices.Equal(p.Identity.Clients, want) {
+			t.Errorf("%s: clients %+v, want %+v", node, p.Identity.Clients, want)
 		}
-		if slices.ContainsFunc(p.Identity.PeerSubnets, func(s netip.Prefix) bool { return s.Bits() < 128 && s.Overlaps(clients) }) {
-			t.Errorf("%s: peer subnets %v accept more of the clients' /64 than their addresses", node, p.Identity.PeerSubnets)
+		if slices.ContainsFunc(p.Identity.PeerSubnets, func(s netip.Prefix) bool { return s.Overlaps(clients) }) {
+			t.Errorf("%s: peer subnets %v accept the clients' subnet", node, p.Identity.PeerSubnets)
 		}
 		i := slices.IndexFunc(p.Routes, func(r plan.Route) bool { return r.Dst == clients })
 		if i < 0 || p.Routes[i].Dev != plan.WireGuardLink || p.Routes[i].Src != p.NodeAddress {
@@ -179,4 +177,30 @@ func TestClientKeyIsNotANodes(t *testing.T) {
 	setFacts(f, "n2", func(nf *decl.NodeFacts) { nf.WireGuardPublicKey = bobKey })
 	_, err := Compile(d, f, "n1")
 	wantErr(t, err, "facts.nodes.n2.wireguard_public_key: client bob has the same key")
+}
+
+func TestClientsOverLink(t *testing.T) {
+	d, f := withClients(t)
+	d.Transport.Link = "wg0"
+	for n := range f.Nodes {
+		setFacts(f, n, func(nf *decl.NodeFacts) { nf.Underlay, nf.LinkMTU = netip.Prefix{}, 1380 })
+	}
+	// Nodes carry the client peers for apply to check, and the route.
+	p := mustCompile(t, d, f, "n1")
+	if !p.WireGuard.External || !slices.ContainsFunc(p.WireGuard.Peers, func(pe plan.Peer) bool { return pe.Client == "alice" }) ||
+		!slices.ContainsFunc(p.Routes, func(r plan.Route) bool { return r.Dst == ClientSubnet(d) && r.Dev == "wg0" }) {
+		t.Fatalf("over wg0: peers %+v, routes %+v", p.WireGuard.Peers, p.Routes)
+	}
+	// A client reaches only nodes with a declared endpoint, at the link's MTU.
+	n := d.Nodes["n2"]
+	n.Endpoint = "203.0.113.12:51821"
+	d.Nodes["n2"] = n
+	c, err := Client(d, f, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MTU != 1380 || c.Peers[1].Endpoint != netip.MustParseAddrPort(n.Endpoint) ||
+		!slices.Equal(c.NoEndpoint(), []string{"n1", "n3"}) {
+		t.Fatalf("config %+v, no endpoint %v", c, c.NoEndpoint())
+	}
 }

@@ -68,6 +68,7 @@ func Run(a *apply.Applier, p *plan.Plan) []Finding {
 	c.ruleset()
 	c.applied()
 	c.peers()
+	c.clients()
 	if len(p.Namespaces) > 0 {
 		c.forwarding()
 	}
@@ -216,6 +217,76 @@ func (c *checker) peers() {
 			c.ok("peer %s (%s): reachable", n, addr)
 		}
 	}
+}
+
+// clients checks, over a link wlnet does not manage, that each client's
+// peer there carries its address, and that apply has since accepted it.
+func (c *checker) clients() {
+	wg := c.p.WireGuard
+	if wg == nil || !wg.External || len(c.p.Identity.Clients) == 0 {
+		return
+	}
+	missing, err := c.a.MissingClients(c.p)
+	if err != nil {
+		c.warn("clients: %v, so whether each client's peer carries its address is unknown", err)
+		return
+	}
+	accepted := c.acceptedSources()
+	for _, cl := range c.p.Identity.Clients {
+		addr := netip.PrefixFrom(cl.Addr, 128)
+		switch onLink := !slices.Contains(missing, cl); {
+		case !onLink && accepted[cl.Addr]:
+			// Another peer covering the address could send as the client.
+			c.warn("client %s: %s is accepted, but no longer in its peer's AllowedIPs on %s: "+
+				"run wlnet apply up", cl.Workload, addr, wg.Link)
+		case !onLink:
+			c.warn("client %s: %s is not in its peer's AllowedIPs on %s as its own /128, so nothing from it is accepted: "+
+				"add it there, then apply", cl.Workload, addr, wg.Link)
+		case !accepted[cl.Addr]:
+			c.warn("client %s: %s is on its peer on %s, but no apply has accepted it yet: run wlnet apply up", cl.Workload, addr, wg.Link)
+		default:
+			c.ok("client %s: on %s", cl.Workload, wg.Link)
+		}
+	}
+}
+
+// acceptedSources returns the single addresses in the loaded peer_subnets
+// set, as nft lists its elements.
+func (c *checker) acceptedSources() map[netip.Addr]bool {
+	out, err := c.a.Run.Run("nft", "-j", "list", "set", "inet", plan.Table, "peer_subnets")
+	if err != nil {
+		return nil
+	}
+	var doc struct {
+		Nftables []struct {
+			Set *struct {
+				Elem []json.RawMessage `json:"elem"`
+			} `json:"set"`
+		} `json:"nftables"`
+	}
+	if json.Unmarshal([]byte(out), &doc) != nil {
+		return nil
+	}
+	got := map[netip.Addr]bool{}
+	for _, o := range doc.Nftables {
+		if o.Set == nil {
+			continue
+		}
+		for _, raw := range o.Set.Elem {
+			// A bare address, or one with a comment; prefixes are nodes'.
+			var s string
+			var e struct {
+				Elem struct{ Val string } `json:"elem"`
+			}
+			if json.Unmarshal(raw, &s) != nil && json.Unmarshal(raw, &e) == nil {
+				s = e.Elem.Val
+			}
+			if a, err := netip.ParseAddr(s); err == nil {
+				got[a] = true
+			}
+		}
+	}
+	return got
 }
 
 func (c *checker) forwarding() {

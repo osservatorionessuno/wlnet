@@ -181,6 +181,14 @@ answers same-machine clients only if it uses `IPV6_PKTINFO`: otherwise
 its reply leaves from the client's address, which the rewrite cannot
 match (`wlnet check` notes such listeners).
 
+**A WireGuard link managed elsewhere.** With `transport.link`, the
+link's owner binds each machine's `/64` and each client's address to
+its key. `apply` enforces that binding each time it runs, and `wlnet
+check` reports a client accepted whose peer no longer carries its
+address. In between, if the owner takes an address off its peer while
+another peer covers it, such as a hub with `::/0`, that peer can send as
+its owner until the next `apply`.
+
 **Sources, not listeners.** The rules control who sends from an address,
 not who listens on it. Any user may bind a stopped `process` workload's
 address and port, but no client is fooled, on another machine or the

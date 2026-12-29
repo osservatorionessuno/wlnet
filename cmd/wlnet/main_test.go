@@ -112,4 +112,26 @@ func TestClientCommand(t *testing.T) {
 	if _, _, code := wlnet(t, "client", "-d", d, "-f", facts); code != 2 {
 		t.Errorf("without -c: exit %d, want 2", code)
 	}
+	if _, stderr, code := wlnet(t, "client", "-d", d, "-f", facts, "-c", "alice", "-merge"); code != 1 ||
+		!strings.Contains(stderr, "-merge is for a device already peered over transport.link") {
+		t.Errorf("-merge without a link: exit %d, %s", code, stderr)
+	}
+
+	// Over transport.link, a full configuration needs every node's
+	// endpoint; -merge needs none.
+	b, err := os.ReadFile(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d, []byte(strings.Replace(string(b), "  mode: wireguard ", "  mode: wireguard\n  link: wg0 ", 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, stderr, code := wlnet(t, "client", "-d", d, "-f", facts, "-c", "alice"); code != 1 ||
+		!strings.Contains(stderr, "no endpoint for n1, n2, n3") {
+		t.Errorf("over a link without endpoints: exit %d, %s", code, stderr)
+	}
+	if out, stderr, code := wlnet(t, "client", "-d", d, "-f", facts, "-c", "alice", "-merge"); code != 0 ||
+		!strings.Contains(out, "add to AllowedIPs") {
+		t.Errorf("-merge over a link: exit %d\n%s%s", code, out, stderr)
+	}
 }

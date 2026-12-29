@@ -262,8 +262,8 @@ flows:
 ```
 
 A client, such as a laptop, is a WireGuard peer of every node
-(`transport.mode: wireguard`, without `transport.link`). Its address is
-`<prefix>:0::/64` plus a hash of its name.
+(`transport.mode: wireguard`). Its address is `<prefix>:0::/64` plus a
+hash of its name.
 
 Declare the public key of a key made on the device (`wg genkey`), deploy
 every node, then print the device's `wg-quick` configuration and fill in
@@ -275,9 +275,18 @@ wlnet client -d decl.yml -f facts.yml -c alice > wlnet.conf
 
 - A client reaches only what flows from it allow (in policy
   `enforce`), and the machines send it only replies and ICMPv6.
-- It must reach every node's WireGuard port, at the node's underlay or
-  `nodes.<name>.endpoint`.
+- It must reach every node's WireGuard port, at
+  `nodes.<name>.endpoint`, or else at the node's underlay (not known
+  with `transport.link`).
 - Removing it and deploying every node revokes it.
+
+Over a WireGuard mesh you already run (`transport.link`), wlnet does not
+add the client's peer: in the tool that manages the link, add the
+client's address (from `wlnet hosts`) to its peer on every node, as for
+the nodes' `/64`s ([adopting](adopting.md#an-existing-wireguard-mesh)).
+A device already peered with every node keeps its key: declare its
+current public key, and print its additions with `wlnet client
+-merge`.
 
 In `from`, a group stands for each member; in `to`, for every port of
 each member.
