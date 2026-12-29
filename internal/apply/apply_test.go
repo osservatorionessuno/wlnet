@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -979,6 +980,89 @@ func TestExternalLink(t *testing.T) {
 	run.fail = []string{"ip link show wg0"}
 	if err := a.Up(p); err == nil || !strings.Contains(err.Error(), "transport link wg0 does not exist") {
 		t.Fatalf("want a missing-link refusal, got %v", err)
+	}
+}
+
+func TestExternalLinkClients(t *testing.T) {
+	// Over a link wlnet does not manage, a client's address is accepted
+	// from the transport only while its own peer there carries it: else
+	// another peer covering it, here a hub with ::/0, could send as it.
+	const aliceKey, hubKey = "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=", "aGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGg="
+	a, p, run, log := setup(t, "n1", func(d *decl.Declarations) {
+		d.Transport.Link = "wg0"
+		d.Clients = map[string]decl.Client{"alice": {PublicKey: aliceKey}}
+	})
+	keys := map[string]string{}
+	for _, peer := range p.WireGuard.Peers {
+		keys[peer.Node] = peer.PublicKey
+	}
+	alice := netip.PrefixFrom(p.Identity.Clients[0].Addr, 128).String()
+	element := render.ClientElement(p.Identity.Clients[0])
+	nodes := keys["n2"] + "\tfdca:cf60:e073:2::/64\n" + keys["n3"] + "\tfdca:cf60:e073:3::/64\n" + hubKey + "\t::/0\n"
+	loaded := func() string {
+		b, err := os.ReadFile(a.state(loadedFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+
+	run.out["wg show wg0 allowed-ips"] = nodes + aliceKey + "\t10.0.100.200/32\n"
+	if err := a.Up(p); err != nil {
+		t.Fatalf("a client missing from the link: %v", err)
+	}
+	if strings.Contains(loaded(), element) || !strings.Contains(log.String(), "client alice: "+alice+" is not in its peer's AllowedIPs on wg0") {
+		t.Errorf("alice missing: element loaded %v, notice %q", strings.Contains(loaded(), element), log.String())
+	}
+	// A failed load leaves the table in force, which may accept alice: no
+	// notice says otherwise.
+	run.fail = []string{"nft -f " + a.state(loadedFile)}
+	log.Reset()
+	_ = a.Up(p)
+	if strings.Contains(log.String(), "client alice") {
+		t.Errorf("a notice after a failed load: %q", log.String())
+	}
+	run.fail = nil
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	// Read before the filter loads.
+	if i, j := run.index("wg show wg0 allowed-ips"), run.index("nft -f "+a.state(loadedFile)); i < 0 || j < 0 || i > j {
+		t.Errorf("the link is read at %d, the filter loaded at %d", i, j)
+	}
+
+	// Only as its own /128: a peer carrying the clients' /64 could send as
+	// every client.
+	run.out["wg show wg0 allowed-ips"] = nodes + aliceKey + "\tfdca:cf60:e073::/64\n"
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(loaded(), element) {
+		t.Error("alice's address loaded with her peer carrying only the clients' /64")
+	}
+
+	// Its peer may carry addresses of its own beside it.
+	run.out["wg show wg0 allowed-ips"] = nodes + aliceKey + "\t10.0.100.200/32 " + alice + "\n"
+	log.Reset()
+	if err := a.Up(p); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(loaded(), element) || strings.Contains(log.String(), "client alice") {
+		t.Errorf("alice on the link: element loaded %v, notice %q", strings.Contains(loaded(), element), log.String())
+	}
+	run.lacks(t, "wg syncconf", "wg set")
+	b, err := os.ReadFile(filepath.Join(a.Dir, plan.RoutesBatch))
+	if err != nil || !strings.Contains(string(b), "route replace fdca:cf60:e073::/64 dev wg0 src fdca:cf60:e073:1::1 proto 47") {
+		t.Errorf("no route to the clients over wg0: %v\n%s", err, b)
+	}
+
+	// An unreadable link counts every client missing, said once.
+	run.fail = []string{"wg show wg0 allowed-ips"}
+	log.Reset()
+	_ = a.Up(p)
+	if strings.Contains(loaded(), element) || !strings.Contains(log.String(), "clients: cannot read wg0") ||
+		strings.Contains(log.String(), "client alice") {
+		t.Errorf("link unreadable: element loaded %v, notices %q", strings.Contains(loaded(), element), log.String())
 	}
 }
 

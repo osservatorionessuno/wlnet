@@ -145,22 +145,13 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		}
 
 	case decl.ModeWireGuard:
-		p.MTU = wireGuardMTU(d, f)
+		p.MTU = overlayMTU(d, f)
 		wg := &plan.WireGuard{
 			Link:       plan.WireGuardLink,
 			ListenPort: orDefault(self.WireGuardPort, defaultWireGuardPort),
 		}
 		if l := d.Transport.Link; l != "" {
 			wg = &plan.WireGuard{Link: l, External: true}
-			p.MTU = 0
-			for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
-				if m := orDefault(f.Nodes[n].LinkMTU, defaultLinkMTU); p.MTU == 0 || m < p.MTU {
-					p.MTU = m
-				}
-			}
-			if d.Transport.MTU != 0 {
-				p.MTU = d.Transport.MTU
-			}
 		} else {
 			p.Links = append(p.Links, plan.Link{Name: plan.WireGuardLink, Kind: "wireguard", MTU: p.MTU})
 		}
@@ -292,7 +283,7 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 	// Each client's own address: a source no declared client holds is not
 	// accepted from the transport.
 	for _, c := range slices.Sorted(maps.Keys(clients)) {
-		id.PeerSubnets = append(id.PeerSubnets, netip.PrefixFrom(clients[c], 128))
+		id.Clients = append(id.Clients, plan.Spoof{Workload: c, Addr: clients[c]})
 	}
 	if len(clients) > 0 {
 		id.ClientSubnet = ClientSubnet(d)
@@ -325,6 +316,21 @@ func Compile(d *decl.Declarations, f *decl.Facts, node string) (*plan.Plan, erro
 		return nil, errors.Join(errs...)
 	}
 	return p, nil
+}
+
+// overlayMTU is the overlay MTU in wireguard mode: transport.mtu if set,
+// else over transport.link the smallest link_mtu, else wireGuardMTU.
+func overlayMTU(d *decl.Declarations, f *decl.Facts) int {
+	if d.Transport.Link == "" || d.Transport.MTU != 0 {
+		return wireGuardMTU(d, f)
+	}
+	mtu := 0
+	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
+		if m := orDefault(f.Nodes[n].LinkMTU, defaultLinkMTU); mtu == 0 || m < mtu {
+			mtu = m
+		}
+	}
+	return mtu
 }
 
 // wireGuardMTU is the overlay MTU over wlnet's WireGuard link: the
@@ -630,7 +636,9 @@ func clientAddresses(d *decl.Declarations) (map[string]netip.Addr, error) {
 }
 
 // Client returns client name's side of the overlay: every node as a peer,
-// reached at its declared endpoint, or else at its underlay address.
+// reached at its declared endpoint, or else at its underlay address. Over
+// transport.link only declared endpoints are known; a peer without one
+// has none.
 func Client(d *decl.Declarations, f *decl.Facts, name string) (*plan.ClientConfig, error) {
 	if err := d.Validate(); err != nil {
 		return nil, err
@@ -645,7 +653,7 @@ func Client(d *decl.Declarations, f *decl.Facts, name string) (*plan.ClientConfi
 	if err != nil {
 		return nil, err
 	}
-	c := &plan.ClientConfig{Name: name, Address: clients[name], MTU: wireGuardMTU(d, f)}
+	c := &plan.ClientConfig{Name: name, Address: clients[name], MTU: overlayMTU(d, f)}
 	if c.MTU < minIPv6MTU {
 		return nil, fmt.Errorf("overlay MTU %d is below IPv6's minimum of %d", c.MTU, minIPv6MTU)
 	}
@@ -653,7 +661,7 @@ func Client(d *decl.Declarations, f *decl.Facts, name string) (*plan.ClientConfi
 	for _, n := range slices.Sorted(maps.Keys(d.Nodes)) {
 		nf := f.Nodes[n]
 		e := d.Nodes[n].ClientEndpoint()
-		if !e.IsValid() {
+		if !e.IsValid() && d.Transport.Link == "" {
 			e = netip.AddrPortFrom(nf.Underlay.Addr(), uint16(orDefault(nf.WireGuardPort, defaultWireGuardPort)))
 		}
 		c.Peers = append(c.Peers, plan.Peer{

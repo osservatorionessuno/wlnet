@@ -148,9 +148,13 @@ type Identity struct {
 	// TransportLink is the only non-local interface overlay traffic may
 	// arrive on: wlnwg, or the underlay interface in routed mode.
 	TransportLink string
-	// PeerSubnets are the other nodes' /64s and each client's address, the
-	// only sources accepted from the transport.
+	// PeerSubnets are the other nodes' /64s and, with Clients, the only
+	// sources accepted from the transport.
 	PeerSubnets []netip.Prefix
+	// Clients lists each client's address, accepted from the transport
+	// beside PeerSubnets. Over transport.link apply leaves out those whose
+	// peer on the link lacks them.
+	Clients []Spoof `json:",omitempty"`
 	// UserSpoof lists process workloads, whose addresses may leave the
 	// node only from sockets of their uid.
 	UserSpoof []Spoof
@@ -331,6 +335,18 @@ type ClientConfig struct {
 	Address netip.Addr
 	MTU     int
 	Peers   []Peer
+}
+
+// NoEndpoint lists the nodes the configuration has no endpoint for: over
+// transport.link, those without nodes.<name>.endpoint.
+func (c *ClientConfig) NoEndpoint() []string {
+	var out []string
+	for _, p := range c.Peers {
+		if !p.Endpoint.IsValid() {
+			out = append(out, p.Node)
+		}
+	}
+	return out
 }
 
 // ClientKeepalive keeps a client's sessions, and the NAT mappings in front

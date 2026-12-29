@@ -522,7 +522,7 @@ func (d *Declarations) Validate() error {
 		}
 	}
 
-	wireguard := d.Transport.Mode == ModeWireGuard && d.Transport.Link == ""
+	wireguard := d.Transport.Mode == ModeWireGuard
 	for _, name := range slices.Sorted(maps.Keys(d.Nodes)) {
 		s := d.Nodes[name].Endpoint
 		if s == "" {
@@ -532,7 +532,7 @@ func (d *Declarations) Validate() error {
 		a := e.Addr()
 		switch {
 		case !wireguard:
-			add("nodes.%s.endpoint: only with mode wireguard, without transport.link (clients use it)", name)
+			add("nodes.%s.endpoint: only with mode wireguard (clients use it)", name)
 		case err != nil:
 			add("nodes.%s.endpoint: %q is not an address and port, such as 203.0.113.10:51820 "+
 				"or [2001:db8::10]:51820 (names are not supported)", name, s)
@@ -548,7 +548,7 @@ func (d *Declarations) Validate() error {
 	}
 
 	if len(d.Clients) > 0 && !wireguard {
-		add("clients: only with mode wireguard, without transport.link (each client is a peer of wlnet's link)")
+		add("clients: only with mode wireguard (each client is a WireGuard peer of every node)")
 	}
 	keyOwner := map[string]string{}
 	for _, name := range slices.Sorted(maps.Keys(d.Clients)) {

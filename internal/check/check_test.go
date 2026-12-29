@@ -2,6 +2,7 @@ package check
 
 import (
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -518,4 +519,59 @@ func TestEgressVeths(t *testing.T) {
 	// Gone with its device, before Linux 6.17, and not yet put back.
 	run1.out["nft -j list table netdev wlnet"] = `{"nftables": [{"table": {}}]}`
 	has(t, findings(t, a1), "WARN  egress: the owner check is gone")
+}
+
+func TestClientsOnExternalLink(t *testing.T) {
+	a, run := setup(t, "n1")
+	p, err := a.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE="
+	alice := netip.MustParseAddr("fdca:cf60:e073::a")
+	bob := netip.MustParseAddr("fdca:cf60:e073::b")
+	p.WireGuard = &plan.WireGuard{Link: "wg0", External: true, Peers: []plan.Peer{
+		{Client: "alice", PublicKey: key, AllowedIPs: []netip.Prefix{netip.PrefixFrom(alice, 128)}},
+		{Client: "bob", PublicKey: "YmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmI=", AllowedIPs: []netip.Prefix{netip.PrefixFrom(bob, 128)}},
+	}}
+	p.Identity.Clients = []plan.Spoof{{Workload: "alice", Addr: alice}, {Workload: "bob", Addr: bob}}
+	run.out["wg show wg0 allowed-ips"] = key + "\tfdca:cf60:e073::a/128\n"
+	var lines []string
+	for _, f := range Run(a, p) {
+		lines = append(lines, f.String())
+	}
+	out := strings.Join(lines, "\n")
+	has(t, out, "WARN  client alice: fdca:cf60:e073::a/128 is on its peer on wg0, but no apply has accepted it yet: run wlnet apply up",
+		"WARN  client bob: fdca:cf60:e073::b/128 is not in its peer's AllowedIPs on wg0 as its own /128")
+	// The loaded set, as nft -j lists it: alice, bob though his peer no
+	// longer carries him, and a node's /64, which is no client's.
+	run.out["nft -j list set inet wlnet peer_subnets"] = `{"nftables": [{"metainfo": {}}, {"set": {"elem": [` +
+		`{"elem": {"val": "fdca:cf60:e073::a", "comment": "alice"}}, {"elem": {"val": "fdca:cf60:e073::b", "comment": "bob"}}, ` +
+		`{"prefix": {"addr": "fdca:cf60:e073:2::", "len": 64}}]}}]}`
+	lines = nil
+	for _, f := range Run(a, p) {
+		lines = append(lines, f.String())
+	}
+	out = strings.Join(lines, "\n")
+	has(t, out, "ok    client alice: on wg0",
+		"WARN  client bob: fdca:cf60:e073::b/128 is accepted, but no longer in its peer's AllowedIPs on wg0: run wlnet apply up")
+	// An address that only starts like a client's is not that client's.
+	run.out["nft -j list set inet wlnet peer_subnets"] = `{"nftables": [{"set": {"elem": ["fdca:cf60:e073::ab"]}}]}`
+	lines = nil
+	for _, f := range Run(a, p) {
+		lines = append(lines, f.String())
+	}
+	has(t, strings.Join(lines, "\n"), "WARN  client alice: fdca:cf60:e073::a/128 is on its peer on wg0, but no apply has accepted it yet")
+
+	// An unreadable link is one finding, not one per client.
+	run.fail = append(run.fail, "wg show wg0 allowed-ips")
+	lines = nil
+	for _, f := range Run(a, p) {
+		lines = append(lines, f.String())
+	}
+	out = strings.Join(lines, "\n")
+	has(t, out, "WARN  clients: cannot read wg0")
+	if strings.Contains(out, "client alice") || strings.Contains(out, "client bob") {
+		t.Errorf("per-client findings with wg0 unreadable:\n%s", out)
+	}
 }

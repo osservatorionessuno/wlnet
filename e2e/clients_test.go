@@ -9,18 +9,26 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/osservatorionessuno/wlnet/e2e/lab"
+	"github.com/osservatorionessuno/wlnet/internal/plan"
 )
 
 // clients joins alice and bob as WireGuard peers of every node, each in a
 // namespace of its own on n1's segment, configured from wlnet client as wg-quick
 // would. alice, through the group ops, may reach api and cache's redis;
-// bob has no flows. Needs the policy step's servers.
+// bob has no flows. Over the operator's wg0 (byo), the test is the
+// operator: it adds each client's address to its peer on every node, and
+// declares each node's endpoint. Needs the policy step's servers.
 func (l *Lab) clients(t *testing.T) {
+	byo, link := l.Mode == "byo", plan.WireGuardLink
+	if byo {
+		link = "wg0"
+	}
 	keys := map[string]string{}
 	for _, c := range []string{"alice", "bob"} {
 		out, err := exec.Command("wg", "genkey").Output()
@@ -39,6 +47,16 @@ func (l *Lab) clients(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	withClients := func(d string) string {
+		if byo {
+			for _, n := range lab.Nodes {
+				node := fmt.Sprintf("  %s: { index: %s }", n, n[1:])
+				if !strings.Contains(d, node) {
+					t.Fatalf("no %s in the declarations", n)
+				}
+				a, _, _ := strings.Cut(l.Net(n).Addr4, "/")
+				d = strings.Replace(d, node, strings.TrimSuffix(node, " }")+fmt.Sprintf(`, endpoint: "%s:51820" }`, a), 1)
+			}
+		}
 		return strings.TrimRight(d, "\n") + "\n  - { from: ops, to: [api, cache:redis] }\n" +
 			fmt.Sprintf("clients:\n  alice: { public_key: %q }\n  bob: { public_key: %q }\n", pub("alice"), pub("bob")) +
 			"groups:\n  ops: [alice]\n"
@@ -49,11 +67,11 @@ func (l *Lab) clients(t *testing.T) {
 	if err := l.Variant("clients-off", func(d string) string {
 		d = withClients(d)
 		for _, n := range []string{"n1", "n2"} {
-			node := fmt.Sprintf("  %s: { index: %s }", n, n[1:])
+			node := fmt.Sprintf("  %s: { index: %s", n, n[1:])
 			if !strings.Contains(d, node) {
 				t.Fatalf("no %s in the declarations", n)
 			}
-			d = strings.Replace(d, node, strings.TrimSuffix(node, " }")+", policy: off }", 1)
+			d = strings.Replace(d, node, node+", policy: off", 1)
 		}
 		return d
 	}, nil); err != nil {
@@ -63,13 +81,26 @@ func (l *Lab) clients(t *testing.T) {
 	t.Cleanup(func() {
 		for _, n := range lab.Nodes {
 			l.apply(t, l.Mode, n)
+			if byo {
+				for _, c := range []string{"alice", "bob"} {
+					_, _ = l.Overlay.Run(n, "wg", "set", link, "peer", pub(c), "remove")
+				}
+			}
 		}
 		l.retrace(t)
 	})
+	if byo {
+		l.operatorPeers(t, map[string]string{pub("alice"): l.clientAddr(t, "alice"), pub("bob"): l.clientAddr(t, "bob")})
+	}
 	for _, n := range lab.Nodes {
 		l.apply(t, "clients", n)
 	}
 	l.retrace(t)
+	if byo {
+		if c, _ := l.WlnetIn("clients", "n1", "check").CombinedOutput(); !strings.Contains(string(c), "ok    client alice: on wg0") {
+			t.Errorf("check with the client peers on wg0:\n%s", c)
+		}
+	}
 
 	addr := map[string]string{}
 	for i, c := range []string{"alice", "bob"} {
@@ -95,18 +126,18 @@ func (l *Lab) clients(t *testing.T) {
 	// bob's key is pinned to bob's address: n2's WireGuard drops the rest,
 	// before any hook, as receive errors.
 	l.Run(t, "cl-bob", "ip", "-6", "addr", "add", addr["alice"]+"/128", "dev", "wgc", "nodad")
-	errs := l.rxErrors(t, "n2", "wlnwg")
+	errs := l.rxErrors(t, "n2", link)
 	if got, _ := l.connect(t, "cl-bob", nil, "tcp", a["api"], 8000, addr["alice"]); got == "reached" {
 		t.Error("bob reached api as alice")
 	}
-	if l.rxErrors(t, "n2", "wlnwg") == errs {
+	if l.rxErrors(t, "n2", link) == errs {
 		t.Error("n2's WireGuard took bob's packets as alice's")
 	}
 	l.Run(t, "cl-bob", "ip", "-6", "addr", "del", addr["alice"]+"/128", "dev", "wgc")
 
 	// A node is no transit hop between clients, even when a client routes
 	// another's address through it.
-	l.Run(t, "cl-bob", "wg", "set", "wgc", "peer", l.Run(t, "n2", "wg", "show", "wlnwg", "public-key"),
+	l.Run(t, "cl-bob", "wg", "set", "wgc", "peer", l.Run(t, "n2", "wg", "show", link, "public-key"),
 		"allowed-ips", netip.PrefixFrom(netip.MustParseAddr(a["n2"]), 64).Masked().String()+","+addr["alice"]+"/128")
 	l.Run(t, "cl-bob", "ip", "-6", "route", "add", addr["alice"]+"/128", "dev", "wgc")
 	before := l.counter(t, "n2", "inet", "entry_drops")
@@ -121,9 +152,9 @@ func (l *Lab) clients(t *testing.T) {
 	// Only declared clients' addresses are accepted from the transport:
 	// with bob's peer on n2 widened by hand to the clients' subnet, a
 	// source no client holds stops at n2's entry. The next apply puts the
-	// peer back.
+	// peer back, or over wg0 the operator.
 	stray := netip.PrefixFrom(netip.MustParseAddr(addr["bob"]), 64).Masked().Addr().Next().String()
-	l.Run(t, "n2", "wg", "set", "wlnwg", "peer", pub("bob"), "allowed-ips",
+	l.Run(t, "n2", "wg", "set", link, "peer", pub("bob"), "allowed-ips",
 		netip.PrefixFrom(netip.MustParseAddr(addr["bob"]), 64).Masked().String())
 	l.Run(t, "cl-bob", "ip", "-6", "addr", "add", stray+"/128", "dev", "wgc", "nodad")
 	before = l.counter(t, "n2", "inet", "entry_drops")
@@ -131,6 +162,9 @@ func (l *Lab) clients(t *testing.T) {
 		t.Errorf("n2 took %s, a clients' address no client holds, from the transport", stray)
 	}
 	l.Run(t, "cl-bob", "ip", "-6", "addr", "del", stray+"/128", "dev", "wgc")
+	if byo {
+		l.Run(t, "n2", "wg", "set", link, "peer", pub("bob"), "allowed-ips", addr["bob"]+"/128")
+	}
 	l.apply(t, "clients", "n2")
 
 	// Nothing starts a connection toward a client, even with policy off on
@@ -156,10 +190,14 @@ func (l *Lab) clients(t *testing.T) {
 	}
 	l.retrace(t)
 
+	if byo {
+		return // the operator's link: apply never writes its peers
+	}
+
 	// Re-applying syncs the peers, which keeps the endpoint a client last
 	// used: nodes can answer it without its next handshake.
 	endpoint := func() string {
-		for _, line := range strings.Split(l.Run(t, "n2", "wg", "show", "wlnwg", "endpoints"), "\n") {
+		for _, line := range strings.Split(l.Run(t, "n2", "wg", "show", link, "endpoints"), "\n") {
 			if k, e, _ := strings.Cut(line, "\t"); k == pub("alice") {
 				return e
 			}
@@ -243,4 +281,44 @@ func (l *Lab) rxErrors(t *testing.T, ns, dev string) int {
 		t.Fatalf("%s: %s: %v", ns, dev, err)
 	}
 	return links[0].Stats64.Rx.Errors
+}
+
+// clientAddr is the address wlnet client gives client.
+func (l *Lab) clientAddr(t *testing.T, client string) string {
+	conf, err := l.ClientConf("clients", client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(conf, "\n") {
+		if v, ok := strings.CutPrefix(line, "Address = "); ok {
+			return strings.TrimSuffix(v, "/128")
+		}
+	}
+	t.Fatalf("no address in %s's configuration:\n%s", client, conf)
+	return ""
+}
+
+// operatorPeers does what the operator of wg0 does for clients (key:
+// address). Until a client's peer carries its address, apply goes on, says
+// so, and does not accept that address from the transport; then every
+// node gets the peers.
+func (l *Lab) operatorPeers(t *testing.T, clients map[string]string) {
+	out, err := l.WlnetIn("clients", "n1", "apply", "up").CombinedOutput()
+	if err != nil || !regexp.MustCompile(`client alice: \S+ is not in its peer's AllowedIPs on wg0`).Match(out) {
+		t.Errorf("apply over wg0 without the client peers: %v\n%s", err, out)
+	}
+	set := l.Run(t, "n1", "nft", "list", "set", "inet", "wlnet", "peer_subnets")
+	for _, a := range clients {
+		if strings.Contains(set, a) {
+			t.Errorf("n1 accepts %s from wg0 before its peer carries it:\n%s", a, set)
+		}
+	}
+	if c, _ := l.WlnetIn("clients", "n1", "check").CombinedOutput(); !strings.Contains(string(c), "is not in its peer's AllowedIPs on wg0") {
+		t.Errorf("check without the client peers:\n%s", c)
+	}
+	for _, n := range lab.Nodes {
+		for k, a := range clients {
+			l.Run(t, n, "wg", "set", "wg0", "peer", k, "allowed-ips", a+"/128")
+		}
+	}
 }
